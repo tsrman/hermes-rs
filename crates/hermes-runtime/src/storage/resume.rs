@@ -106,16 +106,11 @@ impl ResumeState {
     }
 
     pub(super) fn refresh(&self) -> Result<(), StorageError> {
-        let now = timestamp();
-        let changed = self.connection.execute(
-            "UPDATE session_turn_leases SET expires_at = ?3
-             WHERE conversation_id = ?1 AND holder = ?2 AND expires_at > ?4",
-            params![self.root, self.holder, now + LEASE_SECONDS, now],
-        )?;
-        if changed != 1 {
-            return Err(StorageError::SessionChanged(self.id.clone()));
-        }
-        Ok(())
+        renew_lease(&self.connection, &self.root, &self.holder)
+    }
+
+    pub(super) fn lease(&self) -> (String, String) {
+        (self.root.clone(), self.holder.clone())
     }
 
     pub(super) fn append(
@@ -123,6 +118,7 @@ impl ResumeState {
         turn: &CompletedTurn,
         started_at: f64,
         ended_at: f64,
+        caller_history: bool,
     ) -> Result<String, StorageError> {
         let transaction = self
             .connection
@@ -149,33 +145,37 @@ impl ResumeState {
         } = read_history(&transaction, &self.id)?;
         if ids != self.replay_ids
             || row_groups != self.replay_row_groups
-            || messages != turn.replayed_history
+            || (!caller_history && messages != turn.replayed_history)
         {
             return Err(StorageError::SessionChanged(self.id.clone()));
         }
         require_idle(&transaction, &self.root, &self.id, now)?;
-        let (active_count, prior_tools) = if let Some(compaction) = &turn.compaction {
-            let mut rows: Vec<i64> = row_groups
-                .get(compaction.range.clone())
-                .ok_or(StorageError::InvalidTurn)?
-                .iter()
-                .flatten()
-                .copied()
-                .collect();
-            rows.sort_unstable();
-            rows.dedup();
-            let (active_count, tools) = compression::archive_middle(
-                &transaction,
-                &self.id,
-                &rows,
-                &compaction.summary,
-                &compaction.placement,
-                &turn.system_prompt,
-            )?;
-            (active_count, Some(tools))
-        } else {
-            (self.revision.active_count, None)
-        };
+        let (active_count, prior_tools) =
+            if let Some(compaction) =
+                // Its range counts the caller's messages, which are not the stored rows.
+                turn.compaction.as_ref().filter(|_| !caller_history)
+            {
+                let mut rows: Vec<i64> = row_groups
+                    .get(compaction.range.clone())
+                    .ok_or(StorageError::InvalidTurn)?
+                    .iter()
+                    .flatten()
+                    .copied()
+                    .collect();
+                rows.sort_unstable();
+                rows.dedup();
+                let (active_count, tools) = compression::archive_middle(
+                    &transaction,
+                    &self.id,
+                    &rows,
+                    &compaction.summary,
+                    &compaction.placement,
+                    &turn.system_prompt,
+                )?;
+                (active_count, Some(tools))
+            } else {
+                (self.revision.active_count, None)
+            };
         let tool_count =
             insert_messages(&transaction, &self.id, &turn.messages, started_at, ended_at)?;
         transaction.execute(
@@ -284,6 +284,23 @@ impl Drop for ResumeState {
             let _ = release(&self.connection, &self.root, &self.holder);
         }
     }
+}
+
+pub(super) fn renew_lease(
+    connection: &Connection,
+    root: &str,
+    holder: &str,
+) -> Result<(), StorageError> {
+    let now = timestamp();
+    let changed = connection.execute(
+        "UPDATE session_turn_leases SET expires_at = ?3
+         WHERE conversation_id = ?1 AND holder = ?2 AND expires_at > ?4",
+        params![root, holder, now + LEASE_SECONDS, now],
+    )?;
+    if changed != 1 {
+        return Err(StorageError::SessionChanged(root.into()));
+    }
+    Ok(())
 }
 
 fn release(connection: &Connection, root: &str, holder: &str) -> rusqlite::Result<()> {

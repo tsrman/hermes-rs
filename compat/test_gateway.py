@@ -1,6 +1,7 @@
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -178,6 +179,7 @@ class GatewayCliTest(unittest.TestCase):
                 "host": "127.0.0.1", "port": port, "key": key, "cors_origins": origins}}},
             **(extra or {}),
         }
+        config["model"]["base_url"] = f"{model_url}/v1"
         (self.profile / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
         env = os.environ.copy()
         env["HERMES_HOME"] = str(self.profile)
@@ -257,7 +259,7 @@ class GatewayCliTest(unittest.TestCase):
         self.assertEqual([m["content"] for m in requests[-1] if m["role"] == "user"],
                          ["first", "second", "third"])
 
-    def _streaming_gateway(self, script):
+    def _streaming_gateway(self, script, extra=None):
         """A gateway whose model answers with what `script(request, chunk, event)` streams."""
         requests = []
 
@@ -292,12 +294,16 @@ class GatewayCliTest(unittest.TestCase):
         self.addCleanup(model.shutdown)
         port = _free_port()
         self.key = "compat-gateway-secret-0123456789"
-        self._start_gateway(f"http://127.0.0.1:{model.server_port}", port, self.key, [],
-                            {"approvals": {"mode": "off"}, "display": {"streaming": True}})
+        self.model_url = f"http://127.0.0.1:{model.server_port}"
+        self.gateway = self._start_gateway(self.model_url, port, self.key, [],
+                            {"approvals": {"mode": "off"}, "display": {"streaming": True}, **(extra or {})})
         return f"http://127.0.0.1:{port}", requests, disconnected
 
-    def _begin(self, base, text, session="s"):
-        status, run = _http_json(f"{base}/v1/runs", "POST", self.key, {"input": text, "session_id": session})
+    def _begin(self, base, text, session="s", history=None):
+        body = {"input": text, "session_id": session}
+        if history is not None:
+            body["conversation_history"] = history
+        status, run = _http_json(f"{base}/v1/runs", "POST", self.key, body)
         self.assertEqual(status, 200, run)
         return run["run_id"]
 
@@ -462,6 +468,121 @@ class GatewayCliTest(unittest.TestCase):
         error.clear()
         self.assertEqual(self._end(base, self._begin(base, "last"))["status"], "completed")
         self.assertEqual([m["content"] for m in requests[-1] if m["role"] == "user"], ["quota", "last"])
+
+    @staticmethod
+    def _talk(*contents):
+        return [{"role": ("user", "assistant")[i % 2], "content": text} for i, text in enumerate(contents)]
+
+    def _ask(self, base, text, session="s", history=None):
+        final = self._end(base, self._begin(base, text, session, history))
+        self.assertEqual(final["status"], "completed", (text, session, final))
+        return final["output"]
+
+    def _echo(self, messages, chunk, event):
+        """Answers `say:x` with `x`, and keeps `slow:x` coming until the run is stopped."""
+        text = messages[-1]["content"]
+        if messages[-1]["role"] == "user" and text == "tool":
+            return self._calls(chunk, event, ("terminal", {"command": "sleep 20"}))
+        if text.startswith("slow:"):
+            for _ in range(100):
+                chunk({"content": text[5:]})
+                time.sleep(0.1)
+        elif text == "402":
+            event({"error": {"message": "upstream_error 402", "type": "upstream_error"}})
+        else:
+            self._done(chunk, event, text[4:] if text.startswith("say:") else f"re {text}")
+
+    def test_the_history_of_each_run_is_what_the_model_receives(self):
+        base, requests, _ = self._streaming_gateway(self._echo)
+        histories = [
+            self._talk("one", "a1"),
+            self._talk("one", "a1", "two", "re two"),
+            self._talk("one"),  # ends with a user message
+            [{"role": "user", "content": "one"}, {"role": "user", "content": "two"}],
+            self._talk("edited", "other", "more", "text"),
+            self._talk(" padded ", "line\n"),
+        ]
+        for first in (True, False):
+            session = f"first-{first}"
+            if not first:
+                self._ask(base, "without history", session)
+            for number, history in enumerate(histories):
+                self.assertEqual(self._ask(base, f"q{number}", session, history), f"re q{number}")
+                sent = [(m["role"], m["content"]) for m in requests[-1][1:]]
+                self.assertEqual(sent, [(m["role"], m["content"]) for m in history] + [("user", f"q{number}")])
+        # An empty history is none: the session's own conversation continues.
+        self._ask(base, "last", "first-False", [])
+        sent = [m["content"] for m in requests[-1] if m["role"] == "user"]
+        self.assertEqual(sent, ["without history", *(f"q{n}" for n in range(len(histories))), "last"])
+
+    def test_text_with_outer_whitespace_does_not_break_the_session(self):
+        base, _, _ = self._streaming_gateway(self._echo)
+        for number, text in enumerate(("say:line\n", "say:\nline", "hello ", "\n hello", "say: padded \n")):
+            for step in (text, "next", "last"):
+                self._ask(base, step, f"s{number}")
+
+    def test_a_session_continues_after_a_stop_or_a_failure_with_and_without_history(self):
+        base, requests, _ = self._streaming_gateway(self._echo)
+        history = self._talk("one", "a1")
+        for end in ("slow:x ", "slow:\n", "slow:x", "tool", "402"):
+            for before in (None, history):
+                for after in (None, history):
+                    session = f"{end!r}-{before is None}-{after is None}"
+                    run = self._begin(base, end, session, before)
+                    if end == "402":
+                        self.assertEqual(self._end(base, run)["status"], "failed")
+                    else:
+                        time.sleep(0.5)
+                        self._stop(base, run)
+                    self._ask(base, "next", session, after)
+                    if after:
+                        self.assertEqual([m["content"] for m in requests[-1][1:]], ["one", "a1", "next"])
+                    self._ask(base, "last", session)
+
+    def test_a_restarted_gateway_continues_the_stored_conversation(self):
+        base, requests, _ = self._streaming_gateway(self._echo)
+        self._ask(base, "one", "s", self._talk("zero", "a0"))
+        self._ask(base, "two ")
+        self._stop_proc(self.gateway)
+        port = _free_port()
+        self._start_gateway(self.model_url, port, self.key, [], {"display": {"streaming": True}})
+        self._ask(f"http://127.0.0.1:{port}", "three")
+        self.assertEqual([m["content"] for m in requests[-1][1:]], ["one", "re one", "two", "re two", "three"])
+
+    def test_a_compacted_caller_history_leaves_the_stored_rows_alone(self):
+        compactions = []
+
+        def script(messages, chunk, event):
+            if messages[0]["content"].startswith("Summarize completed conversation history"):
+                compactions.append(messages)
+                return self._done(chunk, event, "SUMMARY")
+            self._done(chunk, event, "ok")
+
+        base, _, _ = self._streaming_gateway(script, {
+            "compression": {"enabled": True, "threshold_tokens": 8000, "protect_last_n": 2},
+            "model": {"provider": "custom", "base_url": "REPLACED", "default": "fixture",
+                      "api_key": "test-model-key", "context_length": 64000}})
+        self._ask(base, "one")
+        self._ask(base, "one more")
+        history = self._talk(*(f"{n} " + "word " * 400 for n in range(40)))
+        for _ in range(2):
+            self._ask(base, "one again", "s", history)
+        self.assertTrue(compactions, "the history was not compacted")
+        with sqlite3.connect(self.profile / "state.db") as db:
+            rows = db.execute("SELECT role, content, active FROM messages ORDER BY id").fetchall()
+        self.assertEqual([r for r in rows if r[0] == "user"],
+                         [("user", t, 1) for t in ("one", "one more", "one again", "one again")])
+        self.assertEqual(len(rows), 8)
+
+    def test_a_session_in_use_elsewhere_is_continued_in_a_copy(self):
+        base, requests, _ = self._streaming_gateway(self._echo)
+        self._ask(base, "one")
+        with sqlite3.connect(self.profile / "state.db") as db:
+            db.execute("INSERT INTO session_turn_leases(conversation_id, holder, acquired_at, expires_at) "
+                       "SELECT id, 'other', ?, ? FROM sessions", (time.time(), time.time() + 300))
+        self._ask(base, "two")
+        self._ask(base, "three")
+        self.assertEqual([m["content"] for m in requests[-1][1:]], ["one", "re one", "two", "re two", "three"])
 
     def test_answers_to_an_unfinished_request_carry_cors_headers(self):
         key, port = "compat-gateway-secret-0123456789", _free_port()
