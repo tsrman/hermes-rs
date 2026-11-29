@@ -327,16 +327,14 @@ impl ResponsesProvider {
                         done = true;
                     }
                     Some("response.failed" | "error") => {
-                        let code = event
-                            .pointer("/response/error/code")
-                            .or_else(|| event.get("code"))
-                            .and_then(Value::as_str);
-                        // Server-side faults are transient; everything else is the caller's.
-                        return Err(match code {
-                            Some("server_error" | "overloaded_error") => {
-                                ProviderError::IncompleteStream
-                            }
-                            _ => ProviderError::InvalidEvent,
+                        // `response.failed` nests the error, `error` may carry it flat.
+                        let nested = event.get("response").unwrap_or(&event);
+                        return Err(match ProviderError::from_payload(nested) {
+                            Some(error) => error,
+                            None => ProviderError::upstream(&serde_json::json!({
+                                "message": event.get("message"),
+                                "code": event.get("code"),
+                            })),
                         });
                     }
                     _ => {}

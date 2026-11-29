@@ -392,6 +392,27 @@ fn kill_group(pgid: i32) {
     }
 }
 
+/// Stop the group of a kernel that is let go, once: a group that was already stopped may have
+/// given its number to somebody else.
+#[cfg(unix)]
+pub(crate) fn release_group(pgid: i32) {
+    let held = GROUPS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&pgid);
+    if held {
+        kill_group(pgid);
+    }
+}
+
+/// A cell that is dropped midway takes its kernel along, with whatever the cell had started.
+#[cfg(unix)]
+impl Drop for UnixKernel {
+    fn drop(&mut self) {
+        release_group(self.pgid);
+    }
+}
+
 /// Stop every kernel this process started. Called when the process exits.
 pub fn kill_all_kernels() {
     #[cfg(unix)]
@@ -413,10 +434,7 @@ async fn discard_and_reap(kernel: SessionKernel) {
     match kernel {
         #[cfg(unix)]
         SessionKernel::Unix(mut k) => {
-            kill_group(k.pgid);
-            if let Ok(mut groups) = GROUPS.lock() {
-                groups.remove(&k.pgid);
-            }
+            release_group(k.pgid);
             let _ = k.child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), k.child.wait()).await;
         }
@@ -428,10 +446,7 @@ async fn discard_and_reap(kernel: SessionKernel) {
         SessionKernel::EmbeddedProcess(mut k) => {
             #[cfg(unix)]
             {
-                kill_group(k.pgid);
-                if let Ok(mut groups) = GROUPS.lock() {
-                    groups.remove(&k.pgid);
-                }
+                release_group(k.pgid);
             }
             let _ = k.child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), k.child.wait()).await;

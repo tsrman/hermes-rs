@@ -170,7 +170,15 @@ async fn stream_error_event_is_reported() {
     ])]);
     let provider = AnthropicProvider::new(&url, "k", Duration::from_secs(5)).unwrap();
     let error = provider.complete(&request(), |_| {}).await.unwrap_err();
-    assert!(matches!(error, ProviderError::InvalidEvent));
+    let ProviderError::Upstream {
+        message,
+        fallback,
+        rejected,
+    } = error
+    else {
+        panic!("{error:?}");
+    };
+    assert_eq!((message.as_str(), fallback, rejected), ("bad", false, true));
 }
 
 #[tokio::test]

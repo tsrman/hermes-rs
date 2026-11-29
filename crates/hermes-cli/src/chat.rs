@@ -18,9 +18,9 @@ use hermes_runtime::providers::{
 use hermes_runtime::storage::SessionWriter;
 use hermes_runtime::tool_policy::ToolPolicy;
 use hermes_runtime::turn::{
-    run_turn, run_turn_keeping_failure, ApprovalDecision, ApprovalRequest, CompactionGuard,
-    CompactionOutcome, CompactionTrigger, ModelRoute, TurnError, TurnEvent, TurnOptions,
-    TurnOutcome,
+    run_turn, run_turn_keeping_failure, until_cancelled, ApprovalDecision, ApprovalRequest,
+    CompactionGuard, CompactionOutcome, CompactionTrigger, ModelRoute, TurnError, TurnEvent,
+    TurnOptions, TurnOutcome,
 };
 use hermes_runtime::web_tools::WebSettings;
 use hermes_runtime::BrowserSettings;
@@ -752,18 +752,28 @@ where
                 .ok()
         })
         .collect::<Vec<_>>();
-    let expanded = hermes_runtime::context_refs::expand_context_references(
-        &request.query,
-        root,
-        request.compression.context_window().map(|n| n as usize),
-        Some(&request.web.website_policy),
+    // A run stopped during the preparation still goes through the turn, which then ends at once
+    // and leaves the question in the session.
+    let cancel = Some(cancel_flag);
+    let expanded = until_cancelled(
+        cancel,
+        hermes_runtime::context_refs::expand_context_references(
+            &request.query,
+            root,
+            request.compression.context_window().map(|n| n as usize),
+            Some(&request.web.website_policy),
+        ),
     )
     .await;
-    let effective_query = expanded.text;
+    let effective_query = match expanded {
+        Some(expanded) => expanded.text,
+        None => request.query.clone(),
+    };
 
     let mut approve = approve;
-    let _ = history
-        .compact(
+    let _ = until_cancelled(
+        cancel,
+        history.compact(
             home,
             root,
             &request.prompt,
@@ -774,8 +784,9 @@ where
                 query: &effective_query,
             },
             None,
-        )
-        .await;
+        ),
+    )
+    .await;
     let mut retried = false;
     let mut saw_iteration_limit = false;
     let mut iteration_summary = String::new();
@@ -823,8 +834,9 @@ where
             break result;
         }
         retried = true;
-        let compaction = history
-            .compact(
+        let compaction = until_cancelled(
+            cancel,
+            history.compact(
                 home,
                 root,
                 &request.prompt,
@@ -835,9 +847,10 @@ where
                     query: &effective_query,
                 },
                 None,
-            )
-            .await;
-        if !matches!(compaction, CompactionOutcome::Applied) {
+            ),
+        )
+        .await;
+        if !matches!(compaction, None | Some(CompactionOutcome::Applied)) {
             break result;
         }
     };
@@ -930,6 +943,9 @@ where
             let msg = match err {
                 TurnError::Provider(ProviderError::HttpStatus(code)) => {
                     format!("provider error: upstream_error {code}")
+                }
+                TurnError::Provider(ProviderError::Upstream { message, .. }) => {
+                    format!("provider error: {message}")
                 }
                 TurnError::InvalidIterationSummary => {
                     "Iteration limit reached: the model did not return a text summary.".into()
@@ -1599,6 +1615,9 @@ where
                 result = &mut turn => break result.map_err(|error| match error {
                     hermes_runtime::turn::TurnError::InvalidIterationSummary => {
                         "Iteration limit reached: the model did not return a text summary (it tried to call another tool or returned empty output). Send a follow-up message or raise agent.max_turns.".into()
+                    }
+                    TurnError::Provider(ProviderError::Upstream { message, .. }) => {
+                        format!("provider error: {message}")
                     }
                     other => format!("turn failed: {other:?}"),
                 })?,

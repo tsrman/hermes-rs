@@ -167,7 +167,8 @@ class GatewayCliTest(unittest.TestCase):
         self.assertEqual(final["status"], "completed")
         self.assertTrue(final["output"])
 
-    def _start_gateway(self, model_url: str, port: int, key: str, origins: list[str]):
+    def _start_gateway(self, model_url: str, port: int, key: str, origins: list[str],
+                       extra: dict | None = None):
         config = {
             "model": {"provider": "custom", "base_url": f"{model_url}/v1", "default": "fixture",
                       "api_key": "test-model-key"},
@@ -175,6 +176,7 @@ class GatewayCliTest(unittest.TestCase):
             "display": {"streaming": False},
             "platforms": {"api_server": {"enabled": True, "extra": {
                 "host": "127.0.0.1", "port": port, "key": key, "cors_origins": origins}}},
+            **(extra or {}),
         }
         (self.profile / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
         env = os.environ.copy()
@@ -254,6 +256,212 @@ class GatewayCliTest(unittest.TestCase):
         self.assertEqual(self._run(base, key, "third")["status"], "completed")
         self.assertEqual([m["content"] for m in requests[-1] if m["role"] == "user"],
                          ["first", "second", "third"])
+
+    def _streaming_gateway(self, script):
+        """A gateway whose model answers with what `script(request, chunk, event)` streams."""
+        requests = []
+
+        class Model(BaseHTTPRequestHandler):
+            def log_message(self, *_):
+                pass
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                requests.append(body["messages"])
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+
+                def event(value):
+                    data = value if isinstance(value, str) else json.dumps(value)
+                    self.wfile.write(f"data: {data}\n\n".encode())
+                    self.wfile.flush()
+
+                def chunk(delta, finish=None):
+                    event({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]})
+
+                try:
+                    script(body["messages"], chunk, event)
+                except OSError:
+                    disconnected.set()
+
+        disconnected = threading.Event()
+        model = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+        threading.Thread(target=model.serve_forever, daemon=True).start()
+        self.addCleanup(model.server_close)
+        self.addCleanup(model.shutdown)
+        port = _free_port()
+        self.key = "compat-gateway-secret-0123456789"
+        self._start_gateway(f"http://127.0.0.1:{model.server_port}", port, self.key, [],
+                            {"approvals": {"mode": "off"}, "display": {"streaming": True}})
+        return f"http://127.0.0.1:{port}", requests, disconnected
+
+    def _begin(self, base, text, session="s"):
+        status, run = _http_json(f"{base}/v1/runs", "POST", self.key, {"input": text, "session_id": session})
+        self.assertEqual(status, 200, run)
+        return run["run_id"]
+
+    def _end(self, base, run_id, seconds=20):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline:
+            final = _http_json(f"{base}/v1/runs/{run_id}", key=self.key)[1]
+            if final["status"] in ("completed", "failed", "cancelled", "interrupted"):
+                return final
+            time.sleep(0.05)
+        self.fail(f"the run did not end in {seconds} s: {final}")
+
+    def _stop(self, base, run_id):
+        self.assertEqual(_http_json(f"{base}/v1/runs/{run_id}/stop", "POST", self.key, {})[0], 200)
+        final = self._end(base, run_id, 5)
+        self.assertEqual(final["status"], "cancelled", final)
+        return final
+
+    def _wait(self, condition, what):
+        deadline = time.monotonic() + 20
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, what)
+            time.sleep(0.05)
+
+    @staticmethod
+    def _done(chunk, event, text="done"):
+        chunk({"content": text})
+        chunk({}, "stop")
+        event("[DONE]")
+
+    @staticmethod
+    def _calls(chunk, event, *calls):
+        chunk({"tool_calls": [{"index": index, "id": f"c{index}", "function": {
+            "name": name, "arguments": json.dumps(arguments)}} for index, (name, arguments) in enumerate(calls)]})
+        chunk({}, "tool_calls")
+        event("[DONE]")
+
+    def test_stop_ends_a_streaming_reply_and_a_queued_run(self):
+        streaming = threading.Event()
+
+        def script(messages, chunk, event):
+            if messages[-1]["content"] != "first":
+                return self._done(chunk, event)
+            chunk({"content": "partial answer"})
+            streaming.set()
+            for _ in range(300):
+                time.sleep(0.1)
+                chunk({"content": "."})
+
+        base, requests, disconnected = self._streaming_gateway(script)
+        first = self._begin(base, "first")
+        self.assertTrue(streaming.wait(10))
+        time.sleep(0.3)
+        # A run of the same session that waits for the first one is stopped without it.
+        self._stop(base, self._begin(base, "queued"))
+        final = self._stop(base, first)
+        self.assertTrue(final["output"].startswith("partial answer"), final)
+        # The request is dropped, so that no more tokens are spent.
+        self.assertTrue(disconnected.wait(5))
+        self.assertEqual(self._end(base, self._begin(base, "second"))["status"], "completed")
+        self.assertEqual([m["role"] for m in requests[-1]], ["system", "user", "assistant", "user"])
+        self.assertTrue(requests[-1][2]["content"].startswith("partial answer"))
+
+    def test_stop_before_the_first_word_of_a_reply(self):
+        waiting = threading.Event()
+
+        def script(messages, chunk, event):
+            if messages[-1]["content"] == "first":
+                waiting.set()
+                time.sleep(8)
+            self._done(chunk, event)
+
+        base, requests, _ = self._streaming_gateway(script)
+        first = self._begin(base, "first")
+        self.assertTrue(waiting.wait(10))
+        self._stop(base, first)
+        self.assertEqual(self._end(base, self._begin(base, "second"))["status"], "completed")
+        self.assertIn("interrupted", requests[-1][2]["content"])
+
+    def _stop_during(self, calls, marker, ticking=True):
+        """Stop a run while `calls` are made; whatever writes to `marker` must be gone afterwards."""
+        def script(messages, chunk, event):
+            if messages[-1]["content"] == "first":
+                return self._calls(chunk, event, *calls)
+            self._done(chunk, event)
+
+        base, requests, _ = self._streaming_gateway(script)
+        first = self._begin(base, "first")
+        self._wait(marker.exists, "the tool did not start")
+        self._stop(base, first)
+        if ticking:
+            time.sleep(0.3)
+            size = marker.stat().st_size
+            time.sleep(1)
+            self.assertEqual(marker.stat().st_size, size, "the tool is still running")
+        self.assertEqual(self._end(base, self._begin(base, "second"))["status"], "completed")
+        # Every call of the stopped turn has a result, so the provider accepts the conversation.
+        self.assertEqual([m["role"] for m in requests[-1]],
+                         ["system", "user", "assistant"] + ["tool"] * len(calls) + ["assistant", "user"])
+        return requests[-1]
+
+    TICK = "while :; do echo x >> ticks; sleep 0.1; done"
+
+    @unittest.skipUnless(os.name == "posix", "the command is for a POSIX shell")
+    def test_stop_ends_a_command_with_its_children_and_skips_later_calls(self):
+        messages = self._stop_during(
+            [("terminal", {"command": f"({self.TICK}) & {self.TICK}"}),
+             ("write_file", {"path": "late.txt", "content": "late"})], self.workdir / "ticks")
+        self.assertIn("abandoned", messages[3]["content"])
+        self.assertIn("skipped", messages[4]["content"])
+        self.assertFalse((self.workdir / "late.txt").exists())
+
+    @unittest.skipUnless(os.name == "posix", "the code starts a POSIX shell")
+    def test_stop_ends_code_with_the_processes_it_started(self):
+        self._stop_during([("execute_code", {
+            "code": f"import subprocess\nsubprocess.run(['sh', '-c', {self.TICK!r}])"})], self.workdir / "ticks")
+
+    @unittest.skipUnless(os.name == "posix", "the command is for a POSIX shell")
+    def test_stop_ends_a_subagent_and_its_command(self):
+        def script(messages, chunk, event):
+            if messages[-1]["content"] == "first":
+                return self._calls(chunk, event, ("delegate_task", {"tasks": [{"goal": "tick"}]}))
+            if messages[-1]["content"] == "second":
+                return self._done(chunk, event)
+            self._calls(chunk, event, ("terminal", {"command": self.TICK}))
+
+        base, _, _ = self._streaming_gateway(script)
+        first = self._begin(base, "first")
+        marker = self.workdir / "ticks"
+        self._wait(marker.exists, "the subagent did not start")
+        self._stop(base, first)
+        time.sleep(0.3)
+        size = marker.stat().st_size
+        time.sleep(1)
+        self.assertEqual(marker.stat().st_size, size, "the subagent is still running")
+        self.assertEqual(self._end(base, self._begin(base, "second"))["status"], "completed")
+
+    def test_a_streamed_error_object_reaches_the_output_of_the_run(self):
+        error = {}
+
+        def script(messages, chunk, event):
+            if error:
+                return event({"error": error})
+            self._done(chunk, event)
+
+        base, requests, _ = self._streaming_gateway(script)
+        error.update(message="upstream_error 402 free_request_quota_exhausted", type="upstream_error")
+        final = self._end(base, self._begin(base, "quota"))
+        self.assertEqual(final["status"], "failed")
+        self.assertIn("upstream_error 402 free_request_quota_exhausted", final["output"])
+
+        error.update(message="bad key sk-abcdefghijklmnop1234567890 " + "x" * 5000)
+        final = self._end(base, self._begin(base, "leak", "other"))
+        self.assertIn("bad key", final["output"])
+        self.assertNotIn("sk-abcdefghijklmnop1234567890", final["output"])
+        self.assertLess(len(final["output"]), 600)
+
+        # A request refused as invalid is not replayed, as with the HTTP status 400.
+        error.clear()
+        error.update(message="bad request", type="invalid_request_error")
+        self.assertEqual(self._end(base, self._begin(base, "rejected"))["status"], "failed")
+        error.clear()
+        self.assertEqual(self._end(base, self._begin(base, "last"))["status"], "completed")
+        self.assertEqual([m["content"] for m in requests[-1] if m["role"] == "user"], ["quota", "last"])
 
     def test_answers_to_an_unfinished_request_carry_cors_headers(self):
         key, port = "compat-gateway-secret-0123456789", _free_port()

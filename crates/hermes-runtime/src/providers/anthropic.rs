@@ -271,13 +271,8 @@ impl AnthropicProvider {
                     }
                     Some("message_stop") => done = true,
                     Some("error") => {
-                        // Overload and internal errors during a stream are transient.
-                        return Err(match event.pointer("/error/type").and_then(Value::as_str) {
-                            Some("overloaded_error" | "api_error") => {
-                                ProviderError::IncompleteStream
-                            }
-                            _ => ProviderError::InvalidEvent,
-                        });
+                        return Err(ProviderError::from_payload(&event)
+                            .unwrap_or(ProviderError::InvalidEvent));
                     }
                     _ => {}
                 }

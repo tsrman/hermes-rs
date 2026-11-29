@@ -19,7 +19,7 @@ use clap::{Args, Subcommand};
 use hermes_runtime::config::{load_chat_settings, ApiServerSettings};
 use hermes_runtime::mcp::McpPool;
 use hermes_runtime::turn::{
-    ApprovalAction, ApprovalDecision, ApprovalRequest, TurnEvent, TurnHistory,
+    until_cancelled, ApprovalAction, ApprovalDecision, ApprovalRequest, TurnEvent, TurnHistory,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -1871,21 +1871,17 @@ async fn execute_run(
     let mut finish_guard = RunFinishGuard::new(Arc::clone(&entry));
 
     // Serialize runs targeting the same session_id while allowing concurrent runs across sessions.
-    let _session_guard = session.lock.lock().await;
-    if entry.cancel.load(Ordering::SeqCst) {
-        entry.finish(
-            "cancelled",
-            None,
-            0,
-            0,
-            json!({"event": "run.cancelled", "run_id": entry.run_id, "status": "cancelled"}),
-        );
-        finish_guard.mark_finished();
-        return;
-    }
-
-    // C2: enforce upstream's concurrent model-run cap (MAX_CONCURRENT_RUNS = 10).
-    let Ok(_run_permit) = state.run_semaphore.acquire().await else {
+    // A run that is stopped while it waits for its turn does not wait any longer.
+    let waited = until_cancelled(Some(&entry.cancel), async {
+        let session_guard = session.lock.lock().await;
+        // C2: enforce upstream's concurrent model-run cap (MAX_CONCURRENT_RUNS = 10).
+        let permit = state.run_semaphore.acquire().await.ok()?;
+        Some((session_guard, permit))
+    })
+    .await
+    .flatten()
+    .filter(|_| !entry.cancel.load(Ordering::SeqCst));
+    let Some((_session_guard, _run_permit)) = waited else {
         entry.finish(
             "cancelled",
             None,
@@ -1896,17 +1892,6 @@ async fn execute_run(
         finish_guard.mark_finished();
         return;
     };
-    if entry.cancel.load(Ordering::SeqCst) {
-        entry.finish(
-            "cancelled",
-            None,
-            0,
-            0,
-            json!({"event": "run.cancelled", "run_id": entry.run_id, "status": "cancelled"}),
-        );
-        finish_guard.mark_finished();
-        return;
-    }
 
     entry.set_status("running");
 

@@ -789,7 +789,8 @@ pub struct TurnOptions<'a> {
     pub child: Option<usize>,
     /// Nesting depth of delegation (`0` for the parent conversation, `1` for direct children, ...).
     pub delegate_depth: u32,
-    /// Cooperative cancellation flag checked at iteration boundaries (used by `delegate_task` `stop`).
+    /// Stops the turn, with the request or the tool it is waiting for, soon after it is raised
+    /// (the gateway's `/stop` and `delegate_task` `stop`).
     pub cancel_flag: Option<&'a std::sync::atomic::AtomicBool>,
     /// Live steering messages appended to the next tool result (used by `delegate_task` `steer`).
     pub steer_queue: Option<&'a Mutex<Vec<String>>>,
@@ -826,6 +827,31 @@ impl TurnOptions<'_> {
         } else {
             self.approval_timeout_secs.is_some()
         }
+    }
+}
+
+/// How long a raised cancellation flag may go unnoticed.
+const CANCEL_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Run `future`, or drop it and return `None` once `flag` is raised. Dropping is what stops the
+/// work: a request closes its connection, a command ends its process group.
+pub async fn until_cancelled<T>(
+    flag: Option<&std::sync::atomic::AtomicBool>,
+    future: impl Future<Output = T>,
+) -> Option<T> {
+    let Some(flag) = flag else {
+        return Some(future.await);
+    };
+    let raised = async {
+        while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+            tokio::time::sleep(CANCEL_POLL).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        // Work that is already done is kept.
+        output = future => Some(output),
+        () = raised => None,
     }
 }
 
@@ -871,9 +897,19 @@ impl TurnError {
                 ProviderError::InvalidRequest
                     | ProviderError::ContextOverflow
                     | ProviderError::HttpStatus(400 | 413 | 422)
+                    | ProviderError::Upstream { rejected: true, .. }
             )
         )
     }
+}
+
+/// What a stopped turn says where the reply never came.
+const INTERRUPTED_REPLY: &str = "[The previous response was interrupted before it completed.]";
+
+/// The result of a tool call that a stopped turn abandoned, or never made.
+fn interrupted_tool_result(name: &str, started: bool) -> String {
+    let what = if started { "abandoned" } else { "skipped" };
+    format!("[Tool execution cancelled — {name} was {what}. Turn interrupted]")
 }
 
 /// [`run_turn`], which also leaves in `failed` what an unfinished turn had done when it ended in an
@@ -970,16 +1006,26 @@ where
             return Err(error);
         }};
     }
-    for _ in 0..options.max_turns {
-        if options
-            .cancel_flag
-            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst))
-        {
+    let cancel = options.cancel_flag;
+    let stopped = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
+    // The turn was stopped after the model had written `$text` of its reply.
+    macro_rules! interrupt {
+        ($text:expr) => {{
+            let text: String = $text;
+            let stored = if text.trim().is_empty() {
+                INTERRUPTED_REPLY.to_owned()
+            } else {
+                redact_assistant_reply(&text, options.keep_phone_numbers)
+            };
+            messages.push(json!({"role": "assistant", "content": stored}));
+            if let Some(journal) = options.journal {
+                journal.record_for(options.child, "interrupted", json!({"content": stored}));
+            }
             let appended = messages.split_off(first_new_message);
             messages.remove(0);
             return Ok(TurnOutcome::Interrupted(CompletedTurn {
                 model: route.model.clone(),
-                final_response: String::new(),
+                final_response: text,
                 system_prompt,
                 replayed_history: original.unwrap_or(messages),
                 messages: appended,
@@ -989,8 +1035,16 @@ where
                 context_tokens: last_context.0,
                 context_estimated: last_context.1,
             }));
+        }};
+    }
+    for _ in 0..options.max_turns {
+        if stopped() {
+            interrupt!(String::new());
         }
         let result = loop {
+            if stopped() {
+                interrupt!(String::new());
+            }
             // Before the request goes out: once the steps of this turn have outgrown the threshold,
             // replace the early ones with a summary instead of waiting for the provider to refuse.
             if squeezes < max_squeezes && lock_unpoisoned(guard).check_blocked(false).is_none() {
@@ -998,18 +1052,24 @@ where
                     s.enabled() && s.over_threshold(messages_bytes(&sent) + messages_bytes(&tools))
                 }) {
                     let summarizer = options.summarizer;
-                    if squeeze_turn(
-                        settings,
-                        summarizer.unwrap_or(route),
-                        summarizer.is_some(),
-                        &mut sent,
-                        &tools,
-                        first_new_message,
-                        squeezes > 0 || original.is_some(),
-                        guard,
+                    let squeezed = until_cancelled(
+                        cancel,
+                        squeeze_turn(
+                            settings,
+                            summarizer.unwrap_or(route),
+                            summarizer.is_some(),
+                            &mut sent,
+                            &tools,
+                            first_new_message,
+                            squeezes > 0 || original.is_some(),
+                            guard,
+                        ),
                     )
-                    .await
-                    {
+                    .await;
+                    let Some(squeezed) = squeezed else {
+                        interrupt!(String::new());
+                    };
+                    if squeezed {
                         squeezes += 1;
                         on_event(TurnEvent::ContextSqueezed);
                     }
@@ -1020,20 +1080,30 @@ where
                 journal.record_for(options.child, "request", json!({"body": request}));
             }
             let mut emitted_text = false;
-            let result = route
-                .provider
-                .complete_stream(&request, |delta| match delta {
-                    crate::providers::StreamDelta::Text(text) => {
-                        emitted_text |= !text.is_empty();
-                        on_event(TurnEvent::Text(text));
-                    }
-                    crate::providers::StreamDelta::Reasoning(thought) => {
-                        if !thought.is_empty() {
-                            on_event(TurnEvent::Reasoning(thought));
+            let mut partial = String::new();
+            let completion = until_cancelled(
+                cancel,
+                route
+                    .provider
+                    .complete_stream(&request, |delta| match delta {
+                        crate::providers::StreamDelta::Text(text) => {
+                            emitted_text |= !text.is_empty();
+                            if cancel.is_some() {
+                                partial.push_str(text);
+                            }
+                            on_event(TurnEvent::Text(text));
                         }
-                    }
-                })
-                .await;
+                        crate::providers::StreamDelta::Reasoning(thought) => {
+                            if !thought.is_empty() {
+                                on_event(TurnEvent::Reasoning(thought));
+                            }
+                        }
+                    }),
+            )
+            .await;
+            let Some(result) = completion else {
+                interrupt!(partial);
+            };
             match result {
                 Ok(result) => {
                     if let Some(reported) = result.usage {
@@ -1087,18 +1157,24 @@ where
                     {
                         if let Some(settings) = options.compression.filter(|s| s.enabled()) {
                             let summarizer = options.summarizer;
-                            if squeeze_turn(
-                                settings,
-                                summarizer.unwrap_or(route),
-                                summarizer.is_some(),
-                                &mut sent,
-                                &tools,
-                                first_new_message,
-                                squeezes > 0 || original.is_some(),
-                                guard,
+                            let squeezed = until_cancelled(
+                                cancel,
+                                squeeze_turn(
+                                    settings,
+                                    summarizer.unwrap_or(route),
+                                    summarizer.is_some(),
+                                    &mut sent,
+                                    &tools,
+                                    first_new_message,
+                                    squeezes > 0 || original.is_some(),
+                                    guard,
+                                ),
                             )
-                            .await
-                            {
+                            .await;
+                            let Some(squeezed) = squeezed else {
+                                interrupt!(String::new());
+                            };
+                            if squeezed {
                                 squeezes += 1;
                                 on_event(TurnEvent::ContextSqueezed);
                                 continue;
@@ -1214,6 +1290,12 @@ where
         messages.push(assistant);
         let mut attached_images: Vec<Value> = Vec::new();
         for call in result.tool_calls {
+            // Every call needs a result, or the stored conversation could not be sent again.
+            if stopped() {
+                let content = interrupted_tool_result(&call.name, false);
+                messages.push(json!({"role": "tool", "tool_call_id": call.id, "content": content}));
+                continue;
+            }
             // The bridge answers searches and descriptions itself and hands a call back as the
             // real tool, which every later step then sees by its own name.
             let (name, arguments, bridged) =
@@ -1238,60 +1320,69 @@ where
                 }
                 _ => None,
             };
-            let output = if let Some(answer) = bridged {
-                answer
-            } else if mcp_tool.is_some() {
-                match options.mcp {
-                    Some(mcp) => mcp.call_with_id(&name, &arguments, &call.id).await,
-                    None => json!({"error": format!("Unknown tool: {name}")}),
-                }
-            } else if let Some(tool) = if through_bridge {
-                tools::find_deferred(&name, options.tools)
-            } else {
-                tools::find(&name, options.tools)
-            } {
-                let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-                let mut context = ToolContext {
-                    options: &options,
-                    skills: &history.skills,
-                    files: &mut files,
-                    memory_turn: &mut memory_turn,
-                    todo: &mut todo,
-                    approve: &mut approve_dyn,
-                    route,
-                    fallbacks,
-                    tool_output: Some(out_tx),
-                };
-                let out = {
-                    let mut call_fut = std::pin::pin!(tool.call(&mut context, &arguments));
-                    loop {
-                        tokio::select! {
-                            biased;
-                            Some(chunk) = out_rx.recv() => {
-                                if !chunk.is_empty() {
-                                    on_event(TurnEvent::ToolOutput {
-                                        name: &name,
-                                        text: &chunk,
-                                    });
+            let running = async {
+                if let Some(answer) = bridged {
+                    answer
+                } else if mcp_tool.is_some() {
+                    match options.mcp {
+                        Some(mcp) => mcp.call_with_id(&name, &arguments, &call.id).await,
+                        None => json!({"error": format!("Unknown tool: {name}")}),
+                    }
+                } else if let Some(tool) = if through_bridge {
+                    tools::find_deferred(&name, options.tools)
+                } else {
+                    tools::find(&name, options.tools)
+                } {
+                    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+                    let mut context = ToolContext {
+                        options: &options,
+                        skills: &history.skills,
+                        files: &mut files,
+                        memory_turn: &mut memory_turn,
+                        todo: &mut todo,
+                        approve: &mut approve_dyn,
+                        route,
+                        fallbacks,
+                        tool_output: Some(out_tx),
+                    };
+                    let out = {
+                        let mut call_fut = std::pin::pin!(tool.call(&mut context, &arguments));
+                        loop {
+                            tokio::select! {
+                                biased;
+                                Some(chunk) = out_rx.recv() => {
+                                    if !chunk.is_empty() {
+                                        on_event(TurnEvent::ToolOutput {
+                                            name: &name,
+                                            text: &chunk,
+                                        });
+                                    }
                                 }
+                                res = &mut call_fut => break res,
                             }
-                            res = &mut call_fut => break res,
+                        }
+                    };
+                    drop(context);
+                    while let Ok(chunk) = out_rx.try_recv() {
+                        if !chunk.is_empty() {
+                            on_event(TurnEvent::ToolOutput {
+                                name: &name,
+                                text: &chunk,
+                            });
                         }
                     }
-                };
-                drop(context);
-                while let Ok(chunk) = out_rx.try_recv() {
-                    if !chunk.is_empty() {
-                        on_event(TurnEvent::ToolOutput {
-                            name: &name,
-                            text: &chunk,
-                        });
-                    }
+                    out
+                } else {
+                    // A tool the toolset configuration does not allow is unknown, whatever the model sends.
+                    json!({"error": format!("Unknown tool: {name}")})
                 }
-                out
-            } else {
-                // A tool the toolset configuration does not allow is unknown, whatever the model sends.
-                json!({"error": format!("Unknown tool: {name}")})
+            };
+            let output = match until_cancelled(cancel, running).await {
+                Some(output) => output,
+                None => json!({
+                    "error": interrupted_tool_result(&name, true),
+                    "status": "cancelled",
+                }),
             };
             // Strip internal multimodal image envelopes before persisting or feeding tool JSON,
             // and attach the images natively as a follow-up multimodal user turn on `sent` unless
@@ -1404,6 +1495,9 @@ where
             }
         }
     }
+    if stopped() {
+        interrupt!(String::new());
+    }
     on_event(TurnEvent::IterationLimit(options.max_turns));
     // H4: send the synthetic summary prompt to the provider without persisting it as a fake user
     // turn in `messages` / `state.db`.
@@ -1414,9 +1508,11 @@ where
     }
     // Keep the active route and tool definitions so the provider can reuse its prompt prefix.
     // Emit the summary only after verifying that the completion contains no tool calls.
-    let summary = match route.provider.complete(&request, |_| {}).await {
-        Ok(summary) => summary,
-        Err(error) => fail!(TurnError::Provider(error)),
+    let reply = until_cancelled(cancel, route.provider.complete(&request, |_| {})).await;
+    let summary = match reply {
+        Some(Ok(summary)) => summary,
+        Some(Err(error)) => fail!(TurnError::Provider(error)),
+        None => interrupt!(String::new()),
     };
     if !matches!(summary.finish_reason.as_deref(), Some("stop" | "length"))
         || !summary.tool_calls.is_empty()

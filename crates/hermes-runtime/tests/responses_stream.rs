@@ -145,9 +145,13 @@ async fn maps_incomplete_and_failed_responses() {
     let length = provider.complete(&request(), |_| {}).await.unwrap();
     assert_eq!(length.finish_reason.as_deref(), Some("length"));
     let transient = provider.complete(&request(), |_| {}).await.unwrap_err();
-    assert!(matches!(transient, ProviderError::IncompleteStream));
+    assert!(
+        matches!(&transient, ProviderError::Upstream { message, fallback: true, .. } if message.contains("server_error"))
+    );
     let invalid = provider.complete(&request(), |_| {}).await.unwrap_err();
-    assert!(matches!(invalid, ProviderError::InvalidEvent));
+    assert!(
+        matches!(&invalid, ProviderError::Upstream { message, fallback: false, .. } if message.contains("invalid_prompt"))
+    );
     let truncated = provider.complete(&request(), |_| {}).await.unwrap_err();
     assert!(matches!(truncated, ProviderError::IncompleteStream));
 }

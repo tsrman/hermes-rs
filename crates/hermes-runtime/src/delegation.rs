@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::approval_policy::{self, Verdict};
+use crate::providers::ProviderError;
 use crate::tools::{BoxFuture, ToolContext};
 use crate::turn::{
     ApprovalAction, ApprovalDecision, ApprovalRequest, ModelRoute, TurnError, TurnEvent,
@@ -660,6 +661,33 @@ struct Family<'a> {
     session: String,
 }
 
+/// Clears up after a child whose turn was dropped because its parent was stopped.
+struct AbandonedChild<'a> {
+    delegation: &'a Delegation,
+    id: &'a str,
+    session: String,
+    armed: bool,
+}
+
+impl Drop for AbandonedChild<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        {
+            let registry = &self.delegation.registry;
+            let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+            registry.live.remove(self.id);
+            registry.finished.remove(self.id);
+        }
+        crate::terminal::forget_session(&self.session);
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let session = std::mem::take(&mut self.session);
+            runtime.spawn(async move { crate::execute_code::end_session(&session).await });
+        }
+    }
+}
+
 async fn run_child(
     index: usize,
     subagent_id: String,
@@ -671,6 +699,12 @@ async fn run_child(
     let (stop_flag, steer_queue) = family
         .delegation
         .register_live(subagent_id.clone(), task.goal.clone());
+    let mut abandoned = AbandonedChild {
+        delegation: family.delegation,
+        id: &subagent_id,
+        session: format!("{}#child{index}", family.session),
+        armed: true,
+    };
     let inner = run_child_inner(
         ChildRunSpec {
             index,
@@ -706,6 +740,7 @@ async fn run_child(
         }
         _ => inner.await,
     };
+    abandoned.armed = false;
     let missed = family
         .delegation
         .finish_live(&subagent_id, task.clone(), run.history.take());
@@ -886,6 +921,9 @@ async fn run_child_inner(spec: ChildRunSpec<'_>, family: &Family<'_>) -> ChildRu
             }
             Err(error) => {
                 let message = match error {
+                    TurnError::Provider(ProviderError::Upstream { message, .. }) => {
+                        format!("provider error: {message}")
+                    }
                     TurnError::Provider(error) => format!("{error:?}"),
                     TurnError::InvalidCompletion => {
                         "The provider returned an invalid completion.".to_owned()
