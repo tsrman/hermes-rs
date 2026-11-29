@@ -25,6 +25,8 @@ pub struct SessionWriter<'a> {
     started_at: f64,
     planned_id: Option<String>,
     resume: Option<ResumeState>,
+    caller_history: bool,
+    carry_history: bool,
 }
 
 fn generate_session_id(started_at: f64) -> String {
@@ -59,6 +61,8 @@ impl<'a> SessionWriter<'a> {
             started_at,
             planned_id: Some(generate_session_id(started_at)),
             resume: None,
+            caller_history: false,
+            carry_history: false,
         })
     }
 
@@ -213,6 +217,27 @@ impl<'a> SessionWriter<'a> {
             .or(self.planned_id.as_deref())
     }
 
+    /// The turn continues a conversation its caller keeps, not the stored transcript: only the
+    /// turn's own messages are saved, and a compaction of the caller's messages is not.
+    pub fn use_caller_history(&mut self) {
+        self.caller_history = true;
+    }
+
+    /// Save the replayed conversation along with the turn when this starts a new session.
+    pub fn carry_history(&mut self) {
+        self.carry_history = true;
+    }
+
+    /// The claim on the resumed session, to renew while a long turn runs.
+    pub fn lease(&self) -> Option<SessionLease> {
+        let (root, holder) = self.resume.as_ref()?.lease();
+        Some(SessionLease {
+            path: self.profile.join("state.db"),
+            root,
+            holder,
+        })
+    }
+
     pub fn saved_model(&self) -> Option<&str> {
         self.resume.as_ref().and_then(ResumeState::model)
     }
@@ -243,7 +268,7 @@ impl<'a> SessionWriter<'a> {
         let path = self.profile.join("state.db");
         let ended_at = timestamp().max(self.started_at);
         if let Some(resume) = self.resume.as_mut() {
-            return resume.append(turn, self.started_at, ended_at);
+            return resume.append(turn, self.started_at, ended_at, self.caller_history);
         }
         if !database_exists(&path)? {
             fs::create_dir_all(self.profile)?;
@@ -308,14 +333,41 @@ impl<'a> SessionWriter<'a> {
              VALUES (?1, 'cli', 'cli', ?2, ?3, ?4, ?5, ?6, ?7, 'agent_close', ?7)",
             params![id, turn.model, turn.system_prompt, cwd.to_str(), profile_name, self.started_at, ended_at],
         )?;
+        let carried: &[Value] = if self.carry_history {
+            &turn.replayed_history
+        } else {
+            &[]
+        };
         let tool_call_count =
-            insert_messages(&transaction, &id, &turn.messages, self.started_at, ended_at)?;
+            insert_messages(&transaction, &id, carried, self.started_at, ended_at)?
+                + insert_messages(&transaction, &id, &turn.messages, self.started_at, ended_at)?;
         transaction.execute(
             "UPDATE sessions SET message_count = ?2, tool_call_count = ?3 WHERE id = ?1",
-            params![id, turn.messages.len() as i64, tool_call_count as i64],
+            params![
+                id,
+                (carried.len() + turn.messages.len()) as i64,
+                tool_call_count as i64
+            ],
         )?;
         transaction.commit()?;
         Ok(id)
+    }
+}
+
+/// A claim on a session that can be renewed from another thread than its writer's.
+#[derive(Clone)]
+pub struct SessionLease {
+    path: std::path::PathBuf,
+    root: String,
+    holder: String,
+}
+
+impl SessionLease {
+    pub fn renew(&self) -> Result<(), StorageError> {
+        retry_busy(|| {
+            let connection = open_write(&self.path)?;
+            super::resume::renew_lease(&connection, &self.root, &self.holder)
+        })
     }
 }
 
@@ -576,5 +628,57 @@ mod tests {
             .recent(10, Some("unique-delete-token-alpha"))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn a_lease_is_renewed_from_outside_its_writer_until_it_is_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let turn = CompletedTurn {
+            model: "test-model".into(),
+            final_response: "answer".into(),
+            system_prompt: "system".into(),
+            replayed_history: Vec::new(),
+            messages: vec![
+                serde_json::json!({"role": "user", "content": "question"}),
+                serde_json::json!({"role": "assistant", "content": "answer"}),
+            ],
+            compaction: None,
+            input_tokens: 0,
+            output_tokens: 0,
+            context_tokens: 0,
+            context_estimated: false,
+        };
+        let id = SessionWriter::prepare(dir.path())
+            .unwrap()
+            .save(&turn, dir.path())
+            .unwrap();
+        let writer = SessionWriter::prepare_resume(dir.path(), &id).unwrap();
+        let lease = writer.lease().unwrap();
+        let db = open_write(&dir.path().join("state.db")).unwrap();
+        let expire_in = |seconds: f64| {
+            db.execute(
+                "UPDATE session_turn_leases SET expires_at = ?1",
+                [timestamp() + seconds],
+            )
+            .unwrap();
+        };
+        let left = || -> f64 {
+            let at: f64 = db
+                .query_row("SELECT expires_at FROM session_turn_leases", [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            at - timestamp()
+        };
+        expire_in(20.0);
+        lease.renew().unwrap();
+        assert!(left() > 200.0);
+        // Somebody else may have claimed the session since: an expired claim is not revived.
+        expire_in(-1.0);
+        assert!(matches!(
+            lease.renew(),
+            Err(StorageError::SessionChanged(_))
+        ));
+        assert!(left() < 0.0);
     }
 }

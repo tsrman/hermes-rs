@@ -145,12 +145,11 @@ impl TurnHistory {
         self.compaction.is_some()
     }
 
-    /// Seed an empty history with prior conversation messages (e.g. from `POST /v1/runs`
-    /// `conversation_history` when resuming in a fresh sandbox without `state.db`).
-    pub fn seed_messages(&mut self, messages: Vec<Value>) {
-        if self.messages.is_empty() {
-            self.messages = messages;
-        }
+    /// Continue from the conversation a caller keeps itself (`conversation_history` of
+    /// `POST /v1/runs`) instead of the stored one.
+    pub fn replace_messages(&mut self, messages: Vec<Value>) {
+        self.messages = messages;
+        self.compaction = None;
     }
 
     pub fn capture_prompt(

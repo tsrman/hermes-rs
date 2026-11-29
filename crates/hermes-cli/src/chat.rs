@@ -592,13 +592,38 @@ pub(crate) fn prepare_gateway_request(
     Ok(request)
 }
 
+/// Renews the claim on a session until it is dropped.
+struct LeaseKeeper(tokio::task::JoinHandle<()>);
+
+impl LeaseKeeper {
+    fn start(lease: hermes_runtime::storage::SessionLease) -> Self {
+        let period = Duration::from_secs(60);
+        Self(tokio::spawn(async move {
+            let mut refresh = interval_at(Instant::now() + period, period);
+            loop {
+                refresh.tick().await;
+                let lease = lease.clone();
+                if let Ok(Err(error)) = tokio::task::spawn_blocking(move || lease.renew()).await {
+                    eprintln!("gateway session lease renewal failed: {error}");
+                }
+            }
+        }))
+    }
+}
+
+impl Drop for LeaseKeeper {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_gateway_turn<E, A, F>(
     home: Option<&Path>,
     request: ChatRequest,
-    history: &mut hermes_runtime::turn::TurnHistory,
+    session_history: &mut hermes_runtime::turn::TurnHistory,
     db_session_id: &mut Option<String>,
-    seed_history: Option<Vec<serde_json::Value>>,
+    caller_history: Option<Vec<serde_json::Value>>,
     mcp_pool: &McpPool,
     cancel_flag: &std::sync::atomic::AtomicBool,
     mut on_event: E,
@@ -636,18 +661,26 @@ where
         None
     };
 
-    // C3: if the in-memory SessionEntry was evicted while its `db_session_id` was retained,
-    // restore conversation history from SQLite before running the next turn.
-    if resumed_from_db && history.is_empty() {
-        if let Some(w) = writer.as_mut() {
-            *history = w.take_history();
-        }
-    }
+    // Keep the claim on the session for as long as the run takes.
+    let _lease = writer
+        .as_ref()
+        .and_then(SessionWriter::lease)
+        .map(LeaseKeeper::start);
 
-    if let Some(msgs) = seed_history {
-        if !msgs.is_empty() {
-            history.seed_messages(msgs);
+    // The stored transcript is what the save compares with and what survives a restart, so it
+    // is read for every run; the copy in memory serves a session that could not be resumed.
+    let mut history = match writer.as_mut().filter(|_| resumed_from_db) {
+        Some(writer) => writer.take_history(),
+        None => session_history.clone(),
+    };
+    if let Some(messages) = caller_history.filter(|messages| !messages.is_empty()) {
+        // The caller's conversation replaces the stored one for this run.
+        history.replace_messages(messages);
+        if let Some(writer) = writer.as_mut() {
+            writer.use_caller_history();
         }
+    } else if let Some(writer) = writer.as_mut() {
+        writer.carry_history();
     }
 
     let model = request
@@ -864,7 +897,7 @@ where
                     Ok(saved_id) => *db_session_id = Some(saved_id),
                     Err(err) => {
                         eprintln!("gateway session save failed: {err}");
-                        *history = turn.into_history();
+                        *session_history = turn.into_history();
                         let msg = format!("failed saving session: {err}");
                         return Ok(GatewayTurnResult {
                             status: GatewayTurnStatus::Failed(msg.clone()),
@@ -875,7 +908,7 @@ where
                     }
                 }
             }
-            *history = turn.into_history();
+            *session_history = turn.into_history();
             Ok(GatewayTurnResult {
                 status: GatewayTurnStatus::Completed,
                 output,
@@ -894,7 +927,7 @@ where
                     }
                 }
             }
-            *history = turn.into_history();
+            *session_history = turn.into_history();
             Ok(GatewayTurnResult {
                 status: GatewayTurnStatus::Interrupted,
                 output,
@@ -913,7 +946,7 @@ where
                     }
                 }
             }
-            *history = turn.into_history();
+            *session_history = turn.into_history();
             let output = if !final_resp.trim().is_empty() {
                 final_resp
             } else if !iteration_summary.trim().is_empty() {
@@ -938,7 +971,7 @@ where
                         Err(error) => eprintln!("gateway failed-turn session save failed: {error}"),
                     }
                 }
-                *history = turn.into_history();
+                *session_history = turn.into_history();
             }
             let msg = match err {
                 TurnError::Provider(ProviderError::HttpStatus(code)) => {
