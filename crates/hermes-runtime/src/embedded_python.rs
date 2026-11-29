@@ -3821,6 +3821,25 @@ mod tests {
                                 json!({"output": format!("ran:{cmd}\n"), "exit_code": 0})
                             }
                         }
+                        "terminal_argv" => {
+                            let joined = args["argv"]
+                                .as_array()
+                                .map(|items| {
+                                    items
+                                        .iter()
+                                        .filter_map(Value::as_str)
+                                        .collect::<Vec<_>>()
+                                        .join(" ")
+                                })
+                                .unwrap_or_default();
+                            if joined.contains("DENY_ME") {
+                                json!({"error": "approval_denied: user rejected command"})
+                            } else if joined.contains("FAIL_ME") {
+                                json!({"output": "boom\n", "exit_code": 2})
+                            } else {
+                                json!({"output": format!("ran:{joined}\n"), "exit_code": 0})
+                            }
+                        }
                         other => json!({"error": format!("unexpected {other}")}),
                     };
                     assert!(kernel.send_tool_reply(val));
