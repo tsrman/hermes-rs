@@ -258,6 +258,8 @@ pub struct ApiServerSettings {
     pub key: Option<String>,
     /// Allowed browser `Origin` headers (empty = reject all cross-origin requests).
     pub cors_origins: Vec<String>,
+    /// Additional allowed HTTP `Host` header hostnames/IPs (e.g. LAN DNS names behind a proxy).
+    pub allowed_hosts: Vec<String>,
 }
 
 impl Default for ApiServerSettings {
@@ -269,6 +271,7 @@ impl Default for ApiServerSettings {
             port: 8642,
             key: None,
             cors_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
         }
     }
 }
@@ -376,6 +379,45 @@ impl ApiServerSettings {
                 }
             }
         }
+        let mut allowed_hosts = Vec::new();
+        let raw_hosts = extra
+            .get("allowed_hosts")
+            .or_else(|| section.get("allowed_hosts"));
+        match raw_hosts {
+            Some(serde_yaml::Value::Sequence(items)) => {
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        let expanded = expand_env(s, secrets);
+                        let trimmed = expanded.trim();
+                        if !trimmed.is_empty() {
+                            allowed_hosts.push(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+            Some(serde_yaml::Value::String(s)) => {
+                for part in expand_env(s, secrets).split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        allowed_hosts.push(trimmed.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if allowed_hosts.is_empty() {
+            if let Some(env_val) = std::env::var("API_SERVER_ALLOWED_HOSTS")
+                .ok()
+                .or_else(|| secrets.get("API_SERVER_ALLOWED_HOSTS").cloned())
+            {
+                for part in env_val.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        allowed_hosts.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
         Self {
             enabled,
             enabled_explicit,
@@ -383,6 +425,7 @@ impl ApiServerSettings {
             port,
             key,
             cors_origins,
+            allowed_hosts,
         }
     }
 }

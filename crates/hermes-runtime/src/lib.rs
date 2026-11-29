@@ -48,6 +48,7 @@ pub mod redact;
 pub mod scratch;
 mod session_search;
 mod skill_ledger;
+pub use skill_ledger::sha256_hex;
 mod skill_lint;
 mod skill_manage;
 mod skills;

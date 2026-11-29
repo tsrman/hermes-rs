@@ -37,6 +37,11 @@ pub struct ApprovalRequest {
     pub content: String,
     pub action: ApprovalAction,
     pub timeout_secs: u32,
+    /// Original unescaped `argv` for direct `CreateProcessW` launches (`terminal_argv`); inspected
+    /// by `ApprovalPolicy::{decide, explain, remember, remember_always}` instead of the human
+    /// display `content` so downstream handlers never diverge from the initial decision (B1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -472,6 +477,9 @@ impl<'a> FileWorkspace<'a> {
             .iter()
             .any(|profile| path.starts_with(profile))
             || relative.components().any(protected_component)
+            || has_protected_subpath(relative)
+            || has_protected_subpath(path)
+            || is_home_credential_file(path, home_directory().as_deref())
         {
             return Err(
                 "Path belongs to a protected profile, credential store or repository metadata"
@@ -525,6 +533,7 @@ impl<'a> FileWorkspace<'a> {
                 ApprovalAction::CreateFile
             },
             timeout_secs: seconds,
+            argv: None,
         };
         let decision = request_approval(request, policy, approve).await;
         if !matches!(decision, ApprovalDecision::Approved) {
@@ -1050,12 +1059,31 @@ pub(crate) fn check_protected_read_path(
     Ok(())
 }
 
-/// Reject mutating (renaming/removing) a directory that contains a protected Hermes/HSR profile
-/// store or any protected secret/credential path (`.env`, `.ssh`, `.git`, `.kube`, `.docker`,
-/// `.gnupg`, `.config/gh`, etc.), so moving an ancestor folder cannot detach secrets from their
-/// protected location (C5 + H6).
+fn home_directory() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())?;
+    let home = PathBuf::from(home);
+    Some(home.canonicalize().unwrap_or(home))
+}
+
+/// The reference's `HOME_CREDENTIAL_FILES`: single-file credential stores, which are the person's
+/// own only in the home directory. A project's `.npmrc` or `.netrc` stays an ordinary file.
+fn is_home_credential_file(path: &Path, home: Option<&Path>) -> bool {
+    path.parent().is_some_and(|parent| home == Some(parent))
+        && path
+            .components()
+            .next_back()
+            .is_some_and(protected_sandbox_credential_file)
+}
+
+/// Reject moving or removing a directory that holds a Hermes/HSR profile store, and moving one when
+/// that would strip a secret in it of its protection. `.env`, `.git` or `.kube` are recognized by
+/// their own name and stay protected wherever their parent goes, so a project with a `.git` can be
+/// renamed; `.config/gh` is recognized by its parent too, so `.config` cannot (C4, C5, H6).
 pub(crate) fn check_not_ancestor_of_protected_profile(
     target: &Path,
+    destination: Option<&Path>,
     profile: Option<&Path>,
 ) -> Result<(), String> {
     let canon = target.canonical().unwrap_or_else(|_| target.to_path_buf());
@@ -1067,59 +1095,61 @@ pub(crate) fn check_not_ancestor_of_protected_profile(
     {
         return Err("Refusing to move or remove a directory containing a protected profile".into());
     }
-    if let Ok(meta) = std::fs::symlink_metadata(&canon) {
-        if meta.is_dir() && dir_contains_protected_entry(&canon, &protected_profiles)? {
-            return Err(
-                "Refusing to move or remove a directory containing protected secret or credential files"
-                    .into(),
-            );
-        }
+    let Some(destination) = destination else {
+        return Ok(());
+    };
+    match std::fs::symlink_metadata(&canon) {
+        Ok(meta) if meta.is_dir() => check_move_keeps_protection(&canon, destination),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
-fn dir_contains_protected_entry(
-    dir: &Path,
-    protected_profiles: &[PathBuf],
-) -> Result<bool, String> {
+fn is_protected_entry(path: &Path) -> bool {
+    path.components().any(protected_component)
+        || path.components().any(protected_sandbox_credential_file)
+        || has_protected_subpath(path)
+        || crate::redact::is_secret_file_arg(&path.display().to_string(), &[])
+        || crate::redact::is_secret_file_arg(&normalize_ntfs_path_for_secret_check(path), &[])
+}
+
+fn check_move_keeps_protection(source: &Path, destination: &Path) -> Result<(), String> {
+    // The longest name that identifies a secret has three parts (`.local/share/keyrings`). Deeper
+    // entries are identified without the directory being moved, so they need no look.
+    const MAX_DEPTH: usize = 3;
     const MAX_WALK_ENTRIES: usize = 50_000;
-    let profile_refs: Vec<&Path> = protected_profiles.iter().map(PathBuf::as_path).collect();
-    let mut stack = vec![dir.to_path_buf()];
+    let mut stack = vec![(source.to_path_buf(), destination.to_path_buf(), 1usize)];
     let mut visited = 0usize;
-    while let Some(cur) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+    while let Some((from, to, depth)) = stack.pop() {
+        // Fail closed if a subdirectory is unreadable (`os.chmod(dir, 0)` before `os.rename`).
+        let entries = std::fs::read_dir(&from).map_err(|_| {
+            "Refusing to move a directory with unreadable subdirectories".to_owned()
+        })?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|_| "Refusing to move a directory with unreadable entries".to_owned())?;
             visited += 1;
             if visited > MAX_WALK_ENTRIES {
                 return Err(
-                    "Refusing to move or remove a directory too large to verify for protected secrets"
+                    "Refusing to move a directory too large to verify for protected secrets".into(),
+                );
+            }
+            let old = entry.path();
+            let new = to.join(entry.file_name());
+            if is_protected_entry(&old) && !is_protected_entry(&new) {
+                return Err(
+                    "Refusing to move a directory containing protected secret or credential files"
                         .into(),
                 );
             }
-            let path = entry.path();
-            if path.components().any(protected_component)
-                || path.components().any(protected_sandbox_credential_file)
-                || has_protected_subpath(&path)
-            {
-                return Ok(true);
-            }
-            let path_str = path.display().to_string();
-            let norm_str = normalize_ntfs_path_for_secret_check(&path);
-            if crate::redact::is_secret_file_arg(&path_str, &profile_refs)
-                || crate::redact::is_secret_file_arg(&norm_str, &profile_refs)
-            {
-                return Ok(true);
-            }
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_dir() && !ft.is_symlink() {
-                    stack.push(path);
-                }
+            let kind = entry
+                .file_type()
+                .map_err(|_| "Refusing to move a directory with unreadable entries".to_owned())?;
+            if kind.is_dir() && depth < MAX_DEPTH {
+                stack.push((old, new, depth + 1));
             }
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 fn strip_ntfs_component_suffix(raw: &str) -> &str {
@@ -1171,10 +1201,15 @@ fn has_protected_subpath(path: &Path) -> bool {
                     | "hub"
                     | "pip"
                     | "sops"
+                    | "rclone"
                     | "aws"
                     | "docker"
                     | "kube"
             ))
+            || (a == ".docker" && (matches!(b, "config.json" | "contexts") || b.ends_with(".pem")))
+            || (a == ".claude" && b == ".credentials.json")
+            || (a == ".codex" && b == "auth.json")
+            || (a == ".m2" && b == "settings.xml")
             || (a == ".cargo" && matches!(b, "credentials" | "credentials.toml"))
             || (a == ".gem" && b == "credentials")
         {
@@ -1182,13 +1217,21 @@ fn has_protected_subpath(path: &Path) -> bool {
         }
     }
     for win in segs.windows(3) {
-        if win[0] == ".local" && win[1] == "share" && win[2] == "keyrings" {
+        // Linux keyrings + Windows Roaming credential stores (C5).
+        if (win[0] == ".local" && win[1] == "share" && win[2] == "keyrings")
+            || (win[0] == "appdata"
+                && win[1] == "roaming"
+                && matches!(win[2].as_str(), "gcloud" | "github cli" | "gnupg"))
+        {
             return true;
         }
     }
     false
 }
 
+/// Credential files blocked for direct reads/renames inside the embedded Python sandbox (C5, H2,
+/// H3), kept separate from `protected_component` so normal `read_file` redaction tests on project
+/// `.netrc`/`.npmrc` continue to work without breaking project workflows.
 fn protected_sandbox_credential_file(component: Component<'_>) -> bool {
     let raw = component.as_os_str().to_string_lossy().to_ascii_lowercase();
     let name = strip_ntfs_component_suffix(&raw);
@@ -1217,13 +1260,17 @@ fn protected_component(component: Component<'_>) -> bool {
                 | ".ssh"
                 | ".aws"
                 | ".kube"
-                | ".docker"
                 | ".gnupg"
                 | ".azure"
                 | ".boto"
                 | ".gcloud"
                 | ".password-store"
                 | ".pki"
+                | ".vault-token"
+                | ".terraform.d"
+                | ".s3cfg"
+                | ".bash_history"
+                | ".zsh_history"
                 | ".hermes"
                 | ".hsr"
                 | "vault"
@@ -1273,7 +1320,7 @@ pub(crate) async fn request_approval<A, F>(
     approve: &mut A,
 ) -> ApprovalDecision
 where
-    A: FnMut(ApprovalRequest) -> F,
+    A: FnMut(ApprovalRequest) -> F + ?Sized,
     F: Future<Output = ApprovalDecision>,
 {
     // What the rules already decide costs the person nothing, so it is settled before the clock
@@ -1700,6 +1747,7 @@ mod limit_tests {
             content: "print(1)".into(),
             action: ApprovalAction::RunCode,
             timeout_secs: 5,
+            argv: None,
         };
 
         let yolo = ApprovalPolicy::new(ApprovalSettings {
@@ -1760,5 +1808,100 @@ mod limit_tests {
                 .contains("ok spillover"),
             "expected spillover cache read to succeed, got: {ok}"
         );
+    }
+
+    #[test]
+    fn project_docker_files_allowed_while_docker_config_and_windows_roaming_creds_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".docker/contexts/meta")).unwrap();
+        std::fs::write(root.join(".docker/Dockerfile"), "FROM alpine:3.20\n").unwrap();
+        std::fs::write(root.join(".docker/config.json"), r#"{"auths":{}}"#).unwrap();
+        std::fs::write(root.join(".docker/contexts/meta/key.pem"), "private-key").unwrap();
+        std::fs::create_dir_all(root.join(".kube")).unwrap();
+        std::fs::write(root.join(".kube/config"), "kube-secret").unwrap();
+        std::fs::create_dir_all(root.join(".gnupg")).unwrap();
+        std::fs::write(root.join(".gnupg/private.key"), "gpg-secret").unwrap();
+        std::fs::create_dir_all(root.join(".azure")).unwrap();
+        std::fs::write(root.join(".azure/accessTokens.json"), "az-secret").unwrap();
+        std::fs::create_dir_all(root.join(".password-store")).unwrap();
+        std::fs::write(root.join(".password-store/bank.gpg"), "pass-secret").unwrap();
+
+        std::fs::create_dir_all(root.join(".terraform.d")).unwrap();
+        for file in [
+            ".docker/ca.pem",
+            ".vault-token",
+            ".s3cfg",
+            ".terraform.d/credentials.tfrc.json",
+            ".bash_history",
+        ] {
+            std::fs::write(root.join(file), "synthetic-secret").unwrap();
+        }
+
+        // C1 + H2: project `.docker/Dockerfile` is readable via `read_file`, while home credential
+        // stores and `.docker/{config.json,contexts}` are blocked by `FileWorkspace`.
+        let mut workspace = FileWorkspace::new(root, None);
+        let ok = workspace.read(&json!({"path": ".docker/Dockerfile"}).to_string());
+        assert!(
+            ok["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("FROM alpine:3.20"),
+            "project .docker/Dockerfile must remain readable: {ok}"
+        );
+        for blocked in [
+            ".docker/config.json",
+            ".docker/contexts/meta/key.pem",
+            ".kube/config",
+            ".gnupg/private.key",
+            ".azure/accessTokens.json",
+            ".password-store/bank.gpg",
+            ".docker/ca.pem",
+            ".vault-token",
+            ".s3cfg",
+            ".terraform.d/credentials.tfrc.json",
+            ".bash_history",
+        ] {
+            let res = workspace.read(&json!({"path": blocked}).to_string());
+            assert!(
+                res["error"].is_string(),
+                "{blocked} must be blocked by FileWorkspace: {res}"
+            );
+        }
+
+        // C5 + H3: Windows AppData/Roaming credential stores and extra home stores blocked in sandbox.
+        for rel in [
+            "AppData/Roaming/gcloud/credentials.db",
+            "AppData/Roaming/GitHub CLI/hosts.yml",
+            "AppData/Roaming/gnupg/secring.gpg",
+            ".claude/.credentials.json",
+            ".codex/auth.json",
+            ".config/rclone/rclone.conf",
+            ".vault-token",
+            ".terraform.d/credentials.tfrc.json",
+            ".m2/settings.xml",
+            ".s3cfg",
+            ".bash_history",
+        ] {
+            let p = root.join(rel);
+            assert!(
+                check_protected_read_path(&p, None).is_err(),
+                "expected sandbox read of {rel} to be blocked"
+            );
+        }
+    }
+
+    #[test]
+    fn credential_files_are_protected_in_the_home_directory_only() {
+        let home = Path::new("/home/someone");
+        for name in [".netrc", "_netrc", ".npmrc", ".pgpass", ".git-credentials"] {
+            assert!(is_home_credential_file(&home.join(name), Some(home)));
+            assert!(!is_home_credential_file(
+                &home.join("project").join(name),
+                Some(home)
+            ));
+            assert!(!is_home_credential_file(&home.join(name), None));
+        }
+        assert!(!is_home_credential_file(&home.join("notes"), Some(home)));
     }
 }

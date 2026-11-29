@@ -48,8 +48,10 @@ impl<'a> SessionWriter<'a> {
     pub fn prepare(profile: &'a Path) -> Result<Self, StorageError> {
         let path = profile.join("state.db");
         if database_exists(&path)? {
-            let connection = open_database(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-            verify_write_schema(&connection)?;
+            retry_busy(|| {
+                let connection = open_database(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+                verify_write_schema(&connection)
+            })?;
         }
         let started_at = timestamp();
         Ok(Self {
@@ -232,7 +234,12 @@ impl<'a> SessionWriter<'a> {
         resume.commit_compaction(history, ended_at)
     }
 
+    /// Save the turn. Each attempt is one transaction, so a busy database is safe to retry.
     pub fn save(&mut self, turn: &CompletedTurn, cwd: &Path) -> Result<String, StorageError> {
+        retry_busy(|| self.save_once(turn, cwd))
+    }
+
+    fn save_once(&mut self, turn: &CompletedTurn, cwd: &Path) -> Result<String, StorageError> {
         let path = self.profile.join("state.db");
         let ended_at = timestamp().max(self.started_at);
         if let Some(resume) = self.resume.as_mut() {
@@ -309,6 +316,62 @@ impl<'a> SessionWriter<'a> {
         )?;
         transaction.commit()?;
         Ok(id)
+    }
+}
+
+/// Run `attempt` again while the database is busy, for at most `BUSY_TIMEOUT`. SQLite reports some
+/// conflicts at once, without waiting for `busy_timeout`: switching to WAL, recovering the log after
+/// a crash, or the last connection closing while several runs of the gateway open the file.
+pub(super) fn retry_busy<T>(
+    mut attempt: impl FnMut() -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let started = std::time::Instant::now();
+    loop {
+        match attempt() {
+            Err(StorageError::Database(error))
+                if matches!(
+                    error.sqlite_error_code(),
+                    Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+                ) && started.elapsed() < super::BUSY_TIMEOUT =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
+}
+
+#[cfg(test)]
+mod busy_tests {
+    use super::*;
+
+    fn busy() -> StorageError {
+        StorageError::Database(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        ))
+    }
+
+    #[test]
+    fn a_busy_database_is_retried_and_other_errors_are_not() {
+        let mut calls = 0;
+        let result = retry_busy(|| {
+            calls += 1;
+            if calls < 3 {
+                Err(busy())
+            } else {
+                Ok(calls)
+            }
+        });
+        assert!(matches!(result, Ok(3)));
+
+        let mut calls = 0;
+        let result: Result<(), _> = retry_busy(|| {
+            calls += 1;
+            Err(StorageError::InvalidTurn)
+        });
+        assert!(matches!(result, Err(StorageError::InvalidTurn)));
+        assert_eq!(calls, 1);
     }
 }
 

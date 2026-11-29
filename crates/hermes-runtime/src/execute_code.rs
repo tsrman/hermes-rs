@@ -109,7 +109,7 @@ pub(crate) fn schema(tools: &[&str]) -> Value {
         }
         #[cfg(not(unix))]
         text.push_str(
-            "\n\nBuilt-in RustPython + Office/Document/HTTP helpers (no system Python or Office required): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, http_request`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; enforced by SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled).",
+            "\n\nBuilt-in RustPython + Office/Document/HTTP helpers (no system Python or Office required): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, http_request`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).",
         );
         function["description"] = Value::String(text);
     }
@@ -685,7 +685,8 @@ pub(crate) fn pdf_read_tool(workspace_root: &Path, profile: Option<&Path>, args:
 
 /// Policy-gated HTTP(S) client for `execute_code` (`hermes_tools.http_request`, `urllib.request`,
 /// and `requests`). Enforces `website_policy` and `url_safety::is_safe_url` on the initial URL
-/// and on every redirect hop, caps request/response sizes, and never attaches host API keys.
+/// and on every redirect hop, caps request/response sizes, bypasses ambient proxy env vars so DNS
+/// pinning stays intact, and never attaches host API keys.
 pub(crate) async fn sandbox_http_request(
     args: &Value,
     web: Option<&crate::web_tools::WebSettings>,
@@ -1013,6 +1014,7 @@ async fn dispatch_sandbox_tool(
                     content: format!("HTTP {method} {target}"),
                     action: ApprovalAction::RunCommand,
                     timeout_secs,
+                    argv: None,
                 },
                 cx.options.approval_policy,
                 &mut ask,
@@ -1055,6 +1057,7 @@ async fn dispatch_sandbox_tool(
                 content: summary,
                 action,
                 timeout_secs,
+                argv: None,
             },
             cx.options.approval_policy,
             &mut ask,
@@ -1068,6 +1071,26 @@ async fn dispatch_sandbox_tool(
             "pptx_write" => office_tools::pptx_write(workspace_root, cx.options.profile, raw_args),
             _ => excel_tools::xlsx_write(workspace_root, cx.options.profile, raw_args),
         });
+    }
+
+    if name == "terminal_argv" {
+        if !allowed_tools.contains(&"terminal") {
+            return Ok(json!({"error": "terminal is not available in execute_code"}));
+        }
+        let mut args = match raw_args {
+            Value::Object(map) => map.clone(),
+            _ => Map::new(),
+        };
+        args.retain(|_, value| !value.is_null());
+        let text = Value::Object(args).to_string();
+        let outcome =
+            tokio::time::timeout_at(deadline.into(), crate::tools::terminal_argv_call(cx, &text))
+                .await;
+        *calls += 1;
+        return match outcome {
+            Ok(value) => Ok(value),
+            Err(_) => Err(()),
+        };
     }
 
     if !allowed_tools.contains(&name) {
@@ -1405,6 +1428,7 @@ pub(crate) fn call<'a>(
                     content: code.clone(),
                     action: ApprovalAction::RunCode,
                     timeout_secs: approval_timeout,
+                    argv: None,
                 },
                 cx.options.approval_policy,
                 &mut ask,
@@ -2249,87 +2273,221 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn terminal_argv_bridge_enforces_terminal_local_timeout_and_approval_policy() {
+        // H1 + H2: exercise `dispatch_sandbox_tool("terminal_argv", ...)` end-to-end through
+        // `tools::terminal_argv_call` -> `terminal::execute_argv` -> `ApprovalPolicy`.
+        let dir = tempfile::tempdir().unwrap();
+        let policy = crate::approval_policy::ApprovalPolicy::new(
+            crate::approval_policy::ApprovalSettings::default(),
+        );
+        let tool_policy = ToolPolicy::default();
+        let intent_ack = IntentAckContinuation::default();
+        let skills = crate::skills::SkillCatalog::default();
+        let route = ModelRoute {
+            provider: Provider::OpenAi(
+                OpenAiProvider::new("http://127.0.0.1:1/v1", "test-key", Duration::from_secs(5))
+                    .unwrap(),
+            ),
+            provider_name: "openai",
+            model: "test-model".into(),
+        };
+        let mut todo = TodoStore::default();
+        let mut memory_turn = MemoryTurn::default();
+        let mut files = FileWorkspace::new(dir.path(), None);
+
+        // 1. `terminal_local = false` must return `backend_unavailable` just like `terminal`.
+        let mut approve_deny = |_req: ApprovalRequest| -> BoxFuture<'_, ApprovalDecision> {
+            Box::pin(async { ApprovalDecision::Denied })
+        };
+        let mut opts_remote = test_turn_options(dir.path(), &tool_policy, &intent_ack, Some(5));
+        opts_remote.terminal_local = false;
+        opts_remote.approval_policy = Some(&policy);
+        let mut cx = ToolContext {
+            options: &opts_remote,
+            files: &mut files,
+            skills: &skills,
+            todo: &mut todo,
+            memory_turn: &mut memory_turn,
+            approve: &mut approve_deny,
+            route: &route,
+            fallbacks: &[],
+            tool_output: None,
+        };
+        let mut calls = 0usize;
+        let res_remote = dispatch_sandbox_tool(
+            "terminal_argv",
+            &json!({"argv": ["cmd.exe", "/c", "echo hi"]}),
+            &["terminal"],
+            dir.path(),
+            &mut cx,
+            Instant::now() + Duration::from_secs(10),
+            10,
+            &mut calls,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_remote["status"], "backend_unavailable", "{res_remote}");
+
+        // 2. `terminal_approval_timeout_secs = None` must return `approval_unavailable`.
+        let mut opts_no_timeout = test_turn_options(dir.path(), &tool_policy, &intent_ack, None);
+        opts_no_timeout.terminal_local = true;
+        opts_no_timeout.approval_policy = Some(&policy);
+        let mut cx2 = ToolContext {
+            options: &opts_no_timeout,
+            files: &mut files,
+            skills: &skills,
+            todo: &mut todo,
+            memory_turn: &mut memory_turn,
+            approve: &mut approve_deny,
+            route: &route,
+            fallbacks: &[],
+            tool_output: None,
+        };
+        let res_unavail = dispatch_sandbox_tool(
+            "terminal_argv",
+            &json!({"argv": ["cmd.exe", "/c", "echo hi"]}),
+            &["terminal"],
+            dir.path(),
+            &mut cx2,
+            Instant::now() + Duration::from_secs(10),
+            10,
+            &mut calls,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res_unavail["status"], "approval_unavailable",
+            "{res_unavail}"
+        );
+
+        // 3. On Windows, verify hardline `argv` is denied BEFORE calling `approve`, and `Ask`
+        // forwards `req.argv` intact so downstream handlers never re-decide on Debug display text.
+        #[cfg(target_os = "windows")]
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let prompts = Arc::new(AtomicUsize::new(0));
+            let p_ref = Arc::clone(&prompts);
+            let mut check_approve = move |req: ApprovalRequest| -> BoxFuture<'_, ApprovalDecision> {
+                p_ref.fetch_add(1, Ordering::SeqCst);
+                assert!(req.argv.is_some(), "Ask request must preserve argv");
+                Box::pin(async { ApprovalDecision::Denied })
+            };
+            let mut opts_win = test_turn_options(dir.path(), &tool_policy, &intent_ack, Some(5));
+            opts_win.terminal_local = true;
+            opts_win.approval_policy = Some(&policy);
+            let mut cx3 = ToolContext {
+                options: &opts_win,
+                files: &mut files,
+                skills: &skills,
+                todo: &mut todo,
+                memory_turn: &mut memory_turn,
+                approve: &mut check_approve,
+                route: &route,
+                fallbacks: &[],
+                tool_output: None,
+            };
+            let denied_hardline = dispatch_sandbox_tool(
+                "terminal_argv",
+                &json!({"argv": [r"C:\Windows\System32\format.com", "C:"]}),
+                &["terminal"],
+                dir.path(),
+                &mut cx3,
+                Instant::now() + Duration::from_secs(10),
+                10,
+                &mut calls,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                denied_hardline["status"], "approval_denied",
+                "{denied_hardline}"
+            );
+            assert_eq!(prompts.load(Ordering::SeqCst), 0);
+
+            let asked = dispatch_sandbox_tool(
+                "terminal_argv",
+                &json!({"argv": ["powershell", "ls\nRemove-Item -Recurse -Force C:\\x"]}),
+                &["terminal"],
+                dir.path(),
+                &mut cx3,
+                Instant::now() + Duration::from_secs(10),
+                10,
+                &mut calls,
+            )
+            .await
+            .unwrap();
+            assert_eq!(asked["status"], "approval_denied", "{asked}");
+            assert_eq!(prompts.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    /// Runs this test again in a process of its own, where `HTTP_PROXY` names a trap: setting it
+    /// here would reach every other test that makes a request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn sandbox_http_request_ignores_env_proxy_and_pins_dns() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_addr = target_listener.local_addr().unwrap();
-        let target_srv = tokio::spawn(async move {
-            if let Ok((mut s, _)) = target_listener.accept().await {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf).await;
-                let _ = s
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndirect",
-                    )
-                    .await;
-            }
-        });
+        const TARGET: &str = "HSR_TEST_PROXY_TARGET";
+        if let Ok(target) = std::env::var(TARGET) {
+            let web = crate::web_tools::WebSettings {
+                allow_private_urls: true,
+                ..Default::default()
+            };
+            let reply = sandbox_http_request(
+                &json!({"url": target, "method": "GET"}),
+                Some(&web),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["status"], 200, "{reply}");
+            assert_eq!(reply["body_b64"], "ZGlyZWN0", "{reply}");
+            return;
+        }
 
-        // Trap proxy: if `sandbox_http_request` honored HTTP_PROXY, this would intercept the request.
-        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = proxy_listener.local_addr().unwrap();
+        async fn answer_once(listener: TcpListener, body: &'static str, hit: Arc<AtomicBool>) {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                hit.store(true, Ordering::SeqCst);
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        }
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/ping", target.local_addr().unwrap());
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let target_hit = Arc::new(AtomicBool::new(false));
         let proxy_hit = Arc::new(AtomicBool::new(false));
-        let proxy_hit_srv = Arc::clone(&proxy_hit);
-        let proxy_srv = tokio::spawn(async move {
-            if let Ok((mut s, _)) = proxy_listener.accept().await {
-                proxy_hit_srv.store(true, Ordering::SeqCst);
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf).await;
-                let _ = s
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied",
-                    )
-                    .await;
-            }
-        });
+        tokio::spawn(answer_once(target, "direct", Arc::clone(&target_hit)));
+        tokio::spawn(answer_once(proxy, "proxied", Arc::clone(&proxy_hit)));
 
-        let prev_http = std::env::var_os("HTTP_PROXY");
-        let prev_lower = std::env::var_os("http_proxy");
-        let prev_no = std::env::var_os("NO_PROXY");
-        let proxy_url = format!("http://{proxy_addr}");
-        std::env::set_var("HTTP_PROXY", &proxy_url);
-        std::env::set_var("http_proxy", &proxy_url);
-        std::env::remove_var("NO_PROXY");
-
-        let priv_web = crate::web_tools::WebSettings {
-            allow_private_urls: true,
-            ..Default::default()
-        };
-        let res = sandbox_http_request(
-            &json!({
-                "url": format!("http://{target_addr}/ping"),
-                "method": "GET",
-            }),
-            Some(&priv_web),
-            Instant::now() + Duration::from_secs(10),
-        )
-        .await
-        .unwrap();
-
-        match prev_http {
-            Some(v) => std::env::set_var("HTTP_PROXY", v),
-            None => std::env::remove_var("HTTP_PROXY"),
-        }
-        match prev_lower {
-            Some(v) => std::env::set_var("http_proxy", v),
-            None => std::env::remove_var("http_proxy"),
-        }
-        match prev_no {
-            Some(v) => std::env::set_var("NO_PROXY", v),
-            None => std::env::remove_var("NO_PROXY"),
-        }
-
-        assert_eq!(res["status"], 200, "{res}");
-        assert_eq!(res["body_b64"], "ZGlyZWN0", "{res}");
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "execute_code::tests::sandbox_http_request_ignores_env_proxy_and_pins_dns",
+            ])
+            .env(TARGET, target_url)
+            .env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .await
+            .unwrap();
         assert!(
-            !proxy_hit.load(Ordering::SeqCst),
-            "sandbox_http_request must ignore HTTP_PROXY so DNS pinning cannot be bypassed"
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
         );
-
-        target_srv.abort();
-        proxy_srv.abort();
+        // Also proves that the child ran the test at all.
+        assert!(target_hit.load(Ordering::SeqCst));
+        assert!(!proxy_hit.load(Ordering::SeqCst));
     }
 }

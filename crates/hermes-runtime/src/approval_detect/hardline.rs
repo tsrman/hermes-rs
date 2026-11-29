@@ -271,6 +271,326 @@ fn mark(command: &str, marker: &str, skip: &[(usize, usize)]) -> R<String> {
     mark_command_starts(&Text::new(command), marker, skip)
 }
 
+fn might_have_windows_command_form(command: &str) -> bool {
+    if command.contains('\\') || command.contains('^') {
+        return true;
+    }
+    let lower = command.to_ascii_lowercase();
+    lower.contains(".exe")
+        || lower.contains(".com")
+        || lower.contains(".bat")
+        || lower.contains(".cmd")
+        || lower.contains("cmd ")
+        || lower.contains("cmd\t")
+        || lower.contains("call ")
+        || lower.contains("start ")
+        || lower.contains("%comspec%")
+        || lower.contains('@')
+        || lower.contains('(')
+        || lower.contains("if ")
+        || lower.contains(" do ")
+}
+
+fn split_command_segments(command: &str) -> Vec<&str> {
+    let bytes = command.as_bytes();
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => {
+                quote = Some(b);
+                i += 1;
+            }
+            b'\n' | b'\r' | b';' => {
+                segments.push(&command[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'&' | b'|' => {
+                segments.push(&command[start..i]);
+                if i + 1 < bytes.len() && bytes[i + 1] == b {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    segments.push(&command[start..]);
+    segments
+}
+
+fn strip_carets_outside_quotes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote: Option<char> = None;
+    for ch in text.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+            out.push(ch);
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            out.push(ch);
+        } else if ch != '^' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn split_leading_token(segment: &str) -> (&str, &str, bool) {
+    let trimmed = segment.trim_start();
+    if trimmed.is_empty() {
+        return ("", "", false);
+    }
+    let first = trimmed.as_bytes()[0];
+    if (first == b'"' || first == b'\'') && trimmed.len() > 1 {
+        if let Some(close) = trimmed[1..].find(first as char) {
+            return (&trimmed[1..1 + close], &trimmed[2 + close..], true);
+        }
+    }
+    match trimmed.find(char::is_whitespace) {
+        Some(idx) => (&trimmed[..idx], &trimmed[idx..], false),
+        None => (trimmed, "", false),
+    }
+}
+
+fn strip_balanced_outer_quotes(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2 {
+        let b = trimmed.as_bytes();
+        let first = b[0];
+        if (first == b'"' || first == b'\'')
+            && b[trimmed.len() - 1] == first
+            && trimmed[1..trimmed.len() - 1].find(first as char).is_none()
+        {
+            return &trimmed[1..trimmed.len() - 1];
+        }
+    }
+    trimmed
+}
+
+fn strip_windows_exe_suffix(base: &str) -> (&str, bool) {
+    let trimmed = base.trim_end_matches(['.', ' ']);
+    let trimmed_changed = trimmed.len() != base.len();
+    let lower = trimmed.to_ascii_lowercase();
+    for suffix in [".exe", ".com", ".bat", ".cmd"] {
+        if lower.ends_with(suffix) && trimmed.len() > suffix.len() {
+            return (&trimmed[..trimmed.len() - suffix.len()], true);
+        }
+    }
+    (trimmed, trimmed_changed)
+}
+
+fn unwrap_cmd_rest(rest: &str) -> Option<&str> {
+    let mut cur = rest.trim_start();
+    while !cur.is_empty() {
+        let (tok, after, was_quoted) = split_leading_token(cur);
+        if was_quoted {
+            return None;
+        }
+        let lower = tok.to_ascii_lowercase();
+        // cmd.exe accepts the command glued to the switch: `cmd /cformat C:`, `cmd /c"format C:"`.
+        if lower.starts_with("/c") || lower.starts_with("/k") {
+            let inner = cur[2..].trim();
+            return (!inner.is_empty()).then_some(inner);
+        }
+        if lower.starts_with('/') {
+            cur = after.trim_start();
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn unwrap_start_rest(rest: &str) -> Option<&str> {
+    let mut cur = rest.trim_start();
+    let mut skipped_title = false;
+    while !cur.is_empty() {
+        let (tok, after, was_quoted) = split_leading_token(cur);
+        if was_quoted {
+            if !skipped_title && !after.trim().is_empty() {
+                // `start "title" "C:\...\format.com" C:` — first quoted arg is the window title.
+                skipped_title = true;
+                cur = after.trim_start();
+                continue;
+            }
+            return Some(cur);
+        }
+        if tok.starts_with('/') {
+            let lower = tok.to_ascii_lowercase();
+            cur = after.trim_start();
+            if lower == "/d" {
+                let (_, after_dir, _) = split_leading_token(cur);
+                cur = after_dir.trim_start();
+            }
+            continue;
+        }
+        return Some(cur);
+    }
+    None
+}
+
+/// cmd.exe's own rule for `/c "..."`: drop the first and the last quote, whatever is between.
+fn strip_first_and_last_quote(s: &str) -> Option<&str> {
+    let inner = s.trim().strip_prefix('"')?;
+    let end = inner.rfind('"')?;
+    Some(&inner[..end])
+}
+
+/// The command a cmd.exe `if` runs, after its condition.
+fn unwrap_if_rest(rest: &str) -> Option<&str> {
+    let mut cur = rest.trim_start();
+    loop {
+        let (tok, after, _) = split_leading_token(cur);
+        match tok.to_ascii_lowercase().as_str() {
+            "" => return None,
+            "not" | "/i" => cur = after.trim_start(),
+            "exist" | "defined" | "errorlevel" | "cmdextversion" => {
+                let (_, after, _) = split_leading_token(after);
+                return Some(after.trim());
+            }
+            word if word.contains("==") && !word.ends_with("==") => return Some(after.trim()),
+            word if word.ends_with("==") => {
+                let (_, after, _) = split_leading_token(after);
+                return Some(after.trim());
+            }
+            _ => {
+                // `A == B cmd`, `A equ B cmd`, or a quoted left side glued to `==`.
+                let (op, after_op, _) = split_leading_token(after);
+                let op = op.to_ascii_lowercase();
+                if op.starts_with("==") && op.len() > 2 {
+                    return Some(after_op.trim());
+                }
+                if matches!(
+                    op.as_str(),
+                    "==" | "equ" | "neq" | "lss" | "leq" | "gtr" | "geq"
+                ) {
+                    let (_, after, _) = split_leading_token(after_op);
+                    return Some(after.trim());
+                }
+                return None;
+            }
+        }
+    }
+}
+
+/// The command a cmd.exe `for ... do` runs.
+fn unwrap_for_rest(rest: &str) -> Option<&str> {
+    // ASCII lowercasing keeps byte offsets, so the position is valid in `rest`.
+    let lower = rest.to_ascii_lowercase();
+    let at = lower.find(" do ").or_else(|| lower.find(")do "))?;
+    Some(rest[at + 4..].trim())
+}
+
+fn push_nested_windows_command(inner: &str, depth: usize, out: &mut Vec<String>) {
+    let inner = inner.trim();
+    if inner.is_empty() {
+        return;
+    }
+    out.push(inner.to_owned());
+    for sub in split_command_segments(inner) {
+        collect_windows_segment_variants(sub, depth + 1, out);
+    }
+}
+
+fn collect_windows_segment_variants(segment: &str, depth: usize, out: &mut Vec<String>) {
+    const MAX_DEPTH: usize = 8;
+    let segment = segment.trim();
+    let trimmed = segment.trim_start_matches(['@', '(', ' ', '\t']);
+    if trimmed.is_empty() || depth > MAX_DEPTH {
+        return;
+    }
+    if trimmed.len() != segment.len() {
+        out.push(trimmed.to_owned());
+    }
+    let (tok_raw, rest, was_quoted) = split_leading_token(trimmed);
+    if tok_raw.is_empty() {
+        return;
+    }
+    let had_caret = tok_raw.contains('^');
+    let tok_clean = if had_caret {
+        tok_raw.replace('^', "")
+    } else {
+        tok_raw.to_owned()
+    };
+    let rest_no_caret = if rest.contains('^') {
+        strip_carets_outside_quotes(rest)
+    } else {
+        rest.to_owned()
+    };
+    if had_caret {
+        out.push(format!("{tok_clean}{rest_no_caret}"));
+    }
+    let has_dir = tok_clean.contains('\\') || tok_clean.contains('/');
+    let base = tok_clean.rsplit(['\\', '/']).next().unwrap_or(&tok_clean);
+    let (stem, suffix_or_dot_changed) = strip_windows_exe_suffix(base);
+    if !stem.is_empty() && (has_dir || was_quoted || suffix_or_dot_changed || had_caret) {
+        let base_trimmed = base.trim_end_matches(['.', ' ']);
+        if base_trimmed != stem {
+            out.push(format!("{base_trimmed}{rest_no_caret}"));
+        }
+        out.push(format!("{stem}{rest_no_caret}"));
+        if rest_no_caret.contains('\\') {
+            out.push(format!("{stem}{}", rest_no_caret.replace('\\', "/")));
+        }
+    }
+    let stem_lower = stem.to_ascii_lowercase();
+    if stem_lower == "cmd" || stem_lower == "%comspec%" {
+        if let Some(inner) = unwrap_cmd_rest(&rest_no_caret) {
+            push_nested_windows_command(strip_balanced_outer_quotes(inner), depth, out);
+            if let Some(stripped) = strip_first_and_last_quote(inner) {
+                push_nested_windows_command(stripped, depth, out);
+            }
+        }
+    } else if stem_lower == "call" {
+        push_nested_windows_command(strip_balanced_outer_quotes(&rest_no_caret), depth, out);
+    } else if stem_lower == "start" {
+        if let Some(inner) = unwrap_start_rest(&rest_no_caret) {
+            push_nested_windows_command(strip_balanced_outer_quotes(inner), depth, out);
+        }
+    } else if stem_lower == "if" {
+        if let Some(inner) = unwrap_if_rest(&rest_no_caret) {
+            push_nested_windows_command(inner, depth, out);
+        }
+    } else if stem_lower == "for" {
+        if let Some(inner) = unwrap_for_rest(&rest_no_caret) {
+            push_nested_windows_command(inner, depth, out);
+        }
+    }
+}
+
+fn windows_command_variants(command: &str) -> Vec<String> {
+    // A caret before a line break continues the line in cmd.exe.
+    let continued = command.replace("^\r\n", "").replace("^\n", "");
+    let mut variants = Vec::new();
+    if continued != command {
+        variants.push(continued.clone());
+    }
+    let command = continued;
+    for seg in split_command_segments(&command) {
+        collect_windows_segment_variants(seg, 0, &mut variants);
+    }
+    // Repeated segments cost a full analysis each, so drop the duplicates first.
+    let mut seen = HashSet::new();
+    variants.retain(|variant| seen.insert(variant.clone()));
+    variants
+}
+
 fn single_command_detection_variants(
     command: &str,
     eval_depth: usize,
@@ -288,10 +608,8 @@ fn single_command_detection_variants(
 
     let mut pending: Vec<(String, usize)> = vec![(normalized.clone(), eval_depth)];
     if has_windows_path(&command) {
-        let win_variant = normalize_command_for_detection(
-            &mask_quoted_newlines(&command.replace('\\', "/"))?,
-            env,
-        );
+        let slash_cmd = command.replace('\\', "/");
+        let win_variant = normalize_command_for_detection(&mask_quoted_newlines(&slash_cmd)?, env);
         if seen.fresh(&win_variant) {
             out.push(win_variant.clone());
             pending.push((win_variant, eval_depth));
@@ -302,6 +620,15 @@ fn single_command_detection_variants(
         );
         if seen.fresh(&marked_win) {
             out.push(marked_win);
+        }
+    }
+    if might_have_windows_command_form(&command) {
+        for extra in windows_command_variants(&command) {
+            let extra_norm = normalize_command_for_detection(&mask_quoted_newlines(&extra)?, env);
+            if seen.fresh(&extra_norm) {
+                out.push(extra_norm.clone());
+                pending.push((extra_norm, eval_depth));
+            }
         }
     }
     while let Some((source, depth)) = pending.pop() {

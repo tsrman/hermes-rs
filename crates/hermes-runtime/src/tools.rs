@@ -209,6 +209,33 @@ fn terminal_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFutur
     })
 }
 
+/// Shared internal dispatcher for Windows embedded Python `subprocess(..., shell=False)` direct
+/// `argv` calls so `terminal_local`, `terminal_approval_timeout_secs`, `state_key()`, and the
+/// active `FileWorkspace` match `terminal_call` identically (H1).
+pub(crate) async fn terminal_argv_call(cx: &mut ToolContext<'_, '_>, args: &str) -> Value {
+    if !cx.options.terminal_local {
+        return json!({
+            "error": "The configured terminal backend is unavailable in the Rust CLI.",
+            "status": "backend_unavailable"
+        });
+    }
+    let timeout = cx.options.terminal_approval_timeout_secs;
+    let defaults = terminal::TerminalSettings::default();
+    let settings = cx.options.terminal_env.unwrap_or(&defaults);
+    let session = cx.options.state_key();
+    terminal::execute_argv(
+        cx.files,
+        args,
+        timeout,
+        settings,
+        session,
+        cx.options.approval_policy,
+        cx.tool_output.clone(),
+        cx.approve,
+    )
+    .await
+}
+
 /// `process_manage` manages what `terminal(background=true)` starts, so it is offered with the
 /// Unix terminal unless the tool-search bridge hides it.
 fn process_manage_offered(env: &ToolEnv) -> bool {
@@ -437,6 +464,7 @@ async fn ask_questions(
         content: clarify::request_payload(&questions),
         action: ApprovalAction::Clarify,
         timeout_secs: limit,
+        argv: None,
     };
     let reply = match approve(request).await {
         ApprovalDecision::Answered(text) => {

@@ -1,3 +1,4 @@
+import contextlib
 import json
 import os
 import signal
@@ -2013,11 +2014,13 @@ class CliTest(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertEqual(result.stdout, "Ответ модели\n")
-        self.assertEqual(result.stderr.splitlines(), [
+        lines = result.stderr.splitlines()
+        self.assertEqual(lines[:-1], [
             'Tool started: "read_file"', 'Tool completed: "read_file"',
             'Tool started: "read_file"', 'Tool completed: "read_file"',
             "Iteration limit reached (2). Requesting summary.",
         ])
+        self.assertRegex(lines[-1], r"^Session: \S+$")
         self.assertEqual(len(requests), 3)
         second = requests[1]["messages"]
         summary = requests[2]["messages"]
@@ -2027,7 +2030,14 @@ class CliTest(unittest.TestCase):
         self.assertEqual(summary[-2]["tool_call_id"], "iteration-2")
         self.assertIn("summarizing what you've found", summary[-1]["content"])
         self.assertEqual(requests[0]["tools"], requests[2]["tools"])
-        self.assertFalse((self.workdir / "hermes" / "state.db").exists())
+        # The turn is saved, without the synthetic request for a summary.
+        with contextlib.closing(sqlite3.connect(self.workdir / "hermes" / "state.db")) as db:
+            saved = db.execute(
+                "SELECT role FROM messages WHERE session_id = ? ORDER BY id",
+                (lines[-1].removeprefix("Session: "),),
+            ).fetchall()
+        self.assertEqual([role for (role,) in saved],
+                         ["user", "assistant", "tool", "assistant", "tool", "assistant"])
 
     def test_rejects_tool_call_in_iteration_summary(self):
         result, requests = self.chat_with_profile("agent:\n  max_turns: 1\n")

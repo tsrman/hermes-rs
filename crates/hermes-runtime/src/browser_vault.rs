@@ -1135,6 +1135,7 @@ async fn confirm_payment_fill(
         content: clarify::request_payload(&questions),
         action: ApprovalAction::Clarify,
         timeout_secs: timeout,
+        argv: None,
     };
     match approve(req).await {
         ApprovalDecision::Approved => Ok(()),

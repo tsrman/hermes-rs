@@ -476,11 +476,7 @@ const MARKER_SLACK: usize = 8192;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Arguments {
-    #[serde(default)]
     command: String,
-    #[serde(default)]
-    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    argv: Option<Vec<String>>,
     workdir: Option<String>,
     timeout: Option<u32>,
     background: Option<bool>,
@@ -490,6 +486,70 @@ struct Arguments {
     notify_on_complete: Option<bool>,
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     watch_patterns: Option<Vec<String>>,
+}
+
+/// Internal-only arguments for direct `argv` execution from the embedded Python `subprocess`
+/// bridge (`shell=False` on Windows). Never exposed to the LLM `terminal` tool schema.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct ArgvArguments {
+    argv: Vec<String>,
+    workdir: Option<String>,
+    timeout: Option<u32>,
+}
+
+/// Internal-only direct `argv` execution used exclusively by `execute_code`'s embedded Python
+/// `subprocess(..., shell=False)` bridge on Windows (B1 / C6).
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_argv<A, F>(
+    workspace: &FileWorkspace<'_>,
+    arguments: &str,
+    approval_timeout: Option<u32>,
+    settings: &TerminalSettings,
+    session: &str,
+    policy: Option<&crate::approval_policy::ApprovalPolicy>,
+    live_output: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    approve: &mut A,
+) -> Value
+where
+    A: FnMut(ApprovalRequest) -> F + ?Sized,
+    F: Future<Output = ApprovalDecision>,
+{
+    let Some(approval_timeout) = approval_timeout.filter(|_| SUPPORTED) else {
+        return approval_error(ApprovalDecision::Unavailable);
+    };
+    #[cfg(target_os = "windows")]
+    {
+        windows_shell::execute_argv(
+            windows_shell::ExecContext {
+                workspace,
+                arguments,
+                approval_timeout,
+                settings,
+                session,
+                policy,
+                live_output,
+            },
+            approve,
+        )
+        .await
+        .unwrap_or_else(|error| json!({"error": error, "exit_code": -1, "status": "error"}))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (
+            workspace,
+            arguments,
+            approval_timeout,
+            settings,
+            session,
+            policy,
+            live_output,
+            approve,
+        );
+        json!({"error": "terminal_argv is only used on Windows", "exit_code": -1, "status": "error"})
+    }
 }
 
 /// The first and the last characters of what a command printed, 40% and 60% of the limit,
@@ -751,6 +811,7 @@ mod shell {
                 content: args.command.clone(),
                 action: ApprovalAction::RunCommand,
                 timeout_secs: approval_timeout,
+                argv: None,
             },
             policy,
             approve,
@@ -1484,39 +1545,12 @@ mod windows_shell {
         } = ctx;
         let args: Arguments = serde_json::from_str(arguments)
             .map_err(|_| "terminal expects a command and optional workdir and timeout")?;
-        // C6: When `argv` is supplied (embedded Python `subprocess` with `shell=False`), derive
-        // the approval display string directly from `argv` on the Rust side so it cannot diverge
-        // from the executed process, and spawn directly without `cmd.exe`.
-        let effective_command = if let Some(ref argv) = args.argv {
-            if argv.is_empty() || argv[0].trim().is_empty() {
-                return Err("argv must be a non-empty list with a non-empty program name".into());
-            }
-            let total_len: usize = argv.iter().map(|s| s.len() + 1).sum();
-            if total_len > 16 * 1024 || argv.iter().any(|s| s.contains('\0')) {
-                return Err("The command must be nonempty and no larger than 16 KiB".into());
-            }
-            argv.iter()
-                .map(|a| {
-                    if a.is_empty()
-                        || a.bytes()
-                            .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\\'))
-                    {
-                        format!("{a:?}")
-                    } else {
-                        a.clone()
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        } else {
-            if args.command.trim().is_empty()
-                || args.command.len() > 16 * 1024
-                || args.command.contains('\0')
-            {
-                return Err("The command must be nonempty and no larger than 16 KiB".into());
-            }
-            args.command.clone()
-        };
+        if args.command.trim().is_empty()
+            || args.command.len() > 16 * 1024
+            || args.command.contains('\0')
+        {
+            return Err("The command must be nonempty and no larger than 16 KiB".into());
+        }
         if args.background == Some(true) {
             return Err(
                 "Background processes need process_manage, which this session does not offer"
@@ -1529,9 +1563,123 @@ mod windows_shell {
         if !(1..=600).contains(&seconds) {
             return Err("terminal timeout must be between 1 and 600 seconds".into());
         }
+        let (verified_before, target, path, root) =
+            resolve_and_verify_workdir(workspace, session, args.workdir.as_deref())?;
+        let decision = request_approval(
+            ApprovalRequest {
+                target: target.clone(),
+                content: args.command.clone(),
+                action: ApprovalAction::RunCommand,
+                timeout_secs: approval_timeout,
+                argv: None,
+            },
+            policy,
+            approve,
+        )
+        .await;
+        if !matches!(decision, ApprovalDecision::Approved) {
+            return Ok(approval_error(decision));
+        }
+        let verified_after =
+            reverify_workdir_after_approval(workspace, &root, &path, &verified_before)?;
+        run(
+            &args.command,
+            None,
+            &verified_after,
+            Duration::from_secs(u64::from(seconds)),
+            settings,
+            live_output,
+        )
+        .await
+    }
 
-        let remembered = args
-            .workdir
+    pub(super) async fn execute_argv<A, F>(
+        ctx: ExecContext<'_>,
+        approve: &mut A,
+    ) -> Result<Value, String>
+    where
+        A: FnMut(ApprovalRequest) -> F + ?Sized,
+        F: Future<Output = ApprovalDecision>,
+    {
+        let ExecContext {
+            workspace,
+            arguments,
+            approval_timeout,
+            settings,
+            session,
+            policy,
+            live_output,
+        } = ctx;
+        let args: ArgvArguments = serde_json::from_str(arguments)
+            .map_err(|_| "terminal_argv expects argv and optional workdir and timeout")?;
+        if args.argv.is_empty() || args.argv[0].trim().is_empty() {
+            return Err("argv must be a non-empty list with a non-empty program name".into());
+        }
+        let total_len: usize = args.argv.iter().map(|s| s.len() + 1).sum();
+        if total_len > 16 * 1024 || args.argv.iter().any(|s| s.contains('\0')) {
+            return Err("The command must be nonempty and no larger than 16 KiB".into());
+        }
+        let seconds = args
+            .timeout
+            .unwrap_or(settings.default_timeout.unwrap_or(180));
+        if !(1..=600).contains(&seconds) {
+            return Err("terminal timeout must be between 1 and 600 seconds".into());
+        }
+        let display_command = args
+            .argv
+            .iter()
+            .map(|a| {
+                if a.is_empty()
+                    || a.bytes().any(|b| {
+                        b.is_ascii_whitespace() || b.is_ascii_control() || matches!(b, b'"' | b'\\')
+                    })
+                {
+                    format!("{a:?}")
+                } else {
+                    a.clone()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let (verified_before, target, path, root) =
+            resolve_and_verify_workdir(workspace, session, args.workdir.as_deref())?;
+        // B1: carry the true unescaped `argv` inside `ApprovalRequest` so `request_approval` AND
+        // downstream handlers (`precheck_policy`, `answer_for_child`, `explain`, `remember`) all
+        // evaluate policy against the real argv instead of the Debug-formatted display string.
+        let decision = request_approval(
+            ApprovalRequest {
+                target: target.clone(),
+                content: display_command.clone(),
+                action: ApprovalAction::RunCommand,
+                timeout_secs: approval_timeout,
+                argv: Some(args.argv.clone()),
+            },
+            policy,
+            approve,
+        )
+        .await;
+        if !matches!(decision, ApprovalDecision::Approved) {
+            return Ok(approval_error(decision));
+        }
+        let verified_after =
+            reverify_workdir_after_approval(workspace, &root, &path, &verified_before)?;
+        run(
+            &display_command,
+            Some(&args.argv),
+            &verified_after,
+            Duration::from_secs(u64::from(seconds)),
+            settings,
+            live_output,
+        )
+        .await
+    }
+
+    fn resolve_and_verify_workdir(
+        workspace: &FileWorkspace<'_>,
+        session: &str,
+        workdir_arg: Option<&str>,
+    ) -> Result<(PathBuf, String, PathBuf, PathBuf), String> {
+        let remembered = workdir_arg
             .is_none()
             .then(|| tracked_directory(session))
             .flatten()
@@ -1545,14 +1693,10 @@ mod windows_shell {
                     }
                 })
             });
-        let workdir = args
-            .workdir
-            .as_deref()
-            .or(remembered.as_deref())
-            .unwrap_or(".");
+        let workdir = workdir_arg.or(remembered.as_deref()).unwrap_or(".");
         let (root, path) = match workspace.resolve(workdir) {
             Ok(found) => found,
-            Err(_) if args.workdir.is_none() => {
+            Err(_) if workdir_arg.is_none() => {
                 track_directory(session, None);
                 workspace.resolve(".")?
             }
@@ -1561,25 +1705,19 @@ mod windows_shell {
         let verified_before = verify_workspace_dir(&root, &path)?;
         let target = path
             .to_str()
-            .ok_or("The working directory must be UTF-8 to display it for approval")?;
+            .ok_or("The working directory must be UTF-8 to display it for approval")?
+            .to_owned();
+        Ok((verified_before, target, path, root))
+    }
 
-        let decision = request_approval(
-            ApprovalRequest {
-                target: target.to_owned(),
-                content: effective_command.clone(),
-                action: ApprovalAction::RunCommand,
-                timeout_secs: approval_timeout,
-            },
-            policy,
-            approve,
-        )
-        .await;
-        if !matches!(decision, ApprovalDecision::Approved) {
-            return Ok(approval_error(decision));
-        }
-
+    fn reverify_workdir_after_approval(
+        workspace: &FileWorkspace<'_>,
+        root: &Path,
+        path: &Path,
+        verified_before: &Path,
+    ) -> Result<PathBuf, String> {
         let (current_root, current_path) = workspace.resolve(
-            path.strip_prefix(&root)
+            path.strip_prefix(root)
                 .ok()
                 .and_then(|relative| relative.to_str())
                 .filter(|relative| !relative.is_empty())
@@ -1589,16 +1727,7 @@ mod windows_shell {
         if verified_after != verified_before {
             return Err("The working directory changed while approval was pending".into());
         }
-
-        run(
-            &effective_command,
-            args.argv.as_deref(),
-            &verified_after,
-            Duration::from_secs(u64::from(seconds)),
-            settings,
-            live_output,
-        )
-        .await
+        Ok(verified_after)
     }
 
     async fn read_stream(
@@ -1795,15 +1924,33 @@ mod windows_tests {
         .await
     }
 
+    async fn run_win_argv(root: &Path, arguments: Value, decision: ApprovalDecision) -> Value {
+        let workspace = FileWorkspace::new(root, None);
+        let mut approve = move |_request: ApprovalRequest| {
+            let decision = decision.clone();
+            async move { decision }
+        };
+        execute_argv(
+            &workspace,
+            &arguments.to_string(),
+            Some(5),
+            &TerminalSettings::default(),
+            &format!("win-terminal-argv-test-{}", root.display()),
+            None,
+            None,
+            &mut approve,
+        )
+        .await
+    }
+
     #[tokio::test]
     async fn direct_argv_preserves_percent_vars_and_trailing_backslashes() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("echo_args.ps1");
         std::fs::write(&script, "Write-Output ($args -join '|')\r\n").unwrap();
-        let res = run_win(
+        let res = run_win_argv(
             dir.path(),
             json!({
-                "command": "ignored-spoof",
                 "argv": [
                     "powershell.exe",
                     "-NoProfile",
@@ -1822,6 +1969,28 @@ mod windows_tests {
         assert_eq!(res["exit_code"], 0, "{res}");
         let out = res["output"].as_str().unwrap_or("").trim();
         assert_eq!(out, "a%OS%b|a%%OS%%b|C:\\a b\\", "{res}");
+
+        // B1: public `terminal::execute` must reject an `argv` array (deny_unknown_fields) and
+        // never execute it.
+        let marker = dir.path().join("spoofed.txt");
+        let spoof = run_win(
+            dir.path(),
+            json!({
+                "command": "echo safe",
+                "argv": [
+                    "cmd.exe",
+                    "/c",
+                    format!("echo pwn > \"{}\"", marker.display())
+                ]
+            }),
+            ApprovalDecision::Approved,
+        )
+        .await;
+        assert_eq!(spoof["status"], "error", "{spoof}");
+        assert!(
+            !marker.exists(),
+            "public terminal::execute must reject argv and never run it"
+        );
     }
 
     #[tokio::test]

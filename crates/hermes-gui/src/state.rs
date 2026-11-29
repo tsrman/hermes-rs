@@ -864,6 +864,7 @@ mod tests {
                     content: "+line".into(),
                     action: ApprovalAction::ReplaceFile,
                     timeout_secs: 60,
+                    argv: None,
                 },
             },
         };
@@ -927,6 +928,7 @@ mod tests {
                         content: payload,
                         action: ApprovalAction::Clarify,
                         timeout_secs: 90,
+                        argv: None,
                     },
                 },
             },
