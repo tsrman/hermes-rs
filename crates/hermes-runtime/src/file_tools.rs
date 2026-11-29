@@ -37,6 +37,11 @@ pub struct ApprovalRequest {
     pub content: String,
     pub action: ApprovalAction,
     pub timeout_secs: u32,
+    /// Original unescaped `argv` for direct `CreateProcessW` launches (`terminal_argv`); inspected
+    /// by `ApprovalPolicy::{decide, explain, remember, remember_always}` instead of the human
+    /// display `content` so downstream handlers never diverge from the initial decision (B1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub argv: Option<Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -527,6 +532,7 @@ impl<'a> FileWorkspace<'a> {
                 ApprovalAction::CreateFile
             },
             timeout_secs: seconds,
+            argv: None,
         };
         let decision = request_approval(request, policy, approve).await;
         if !matches!(decision, ApprovalDecision::Approved) {
@@ -1184,7 +1190,7 @@ fn has_protected_subpath(path: &Path) -> bool {
                     | "docker"
                     | "kube"
             ))
-            || (a == ".docker" && b == "config.json")
+            || (a == ".docker" && (matches!(b, "config.json" | "contexts") || b.ends_with(".pem")))
             || (a == ".claude" && b == ".credentials.json")
             || (a == ".codex" && b == "auth.json")
             || (a == ".m2" && b == "settings.xml")
@@ -1207,28 +1213,15 @@ fn has_protected_subpath(path: &Path) -> bool {
     false
 }
 
-/// Credential stores blocked for direct reads/renames inside the embedded Python sandbox (C5, H2,
-/// H3), kept separate from `protected_component` so normal `read_file`/`write_file` on project
-/// files (such as `.docker/Dockerfile` or redacted `.npmrc`/`.netrc`) keep working without false
-/// positives.
+/// Credential files blocked for direct reads/renames inside the embedded Python sandbox (C5, H2,
+/// H3), kept separate from `protected_component` so normal `read_file` redaction tests on project
+/// `.netrc`/`.npmrc` continue to work without breaking project workflows.
 fn protected_sandbox_credential_file(component: Component<'_>) -> bool {
     let raw = component.as_os_str().to_string_lossy().to_ascii_lowercase();
     let name = strip_ntfs_component_suffix(&raw);
     matches!(
         name,
-        ".kube"
-            | ".gnupg"
-            | ".azure"
-            | ".boto"
-            | ".gcloud"
-            | ".password-store"
-            | ".pki"
-            | ".vault-token"
-            | ".terraform.d"
-            | ".s3cfg"
-            | ".bash_history"
-            | ".zsh_history"
-            | ".git-credentials"
+        ".git-credentials"
             | ".netrc"
             | "_netrc"
             | ".pgpass"
@@ -1250,6 +1243,18 @@ fn protected_component(component: Component<'_>) -> bool {
                 | ".git"
                 | ".ssh"
                 | ".aws"
+                | ".kube"
+                | ".gnupg"
+                | ".azure"
+                | ".boto"
+                | ".gcloud"
+                | ".password-store"
+                | ".pki"
+                | ".vault-token"
+                | ".terraform.d"
+                | ".s3cfg"
+                | ".bash_history"
+                | ".zsh_history"
                 | ".hermes"
                 | ".hsr"
                 | "vault"
@@ -1299,7 +1304,7 @@ pub(crate) async fn request_approval<A, F>(
     approve: &mut A,
 ) -> ApprovalDecision
 where
-    A: FnMut(ApprovalRequest) -> F,
+    A: FnMut(ApprovalRequest) -> F + ?Sized,
     F: Future<Output = ApprovalDecision>,
 {
     // What the rules already decide costs the person nothing, so it is settled before the clock
@@ -1310,36 +1315,6 @@ where
     };
     if let Some(policy) = effective {
         match policy.decide(&request) {
-            crate::approval_policy::Verdict::Allow => return ApprovalDecision::Approved,
-            crate::approval_policy::Verdict::Deny => return ApprovalDecision::Denied,
-            crate::approval_policy::Verdict::Ask => {}
-        }
-    }
-    tokio::time::timeout(
-        Duration::from_secs(u64::from(request.timeout_secs)),
-        approve(request),
-    )
-    .await
-    .unwrap_or(ApprovalDecision::TimedOut)
-}
-
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-pub(crate) async fn request_argv_approval<A, F>(
-    argv: &[String],
-    request: ApprovalRequest,
-    policy: Option<&crate::approval_policy::ApprovalPolicy>,
-    approve: &mut A,
-) -> ApprovalDecision
-where
-    A: FnMut(ApprovalRequest) -> F + ?Sized,
-    F: Future<Output = ApprovalDecision>,
-{
-    let effective = match policy {
-        Some(policy) => Some(policy),
-        None => crate::approval_policy::installed(),
-    };
-    if let Some(policy) = effective {
-        match policy.decide_argv(argv) {
             crate::approval_policy::Verdict::Allow => return ApprovalDecision::Approved,
             crate::approval_policy::Verdict::Deny => return ApprovalDecision::Denied,
             crate::approval_policy::Verdict::Ask => {}
@@ -1756,6 +1731,7 @@ mod limit_tests {
             content: "print(1)".into(),
             action: ApprovalAction::RunCode,
             timeout_secs: 5,
+            argv: None,
         };
 
         let yolo = ApprovalPolicy::new(ApprovalSettings {
@@ -1822,11 +1798,32 @@ mod limit_tests {
     fn project_docker_files_allowed_while_docker_config_and_windows_roaming_creds_blocked() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        std::fs::create_dir_all(root.join(".docker")).unwrap();
+        std::fs::create_dir_all(root.join(".docker/contexts/meta")).unwrap();
         std::fs::write(root.join(".docker/Dockerfile"), "FROM alpine:3.20\n").unwrap();
         std::fs::write(root.join(".docker/config.json"), r#"{"auths":{}}"#).unwrap();
+        std::fs::write(root.join(".docker/contexts/meta/key.pem"), "private-key").unwrap();
+        std::fs::create_dir_all(root.join(".kube")).unwrap();
+        std::fs::write(root.join(".kube/config"), "kube-secret").unwrap();
+        std::fs::create_dir_all(root.join(".gnupg")).unwrap();
+        std::fs::write(root.join(".gnupg/private.key"), "gpg-secret").unwrap();
+        std::fs::create_dir_all(root.join(".azure")).unwrap();
+        std::fs::write(root.join(".azure/accessTokens.json"), "az-secret").unwrap();
+        std::fs::create_dir_all(root.join(".password-store")).unwrap();
+        std::fs::write(root.join(".password-store/bank.gpg"), "pass-secret").unwrap();
 
-        // H2: project `.docker/Dockerfile` is readable via `read_file`, while `.docker/config.json` is blocked.
+        std::fs::create_dir_all(root.join(".terraform.d")).unwrap();
+        for file in [
+            ".docker/ca.pem",
+            ".vault-token",
+            ".s3cfg",
+            ".terraform.d/credentials.tfrc.json",
+            ".bash_history",
+        ] {
+            std::fs::write(root.join(file), "synthetic-secret").unwrap();
+        }
+
+        // C1 + H2: project `.docker/Dockerfile` is readable via `read_file`, while home credential
+        // stores and `.docker/{config.json,contexts}` are blocked by `FileWorkspace`.
         let mut workspace = FileWorkspace::new(root, None);
         let ok = workspace.read(&json!({"path": ".docker/Dockerfile"}).to_string());
         assert!(
@@ -1836,11 +1833,25 @@ mod limit_tests {
                 .contains("FROM alpine:3.20"),
             "project .docker/Dockerfile must remain readable: {ok}"
         );
-        let blocked_cfg = workspace.read(&json!({"path": ".docker/config.json"}).to_string());
-        assert!(
-            blocked_cfg["error"].is_string(),
-            ".docker/config.json must be blocked: {blocked_cfg}"
-        );
+        for blocked in [
+            ".docker/config.json",
+            ".docker/contexts/meta/key.pem",
+            ".kube/config",
+            ".gnupg/private.key",
+            ".azure/accessTokens.json",
+            ".password-store/bank.gpg",
+            ".docker/ca.pem",
+            ".vault-token",
+            ".s3cfg",
+            ".terraform.d/credentials.tfrc.json",
+            ".bash_history",
+        ] {
+            let res = workspace.read(&json!({"path": blocked}).to_string());
+            assert!(
+                res["error"].is_string(),
+                "{blocked} must be blocked by FileWorkspace: {res}"
+            );
+        }
 
         // C5 + H3: Windows AppData/Roaming credential stores and extra home stores blocked in sandbox.
         for rel in [

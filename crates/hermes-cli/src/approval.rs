@@ -29,15 +29,21 @@ pub enum Grant {
     Always,
 }
 
-/// Evaluate the installed approval policy before prompting a person.
-/// Returns `Some(decision)` when policy decides automatically, or `None` when a person must decide.
-pub fn precheck_policy(request: &ApprovalRequest) -> Option<ApprovalDecision> {
-    let policy = approval_policy::installed()?;
+pub fn precheck_with_policy(
+    request: &ApprovalRequest,
+    policy: &approval_policy::ApprovalPolicy,
+) -> Option<ApprovalDecision> {
     match policy.decide(request) {
         Verdict::Allow => Some(ApprovalDecision::Approved),
         Verdict::Deny => Some(ApprovalDecision::Denied),
         Verdict::Ask => None,
     }
+}
+
+/// Evaluate the installed approval policy before prompting a person.
+/// Returns `Some(decision)` when policy decides automatically, or `None` when a person must decide.
+pub fn precheck_policy(request: &ApprovalRequest) -> Option<ApprovalDecision> {
+    precheck_with_policy(request, approval_policy::installed()?)
 }
 
 /// Persist a session/always approval grant in the installed policy, returning any save error.
@@ -468,5 +474,23 @@ mod tests {
             "ok\u{fffd}[31mred\u{fffd}"
         );
         assert_eq!(printable("a\tb\nc"), "a\tb\nc");
+    }
+
+    #[test]
+    fn precheck_policy_uses_argv_rather_than_debug_display_content() {
+        // B1 regression: CLI/TUI `precheck_policy` must keep `Ask` (returning `None` so the user
+        // is prompted) when `content` is Debug-escaped but `argv` holds a dangerous multiline call.
+        let policy = approval_policy::ApprovalPolicy::new(ApprovalSettings::default());
+        let req = ApprovalRequest {
+            target: "/work".into(),
+            content: r#"powershell "ls\nRemove-Item -Recurse -Force C:\\x""#.into(),
+            action: hermes_runtime::turn::ApprovalAction::RunCommand,
+            timeout_secs: 30,
+            argv: Some(vec![
+                "powershell".into(),
+                "ls\nRemove-Item -Recurse -Force C:\\x".into(),
+            ]),
+        };
+        assert_eq!(precheck_with_policy(&req, &policy), None);
     }
 }

@@ -131,6 +131,7 @@ fn renders_approval_and_clarify_modals_and_handles_keys() {
         target: "/tmp/work".into(),
         content: "rm -rf build".into(),
         timeout_secs: 60,
+        argv: None,
     };
     open_modal(&mut app, req, tx);
     assert!(app.modal.is_some());
@@ -170,6 +171,7 @@ fn renders_approval_and_clarify_modals_and_handles_keys() {
         }])
         .to_string(),
         timeout_secs: 60,
+        argv: None,
     };
     open_modal(&mut app, clarify_req, tx2);
     terminal.draw(|f| render_frame(f, &app, &state)).unwrap();
@@ -1093,6 +1095,7 @@ async fn compress_clears_input_immediately_and_approval_modal_places_options_abo
             content: long_script,
             action: ApprovalAction::RunCode,
             timeout_secs: 60,
+            argv: None,
         },
         reason: None,
         reply: Some(reply_tx),

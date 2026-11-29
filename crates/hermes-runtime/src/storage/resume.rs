@@ -41,6 +41,10 @@ struct Revision {
 
 impl ResumeState {
     pub(super) fn acquire(path: &Path, requested: &str) -> Result<Self, StorageError> {
+        super::write::retry_busy(|| Self::acquire_once(path, requested))
+    }
+
+    fn acquire_once(path: &Path, requested: &str) -> Result<Self, StorageError> {
         let mut connection = open_write(path)?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         verify_write_schema(&transaction)?;

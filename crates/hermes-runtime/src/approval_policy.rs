@@ -542,10 +542,24 @@ impl ApprovalPolicy {
         if !matches!(request.action, ApprovalAction::RunCommand) {
             return None;
         }
-        let command = request.content.trim();
         let env = HomeEnv::from_process();
-        let findings = self.findings(command, &env);
+        let findings = self.findings_for_request(request, &env);
         (!findings.is_empty()).then(|| findings.join("; "))
+    }
+
+    fn findings_for_request(&self, request: &ApprovalRequest, env: &HomeEnv) -> Vec<String> {
+        if let Some(argv) = request.argv.as_deref() {
+            let mut combined = Vec::new();
+            for candidate in Self::argv_policy_candidates(argv) {
+                for key in self.findings(candidate.trim(), env) {
+                    if !combined.contains(&key) {
+                        combined.push(key);
+                    }
+                }
+            }
+            return combined;
+        }
+        self.findings(request.content.trim(), env)
     }
 
     fn decide_command(&self, command: &str, grants: &Grants) -> Verdict {
@@ -597,8 +611,9 @@ impl ApprovalPolicy {
     }
 
     /// Build unescaped command candidates for direct `argv` execution (Windows `subprocess` with
-    /// `shell=False`) so `ApprovalPolicy` inspects the true program path, basename/stem, and any
-    /// multi-token or multiline argument payloads without Rust `Debug` escaping (B1).
+    /// `shell=False`) so `ApprovalPolicy` inspects the true program path, basename/stem, and—for
+    /// shell/command wrappers only—any embedded command payloads without Rust `Debug` escaping
+    /// (B1, C4, C5).
     pub(crate) fn argv_policy_candidates(argv: &[String]) -> Vec<String> {
         let mut out = Vec::new();
         let mut push_unique = |cand: String| {
@@ -610,44 +625,222 @@ impl ApprovalPolicy {
         if argv.is_empty() {
             return out;
         }
-        let raw_joined = argv.join(" ");
-        push_unique(raw_joined.clone());
-        if raw_joined.contains('\\') {
-            push_unique(raw_joined.replace('\\', "/"));
-        }
-        let prog = argv[0].trim();
-        let tail = if argv.len() > 1 {
-            format!(" {}", argv[1..].join(" "))
-        } else {
-            String::new()
+        let quote_data_arg = |arg: &str| -> String {
+            if arg.is_empty() {
+                return "''".to_owned();
+            }
+            if !arg.chars().any(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '\'' | '"' | ';' | '|' | '&' | '<' | '>' | '(' | ')' | '`' | '$'
+                    )
+            }) {
+                return arg.to_owned();
+            }
+            format!("'{}'", arg.replace('\'', "'\"'\"'"))
         };
-        if let Some(base) = prog.rsplit(['\\', '/']).next().filter(|b| !b.is_empty()) {
-            push_unique(format!("{base}{tail}"));
-            let lower = base.to_ascii_lowercase();
+        let prog_raw = argv[0].trim();
+        let prog_clean = prog_raw.replace('^', "");
+        let base_raw = prog_clean
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(&prog_clean)
+            .trim_end_matches(['.', ' ']);
+        let stem = {
+            let lower = base_raw.to_ascii_lowercase();
+            let mut s = base_raw;
             for suffix in [".exe", ".com", ".bat", ".cmd"] {
-                if lower.ends_with(suffix) && base.len() > suffix.len() {
-                    push_unique(format!("{}{tail}", &base[..base.len() - suffix.len()]));
+                if lower.ends_with(suffix) && base_raw.len() > suffix.len() {
+                    s = &base_raw[..base_raw.len() - suffix.len()];
                     break;
                 }
             }
+            s
+        };
+        let stem_lower = stem.to_ascii_lowercase();
+        let is_wrapper = matches!(
+            stem_lower.as_str(),
+            "cmd"
+                | "powershell"
+                | "pwsh"
+                | "sh"
+                | "bash"
+                | "zsh"
+                | "dash"
+                | "ash"
+                | "ksh"
+                | "fish"
+                | "wsl"
+                | "busybox"
+                | "runas"
+                | "watch"
+                | "forfiles"
+                | "ssh"
+                | "wt"
+                | "conhost"
+                | "cscript"
+                | "wscript"
+                | "mshta"
+                | "call"
+                | "start"
+        );
+
+        // C5: Quote whitespace/metacharacter data arguments with POSIX single quotes so benign
+        // searches and messages (`rg "reboot now"`, `git commit -m "rm -rf /"`) stay literal.
+        let quoted_tail = if argv.len() > 1 {
+            format!(
+                " {}",
+                argv[1..]
+                    .iter()
+                    .map(|a| quote_data_arg(a))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            )
+        } else {
+            String::new()
+        };
+        push_unique(format!("{prog_raw}{quoted_tail}"));
+        if prog_raw.contains('\\') {
+            push_unique(format!("{}{quoted_tail}", prog_raw.replace('\\', "/")));
         }
-        // Inspect individual arguments carrying multiline or compound payloads (e.g.
-        // `powershell "ls\nFormat-Volume -DriveLetter C"` or `bash -lc "ls\nrm -rf /"`).
-        for arg in &argv[1..] {
-            if arg.contains('\n')
-                || arg.contains('\r')
-                || arg.contains(char::is_whitespace)
-                || arg.contains(';')
-                || arg.contains('|')
-                || arg.contains('&')
-            {
-                push_unique(arg.clone());
-                if arg.contains('\\') {
-                    push_unique(arg.replace('\\', "/"));
+        if !base_raw.is_empty() {
+            push_unique(format!("{base_raw}{quoted_tail}"));
+        }
+        if !stem.is_empty() {
+            push_unique(format!("{stem}{quoted_tail}"));
+        }
+
+        // Programs that run another program from their own arguments without a shell: look at that
+        // program and its arguments, and keep the arguments data (`timeout 5 rg "reboot now"`).
+        if matches!(
+            stem_lower.as_str(),
+            "env" | "sudo" | "doas" | "timeout" | "nohup" | "nice" | "xargs"
+        ) {
+            let rest = &argv[1..];
+            let program = rest.iter().position(|arg| {
+                !arg.starts_with('-')
+                    && !arg.contains('=')
+                    && !arg.starts_with(|c: char| c.is_ascii_digit())
+            });
+            if let Some(at) = program {
+                for nested in Self::argv_policy_candidates(&rest[at..]) {
+                    push_unique(nested);
+                }
+            }
+            // `env -S "rm -rf /"` splits its argument into a command line itself.
+            if stem_lower == "env" {
+                for (index, arg) in rest.iter().enumerate() {
+                    if matches!(arg.as_str(), "-S" | "--split-string") {
+                        push_unique(rest[index + 1..].join(" "));
+                    } else if let Some(text) = arg
+                        .strip_prefix("--split-string=")
+                        .or_else(|| arg.strip_prefix("-S"))
+                    {
+                        push_unique(format!("{text} {}", rest[index + 1..].join(" ")));
+                    }
+                }
+            }
+        }
+
+        // Only inspect unquoted tails and embedded arguments as commands when argv[0] is a shell
+        // or command wrapper that actually interprets them as commands (C4, C5).
+        if is_wrapper {
+            let raw_tail = if argv.len() > 1 {
+                format!(" {}", argv[1..].join(" "))
+            } else {
+                String::new()
+            };
+            push_unique(format!("{stem}{raw_tail}"));
+            if raw_tail.contains('\\') {
+                push_unique(format!("{stem}{}", raw_tail.replace('\\', "/")));
+            }
+            if stem_lower == "cmd" {
+                let switch = argv[1..].iter().position(|a| {
+                    let lower = a.to_ascii_lowercase();
+                    lower.starts_with("/c") || lower.starts_with("/k")
+                });
+                if let Some(pos) = switch {
+                    // The command may be glued to the switch: `cmd "/cformat C:"`.
+                    let glued = &argv[pos + 1][2..];
+                    let mut inner: Vec<String> = Vec::new();
+                    if !glued.trim().is_empty() {
+                        inner.push(glued.trim().to_owned());
+                    }
+                    inner.extend_from_slice(&argv[pos + 2..]);
+                    let inner_slice = &inner[..];
+                    if !inner_slice.is_empty() {
+                        let inner_joined = inner_slice.join(" ");
+                        push_unique(inner_joined.clone());
+                        if inner_joined.contains('\\') {
+                            push_unique(inner_joined.replace('\\', "/"));
+                        }
+                        for nested in Self::argv_policy_candidates(inner_slice) {
+                            push_unique(nested);
+                        }
+                    }
+                }
+            } else if stem_lower == "call" && argv.len() > 1 {
+                let inner_slice = &argv[1..];
+                push_unique(inner_slice.join(" "));
+                for nested in Self::argv_policy_candidates(inner_slice) {
+                    push_unique(nested);
+                }
+            } else if stem_lower == "start" && argv.len() > 1 {
+                let mut idx = 1usize;
+                let mut skipped_title = false;
+                while idx < argv.len() {
+                    let a = argv[idx].trim();
+                    if a.starts_with('/') {
+                        if a.eq_ignore_ascii_case("/d") {
+                            idx += 2;
+                        } else {
+                            idx += 1;
+                        }
+                    } else if !skipped_title && a.is_empty() && idx + 1 < argv.len() {
+                        skipped_title = true;
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if idx < argv.len() {
+                    let inner_slice = &argv[idx..];
+                    push_unique(inner_slice.join(" "));
+                    for nested in Self::argv_policy_candidates(inner_slice) {
+                        push_unique(nested);
+                    }
+                }
+            }
+            for arg in &argv[1..] {
+                if arg.contains('\n')
+                    || arg.contains('\r')
+                    || arg.contains(char::is_whitespace)
+                    || arg.contains(';')
+                    || arg.contains('|')
+                    || arg.contains('&')
+                    || arg.contains('^')
+                {
+                    push_unique(arg.clone());
+                    if arg.contains('\\') {
+                        push_unique(arg.replace('\\', "/"));
+                    }
                 }
             }
         }
         out
+    }
+
+    fn decide_argv_with_grants(&self, argv: &[String], grants: &Grants) -> Verdict {
+        let mut verdict = Verdict::Allow;
+        for candidate in Self::argv_policy_candidates(argv) {
+            match self.decide_command(candidate.trim(), grants) {
+                Verdict::Deny => return Verdict::Deny,
+                Verdict::Ask => verdict = Verdict::Ask,
+                Verdict::Allow => {}
+            }
+        }
+        verdict
     }
 
     /// Decide approval for direct `argv` execution by checking every unescaped candidate and taking
@@ -657,15 +850,7 @@ impl ApprovalPolicy {
             .grants
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut verdict = Verdict::Allow;
-        for candidate in Self::argv_policy_candidates(argv) {
-            match self.decide_command(candidate.trim(), &grants) {
-                Verdict::Deny => return Verdict::Deny,
-                Verdict::Ask => verdict = Verdict::Ask,
-                Verdict::Allow => {}
-            }
-        }
-        verdict
+        self.decide_argv_with_grants(argv, &grants)
     }
 
     pub fn decide(&self, request: &ApprovalRequest) -> Verdict {
@@ -690,7 +875,10 @@ impl ApprovalPolicy {
                     Verdict::Ask
                 }
             }
-            ApprovalAction::RunCommand => self.decide_command(request.content.trim(), &grants),
+            ApprovalAction::RunCommand => match request.argv.as_deref() {
+                Some(argv) => self.decide_argv_with_grants(argv, &grants),
+                None => self.decide_command(request.content.trim(), &grants),
+            },
             ApprovalAction::CreateFile | ApprovalAction::ReplaceFile => {
                 if self.approves_all()
                     || self
@@ -722,9 +910,9 @@ impl ApprovalPolicy {
 
     /// The pattern keys of a flagged command that an answer may remember: every finding except the
     /// scan-incomplete one.
-    fn rememberable_keys(&self, command: &str) -> Vec<String> {
+    fn rememberable_keys_for(&self, request: &ApprovalRequest) -> Vec<String> {
         let env = HomeEnv::from_process();
-        self.findings(command, &env)
+        self.findings_for_request(request, &env)
             .into_iter()
             .filter(|key| key != SCAN_INCOMPLETE_DESCRIPTION && !is_manual_only(key))
             .collect()
@@ -733,7 +921,7 @@ impl ApprovalPolicy {
     /// Remember an approval for this run: file edits, skill changes, exact code text, or flagged command keys.
     pub fn remember(&self, request: &ApprovalRequest) {
         let keys = match request.action {
-            ApprovalAction::RunCommand => self.rememberable_keys(request.content.trim()),
+            ApprovalAction::RunCommand => self.rememberable_keys_for(request),
             _ => Vec::new(),
         };
         let mut grants = self
@@ -776,7 +964,7 @@ impl ApprovalPolicy {
     pub fn remember_always(&self, request: &ApprovalRequest) -> (Vec<String>, Option<String>) {
         match request.action {
             ApprovalAction::RunCommand => {
-                let keys = self.rememberable_keys(request.content.trim());
+                let keys = self.rememberable_keys_for(request);
                 self.remember(request);
                 if keys.is_empty() {
                     return (keys, None);
@@ -831,6 +1019,7 @@ mod tests {
             content: content.into(),
             action,
             timeout_secs: 5,
+            argv: None,
         }
     }
 
@@ -1307,5 +1496,164 @@ mod tests {
             default_policy.decide(&command(r#""C:\msys64\usr\bin\rm.exe" -rf build"#)),
             Verdict::Ask
         );
+    }
+
+    #[test]
+    fn windows_hardline_bypasses_and_argv_false_positives_are_handled() {
+        // B1 (Request-level decide/explain/remember with Debug display content), C4, and C5.
+        let default_policy = ApprovalPolicy::new(ApprovalSettings::default());
+        let yolo_policy = ApprovalPolicy::new(ApprovalSettings {
+            approve_all: true,
+            ..ApprovalSettings::default()
+        });
+        let to_vec =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).into()).collect() };
+
+        // B1: ApprovalRequest with Debug-escaped content + real argv keeps Ask/explain/remember consistent.
+        let ps_req = ApprovalRequest {
+            target: "/work".into(),
+            content: r#"powershell "ls\nRemove-Item -Recurse -Force C:\\x""#.into(),
+            action: ApprovalAction::RunCommand,
+            timeout_secs: 5,
+            argv: Some(to_vec(&[
+                "powershell",
+                "ls\nRemove-Item -Recurse -Force C:\\x",
+            ])),
+        };
+        assert_eq!(default_policy.decide(&ps_req), Verdict::Ask);
+        assert!(
+            default_policy.explain(&ps_req).is_some(),
+            "explain must use argv, not Debug content"
+        );
+        default_policy.remember(&ps_req);
+        assert_eq!(
+            default_policy.decide(&ps_req),
+            Verdict::Allow,
+            "remember must record argv findings"
+        );
+
+        // Fresh policy for C4 + C5 assertions.
+        let default_policy = ApprovalPolicy::new(ApprovalSettings::default());
+
+        // C4 (argv): trailing dot, cmd /c with path, cmd /c with caret escape.
+        for argv in [
+            to_vec(&[r"C:\Windows\System32\format.com.", "C:"]),
+            to_vec(&["cmd", "/c", r"C:\msys64\usr\bin\rm.exe", "-rf", "/"]),
+            to_vec(&["cmd", "/c", "f^ormat C:"]),
+        ] {
+            assert_eq!(
+                default_policy.decide_argv(&argv),
+                Verdict::Deny,
+                "default must Deny argv {argv:?}"
+            );
+            assert_eq!(
+                yolo_policy.decide_argv(&argv),
+                Verdict::Deny,
+                "yolo must Deny argv {argv:?}"
+            );
+        }
+
+        // C4 (shell command strings): caret, mid-chain quoted paths, non-drive paths, cmd/call/start.
+        for cmd in [
+            r#"cmd /c rm.exe -rf /"#,
+            r#"f^ormat C:"#,
+            r#"cmd /c f^ormat C:"#,
+            r#"echo hi && "C:\msys64\usr\bin\rm.exe" -rf /"#,
+            r#"git status && "C:\Program Files\Git\usr\bin\rm.exe" -rf /"#,
+            r#""%SystemRoot%\System32\format.com" C:"#,
+            r#""\Windows\System32\format.com" C:"#,
+            r#""..\..\Windows\System32\format.com" C:"#,
+            r#"cmd /c "C:\Windows\System32\format.com" C:"#,
+            r#"call "C:\Windows\System32\format.com" C:"#,
+            r#"start "" "C:\Windows\System32\format.com" C:"#,
+        ] {
+            assert_eq!(
+                default_policy.decide(&command(cmd)),
+                Verdict::Deny,
+                "default must Deny {cmd}"
+            );
+            assert_eq!(
+                yolo_policy.decide(&command(cmd)),
+                Verdict::Deny,
+                "yolo must Deny {cmd}"
+            );
+        }
+
+        // C5: benign data arguments on non-wrapper programs must NEVER trigger false-positive Deny,
+        // and must stay Allow under `mode: off` (matching normal quoted shell commands).
+        for benign in [
+            to_vec(&["rg", "reboot now"]),
+            to_vec(&["git", "log", "--grep", "format C: drive"]),
+            to_vec(&["python", "-c", "print('shutdown now')"]),
+            to_vec(&["git", "commit", "-m", "docs: explain rm -rf / danger"]),
+        ] {
+            assert_ne!(
+                default_policy.decide_argv(&benign),
+                Verdict::Deny,
+                "benign argv must never be hardline-Denied: {benign:?}"
+            );
+            assert_eq!(
+                yolo_policy.decide_argv(&benign),
+                Verdict::Allow,
+                "benign argv must be Allowed under mode: off: {benign:?}"
+            );
+        }
+        assert_eq!(
+            default_policy.decide_argv(&to_vec(&["rg", "reboot now"])),
+            Verdict::Allow
+        );
+    }
+
+    #[test]
+    fn cmd_syntax_forms_and_command_runners_are_read_through() {
+        let policy = ApprovalPolicy::new(ApprovalSettings::default());
+        let yolo = ApprovalPolicy::new(ApprovalSettings {
+            approve_all: true,
+            ..ApprovalSettings::default()
+        });
+        let argv = |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).into()).collect() };
+        for text in [
+            "cmd /cformat C:",
+            r#"cmd /c"format C:""#,
+            "@format C:",
+            "if 1==1 format C:",
+            "if not exist x.txt format.com C:",
+            "if \"a\"==\"a\" format C:",
+            "for %i in (1) do format C:",
+            "call call call call call format C:",
+            "%COMSPEC% /c format C:",
+            "fo^\nrmat C:",
+            r#"cmd /c "echo hi & "C:\Windows\System32\format.com" C:""#,
+        ] {
+            assert_eq!(policy.decide(&command(text)), Verdict::Deny, "{text}");
+            assert_eq!(yolo.decide(&command(text)), Verdict::Deny, "{text}");
+        }
+        for items in [
+            argv(&["cmd", "/cformat C:"]),
+            argv(&["cmd", "/cformat", "C:"]),
+            argv(&["forfiles", "/c", "cmd /c format C:"]),
+            argv(&["watch", "rm -rf /"]),
+            argv(&["env", "-S", "rm -rf /"]),
+            argv(&["sudo", "rm", "-rf", "/"]),
+            argv(&["timeout", "5", r"C:\msys64\usr\bin\rm.exe", "-rf", "/"]),
+        ] {
+            assert_eq!(policy.decide_argv(&items), Verdict::Deny, "{items:?}");
+            assert_eq!(yolo.decide_argv(&items), Verdict::Deny, "{items:?}");
+        }
+        for items in [
+            argv(&["timeout", "5", "rg", "reboot now"]),
+            argv(&["env", "X=a b", "rg", "reboot now"]),
+        ] {
+            assert_eq!(policy.decide_argv(&items), Verdict::Allow, "{items:?}");
+        }
+        for text in [
+            "echo \"it's fine\" && git show HEAD^",
+            "for f in a b; do echo \"$f\"; done",
+            "if [ -f a ]; then cat a; fi",
+            "rg \"reboot now\"",
+            "git show user@host",
+        ] {
+            assert_eq!(policy.decide(&command(text)), Verdict::Allow, "{text}");
+        }
     }
 }

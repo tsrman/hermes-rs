@@ -1420,6 +1420,7 @@ mod tests {
             content: "diff".into(),
             action: ApprovalAction::ReplaceFile,
             timeout_secs: 30,
+            argv: None,
         });
         for _ in 0..MAX_REPLAY_EVENTS {
             turn.emit(TurnStreamEvent::TextDelta { text: "x".into() });
@@ -1466,6 +1467,7 @@ mod tests {
             content: "diff".into(),
             action: ApprovalAction::ReplaceFile,
             timeout_secs: 30,
+            argv: None,
         });
 
         // Client 1 disconnects; Client 2 reconnects and inspects active turns + replays from seq 0

@@ -685,8 +685,11 @@ pub(crate) fn pdf_read_tool(workspace_root: &Path, profile: Option<&Path>, args:
 
 /// Policy-gated HTTP(S) client for `execute_code` (`hermes_tools.http_request`, `urllib.request`,
 /// and `requests`). Enforces `website_policy` and `url_safety::is_safe_url` on the initial URL
-/// and on every redirect hop, caps request/response sizes, and never attaches host API keys.
-pub(crate) async fn sandbox_http_request(
+/// and on every redirect hop, caps request/response sizes, bypasses ambient proxy env vars so DNS
+/// pinning stays intact, and never attaches host API keys.
+#[doc(hidden)]
+#[allow(clippy::result_unit_err)]
+pub async fn sandbox_http_request(
     args: &Value,
     web: Option<&crate::web_tools::WebSettings>,
     deadline: Instant,
@@ -1013,6 +1016,7 @@ async fn dispatch_sandbox_tool(
                     content: format!("HTTP {method} {target}"),
                     action: ApprovalAction::RunCommand,
                     timeout_secs,
+                    argv: None,
                 },
                 cx.options.approval_policy,
                 &mut ask,
@@ -1055,6 +1059,7 @@ async fn dispatch_sandbox_tool(
                 content: summary,
                 action,
                 timeout_secs,
+                argv: None,
             },
             cx.options.approval_policy,
             &mut ask,
@@ -1080,33 +1085,9 @@ async fn dispatch_sandbox_tool(
         };
         args.retain(|_, value| !value.is_null());
         let text = Value::Object(args).to_string();
-        let workspace = crate::file_tools::FileWorkspace::new(cx.options.root, cx.options.profile);
-        let default_settings = crate::terminal::TerminalSettings::default();
-        let settings = cx.options.terminal_env.unwrap_or(&default_settings);
-        let session = cx
-            .options
-            .state_scope
-            .or(cx.options.session_id)
-            .unwrap_or("default");
-        let approval_timeout = cx
-            .options
-            .terminal_approval_timeout_secs
-            .or(cx.options.approval_timeout_secs);
-        let live = cx.tool_output.clone();
-        let outcome = tokio::time::timeout_at(
-            deadline.into(),
-            crate::terminal::execute_argv(
-                &workspace,
-                &text,
-                approval_timeout,
-                settings,
-                session,
-                cx.options.approval_policy,
-                live,
-                cx.approve,
-            ),
-        )
-        .await;
+        let outcome =
+            tokio::time::timeout_at(deadline.into(), crate::tools::terminal_argv_call(cx, &text))
+                .await;
         *calls += 1;
         return match outcome {
             Ok(value) => Ok(value),
@@ -1449,6 +1430,7 @@ pub(crate) fn call<'a>(
                     content: code.clone(),
                     action: ApprovalAction::RunCode,
                     timeout_secs: approval_timeout,
+                    argv: None,
                 },
                 cx.options.approval_policy,
                 &mut ask,
@@ -2293,105 +2275,151 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sandbox_http_request_ignores_env_proxy_and_pins_dns() {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        use std::sync::LazyLock;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
-        // H7: serialize process-wide proxy env mutations inside this test binary and restore on drop.
-        static PROXY_ENV_LOCK: LazyLock<tokio::sync::Mutex<()>> =
-            LazyLock::new(|| tokio::sync::Mutex::new(()));
-        struct ProxyEnvGuard {
-            prev_http: Option<std::ffi::OsString>,
-            prev_lower: Option<std::ffi::OsString>,
-            prev_no: Option<std::ffi::OsString>,
-        }
-        impl Drop for ProxyEnvGuard {
-            fn drop(&mut self) {
-                match self.prev_http.take() {
-                    Some(v) => std::env::set_var("HTTP_PROXY", v),
-                    None => std::env::remove_var("HTTP_PROXY"),
-                }
-                match self.prev_lower.take() {
-                    Some(v) => std::env::set_var("http_proxy", v),
-                    None => std::env::remove_var("http_proxy"),
-                }
-                match self.prev_no.take() {
-                    Some(v) => std::env::set_var("NO_PROXY", v),
-                    None => std::env::remove_var("NO_PROXY"),
-                }
-            }
-        }
-        let _env_lock = PROXY_ENV_LOCK.lock().await;
-
-        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_addr = target_listener.local_addr().unwrap();
-        let target_srv = tokio::spawn(async move {
-            if let Ok((mut s, _)) = target_listener.accept().await {
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf).await;
-                let _ = s
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndirect",
-                    )
-                    .await;
-            }
-        });
-
-        // Trap proxy: if `sandbox_http_request` honored HTTP_PROXY, this would intercept the request.
-        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy_addr = proxy_listener.local_addr().unwrap();
-        let proxy_hit = Arc::new(AtomicBool::new(false));
-        let proxy_hit_srv = Arc::clone(&proxy_hit);
-        let proxy_srv = tokio::spawn(async move {
-            if let Ok((mut s, _)) = proxy_listener.accept().await {
-                proxy_hit_srv.store(true, Ordering::SeqCst);
-                let mut buf = [0u8; 4096];
-                let _ = s.read(&mut buf).await;
-                let _ = s
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied",
-                    )
-                    .await;
-            }
-        });
-
-        let _env_guard = ProxyEnvGuard {
-            prev_http: std::env::var_os("HTTP_PROXY"),
-            prev_lower: std::env::var_os("http_proxy"),
-            prev_no: std::env::var_os("NO_PROXY"),
+    async fn terminal_argv_bridge_enforces_terminal_local_timeout_and_approval_policy() {
+        // H1 + H2: exercise `dispatch_sandbox_tool("terminal_argv", ...)` end-to-end through
+        // `tools::terminal_argv_call` -> `terminal::execute_argv` -> `ApprovalPolicy`.
+        let dir = tempfile::tempdir().unwrap();
+        let policy = crate::approval_policy::ApprovalPolicy::new(
+            crate::approval_policy::ApprovalSettings::default(),
+        );
+        let tool_policy = ToolPolicy::default();
+        let intent_ack = IntentAckContinuation::default();
+        let skills = crate::skills::SkillCatalog::default();
+        let route = ModelRoute {
+            provider: Provider::OpenAi(
+                OpenAiProvider::new("http://127.0.0.1:1/v1", "test-key", Duration::from_secs(5))
+                    .unwrap(),
+            ),
+            provider_name: "openai",
+            model: "test-model".into(),
         };
-        let proxy_url = format!("http://{proxy_addr}");
-        std::env::set_var("HTTP_PROXY", &proxy_url);
-        std::env::set_var("http_proxy", &proxy_url);
-        std::env::remove_var("NO_PROXY");
+        let mut todo = TodoStore::default();
+        let mut memory_turn = MemoryTurn::default();
+        let mut files = FileWorkspace::new(dir.path(), None);
 
-        let priv_web = crate::web_tools::WebSettings {
-            allow_private_urls: true,
-            ..Default::default()
+        // 1. `terminal_local = false` must return `backend_unavailable` just like `terminal`.
+        let mut approve_deny = |_req: ApprovalRequest| -> BoxFuture<'_, ApprovalDecision> {
+            Box::pin(async { ApprovalDecision::Denied })
         };
-        let res = sandbox_http_request(
-            &json!({
-                "url": format!("http://{target_addr}/ping"),
-                "method": "GET",
-            }),
-            Some(&priv_web),
+        let mut opts_remote = test_turn_options(dir.path(), &tool_policy, &intent_ack, Some(5));
+        opts_remote.terminal_local = false;
+        opts_remote.approval_policy = Some(&policy);
+        let mut cx = ToolContext {
+            options: &opts_remote,
+            files: &mut files,
+            skills: &skills,
+            todo: &mut todo,
+            memory_turn: &mut memory_turn,
+            approve: &mut approve_deny,
+            route: &route,
+            fallbacks: &[],
+            tool_output: None,
+        };
+        let mut calls = 0usize;
+        let res_remote = dispatch_sandbox_tool(
+            "terminal_argv",
+            &json!({"argv": ["cmd.exe", "/c", "echo hi"]}),
+            &["terminal"],
+            dir.path(),
+            &mut cx,
             Instant::now() + Duration::from_secs(10),
+            10,
+            &mut calls,
         )
         .await
         .unwrap();
+        assert_eq!(res_remote["status"], "backend_unavailable", "{res_remote}");
 
-        drop(_env_guard);
-
-        assert_eq!(res["status"], 200, "{res}");
-        assert_eq!(res["body_b64"], "ZGlyZWN0", "{res}");
-        assert!(
-            !proxy_hit.load(Ordering::SeqCst),
-            "sandbox_http_request must ignore HTTP_PROXY so DNS pinning cannot be bypassed"
+        // 2. `terminal_approval_timeout_secs = None` must return `approval_unavailable`.
+        let mut opts_no_timeout = test_turn_options(dir.path(), &tool_policy, &intent_ack, None);
+        opts_no_timeout.terminal_local = true;
+        opts_no_timeout.approval_policy = Some(&policy);
+        let mut cx2 = ToolContext {
+            options: &opts_no_timeout,
+            files: &mut files,
+            skills: &skills,
+            todo: &mut todo,
+            memory_turn: &mut memory_turn,
+            approve: &mut approve_deny,
+            route: &route,
+            fallbacks: &[],
+            tool_output: None,
+        };
+        let res_unavail = dispatch_sandbox_tool(
+            "terminal_argv",
+            &json!({"argv": ["cmd.exe", "/c", "echo hi"]}),
+            &["terminal"],
+            dir.path(),
+            &mut cx2,
+            Instant::now() + Duration::from_secs(10),
+            10,
+            &mut calls,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            res_unavail["status"], "approval_unavailable",
+            "{res_unavail}"
         );
 
-        target_srv.abort();
-        proxy_srv.abort();
+        // 3. On Windows, verify hardline `argv` is denied BEFORE calling `approve`, and `Ask`
+        // forwards `req.argv` intact so downstream handlers never re-decide on Debug display text.
+        #[cfg(target_os = "windows")]
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let prompts = Arc::new(AtomicUsize::new(0));
+            let p_ref = Arc::clone(&prompts);
+            let mut check_approve = move |req: ApprovalRequest| -> BoxFuture<'_, ApprovalDecision> {
+                p_ref.fetch_add(1, Ordering::SeqCst);
+                assert!(req.argv.is_some(), "Ask request must preserve argv");
+                Box::pin(async { ApprovalDecision::Denied })
+            };
+            let mut opts_win = test_turn_options(dir.path(), &tool_policy, &intent_ack, Some(5));
+            opts_win.terminal_local = true;
+            opts_win.approval_policy = Some(&policy);
+            let mut cx3 = ToolContext {
+                options: &opts_win,
+                files: &mut files,
+                skills: &skills,
+                todo: &mut todo,
+                memory_turn: &mut memory_turn,
+                approve: &mut check_approve,
+                route: &route,
+                fallbacks: &[],
+                tool_output: None,
+            };
+            let denied_hardline = dispatch_sandbox_tool(
+                "terminal_argv",
+                &json!({"argv": [r"C:\Windows\System32\format.com", "C:"]}),
+                &["terminal"],
+                dir.path(),
+                &mut cx3,
+                Instant::now() + Duration::from_secs(10),
+                10,
+                &mut calls,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                denied_hardline["status"], "approval_denied",
+                "{denied_hardline}"
+            );
+            assert_eq!(prompts.load(Ordering::SeqCst), 0);
+
+            let asked = dispatch_sandbox_tool(
+                "terminal_argv",
+                &json!({"argv": ["powershell", "ls\nRemove-Item -Recurse -Force C:\\x"]}),
+                &["terminal"],
+                dir.path(),
+                &mut cx3,
+                Instant::now() + Duration::from_secs(10),
+                10,
+                &mut calls,
+            )
+            .await
+            .unwrap();
+            assert_eq!(asked["status"], "approval_denied", "{asked}");
+            assert_eq!(prompts.load(Ordering::SeqCst), 1);
+        }
     }
 }

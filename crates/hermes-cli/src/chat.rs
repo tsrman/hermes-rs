@@ -1652,7 +1652,39 @@ where
             }
             Ok(130)
         }
-        TurnOutcome::IterationLimit(_) => {
+        TurnOutcome::IterationLimit(turn) => {
+            // H4: persist partial turn history and emit token usage even when hitting max_turns.
+            let saved_id = if let Some(mut writer) = writer {
+                match block_in_place(|| writer.save(&turn, root)) {
+                    Ok(id) => Some(id),
+                    Err(error) => {
+                        emit(Event::Stderr(format!(
+                            "Could not save the session: {error}"
+                        )));
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            let (input, output) = turn.usage();
+            if json_mode {
+                let mut fields = serde_json::Map::new();
+                fields.insert("input_tokens".into(), serde_json::json!(input));
+                fields.insert("output_tokens".into(), serde_json::json!(output));
+                emit(Event::Stdout(json_event("usage", fields)));
+            } else if request.state_scope.is_some() {
+                emit(Event::Stderr(format!("Usage: {input} {output}")));
+            }
+            if let Some(id) = saved_id {
+                if json_mode {
+                    let mut fields = serde_json::Map::new();
+                    fields.insert("id".into(), serde_json::json!(id));
+                    emit(Event::Stdout(json_event("session", fields)));
+                } else {
+                    emit(Event::Stderr(format!("Session: {id}")));
+                }
+            }
             if !shared_mcp {
                 mcp.shutdown().await;
             }

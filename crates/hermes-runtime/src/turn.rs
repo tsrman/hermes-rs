@@ -1333,7 +1333,8 @@ where
         }
     }
     on_event(TurnEvent::IterationLimit(options.max_turns));
-    messages.push(json!({"role": "user", "content": ITERATION_SUMMARY_REQUEST}));
+    // H4: send the synthetic summary prompt to the provider without persisting it as a fake user
+    // turn in `messages` / `state.db`.
     sent.push(json!({"role": "user", "content": ITERATION_SUMMARY_REQUEST}));
     let mut request = chat_request(&route.model, &sent, &tools, options.prefill.unwrap_or(&[]));
     if !tools.is_empty() {

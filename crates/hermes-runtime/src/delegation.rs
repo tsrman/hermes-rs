@@ -1302,6 +1302,7 @@ mod tests {
             content: content.into(),
             action,
             timeout_secs: 5,
+            argv: None,
         };
         let ask = request(ApprovalAction::RunCommand, "make");
         assert!(matches!(
@@ -1317,6 +1318,27 @@ mod tests {
             answer_for_child(&clarify, None, true),
             ApprovalDecision::Unavailable
         ));
+
+        // B1 regression: `answer_for_child` re-evaluates `policy.decide(&req)` on an argv request
+        // whose display `content` is Debug-escaped; it must still see `Ask` (and Deny for a child
+        // without auto_approve), never `Allow`.
+        let default_policy =
+            approval_policy::ApprovalPolicy::new(approval_policy::ApprovalSettings::default());
+        let ps_argv_req = ApprovalRequest {
+            target: "/w".into(),
+            content: r#"powershell "ls\nRemove-Item -Recurse -Force C:\\x""#.into(),
+            action: ApprovalAction::RunCommand,
+            timeout_secs: 5,
+            argv: Some(vec![
+                "powershell".into(),
+                "ls\nRemove-Item -Recurse -Force C:\\x".into(),
+            ]),
+        };
+        assert_eq!(
+            answer_for_child(&ps_argv_req, Some(&default_policy), false),
+            ApprovalDecision::Denied,
+            "Debug-escaped content must never trick answer_for_child into approving argv Ask"
+        );
     }
 
     #[test]

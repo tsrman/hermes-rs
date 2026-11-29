@@ -42,11 +42,16 @@ const MAX_RETAINED_SESSIONS: usize = 128;
 const MAX_RETAINED_DB_SESSIONS: usize = 4096;
 const MAX_EVENTS_PER_RUN: usize = 2000;
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
-const MAX_PRE_AUTH_CONNECTIONS: usize = 64;
+/// Enough slots that a burst of real clients never fills them, and that under a flood the oldest
+/// one evicted has had far longer than a request head needs. Below the usual 1024 open files.
+const MAX_PRE_AUTH_CONNECTIONS: usize = 512;
 const MAX_CONCURRENT_RUNS: usize = 10;
-const HTTP_HEADER_TIMEOUT_SECS: u64 = 15;
+const HTTP_HEADER_TIMEOUT_SECS: u64 = 5;
 const HTTP_BODY_TIMEOUT_SECS: u64 = 30;
 const HTTP_WRITE_TIMEOUT_SECS: u64 = 15;
+const EARLY_DRAIN_MAX_BYTES: usize = MAX_HTTP_BODY_BYTES;
+const EARLY_DRAIN_TIMEOUT_MS: u64 = 1000;
+const MAX_EARLY_DRAINS: usize = 64;
 const ACCEPT_ERROR_BACKOFF_MS: u64 = 50;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
@@ -69,6 +74,85 @@ pub struct RunArgs {
     pub key: Option<String>,
 }
 
+struct PreAuthEntry {
+    id: u64,
+    ip: std::net::IpAddr,
+    cancel: Arc<Notify>,
+}
+
+struct PreAuthRegistry {
+    next_id: u64,
+    entries: VecDeque<PreAuthEntry>,
+}
+
+/// Tracks connections that have not authenticated yet. When full, the oldest connection of the IP
+/// holding the most slots gives way, so stalled clients never keep new ones out. There is no share
+/// per IP: behind a reverse proxy every client has the same one.
+struct PreAuthTracker {
+    inner: StdMutex<PreAuthRegistry>,
+}
+
+struct PreAuthGuard {
+    tracker: Arc<PreAuthTracker>,
+    id: u64,
+    cancel: Arc<Notify>,
+}
+
+impl PreAuthGuard {
+    async fn cancelled(&self) {
+        self.cancel.notified().await;
+    }
+}
+
+impl Drop for PreAuthGuard {
+    fn drop(&mut self) {
+        let mut reg = self.tracker.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pos) = reg.entries.iter().position(|e| e.id == self.id) {
+            reg.entries.remove(pos);
+        }
+    }
+}
+
+impl PreAuthTracker {
+    fn new() -> Self {
+        Self {
+            inner: StdMutex::new(PreAuthRegistry {
+                next_id: 1,
+                entries: VecDeque::new(),
+            }),
+        }
+    }
+
+    fn register(self: &Arc<Self>, ip: std::net::IpAddr) -> PreAuthGuard {
+        let mut reg = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if reg.entries.len() >= MAX_PRE_AUTH_CONNECTIONS {
+            let mut counts: HashMap<std::net::IpAddr, usize> = HashMap::new();
+            for entry in &reg.entries {
+                *counts.entry(entry.ip).or_insert(0) += 1;
+            }
+            let worst = counts.into_iter().max_by_key(|(_, count)| *count);
+            // Entries are in order of arrival, so the first match is the oldest.
+            let oldest = worst.and_then(|(ip, _)| reg.entries.iter().position(|e| e.ip == ip));
+            if let Some(old) = oldest.and_then(|pos| reg.entries.remove(pos)) {
+                old.cancel.notify_one();
+            }
+        }
+        let id = reg.next_id;
+        reg.next_id = reg.next_id.wrapping_add(1);
+        let cancel = Arc::new(Notify::new());
+        reg.entries.push_back(PreAuthEntry {
+            id,
+            ip,
+            cancel: Arc::clone(&cancel),
+        });
+        PreAuthGuard {
+            tracker: Arc::clone(self),
+            id,
+            cancel,
+        }
+    }
+}
+
 #[derive(Clone)]
 struct GatewayState {
     home: Option<PathBuf>,
@@ -82,7 +166,11 @@ struct GatewayState {
     mcp_pool: Arc<McpPool>,
     runs: Arc<StdMutex<RunStore>>,
     sessions: Arc<StdMutex<SessionStore>>,
-    pre_auth_semaphore: Arc<Semaphore>,
+    pre_auth: Arc<PreAuthTracker>,
+    connections: Arc<Semaphore>,
+    drains: Arc<Semaphore>,
+    /// Serializes writes of the session map, so an older snapshot never replaces a newer one.
+    session_map_writer: Arc<AsyncMutex<()>>,
     run_semaphore: Arc<Semaphore>,
     counter: Arc<AtomicU64>,
 }
@@ -136,35 +224,90 @@ impl RunStore {
 struct SessionStore {
     by_id: HashMap<String, Arc<SessionEntry>>,
     /// Lightweight mapping `gateway session_id -> state.db session_id` preserved across in-RAM
-    /// `SessionEntry` evictions so returning clients restore history from SQLite (C3).
+    /// `SessionEntry` evictions and persisted under `<profile>/cache/gateway_sessions.json` so
+    /// returning clients restore history from SQLite even across gateway restarts (C3, H3).
     db_session_ids: HashMap<String, String>,
     db_order: VecDeque<String>,
+    persist_path: Option<PathBuf>,
     touch_seq: u64,
 }
 
 impl SessionStore {
+    #[cfg(test)]
     fn new() -> Self {
+        Self::from_profile(None)
+    }
+
+    fn from_profile(home: Option<&Path>) -> Self {
+        let persist_path = home.map(|p| p.join("cache").join("gateway_sessions.json"));
+        let mut db_session_ids = HashMap::new();
+        let mut db_order = VecDeque::new();
+        if let Some(ref path) = persist_path {
+            if let Ok(raw) = std::fs::read_to_string(path) {
+                if let Ok(entries) = serde_json::from_str::<Vec<(String, String)>>(&raw) {
+                    for (sess_id, db_id) in entries.into_iter().take(MAX_RETAINED_DB_SESSIONS) {
+                        if !sess_id.is_empty()
+                            && !db_id.is_empty()
+                            && !db_session_ids.contains_key(&sess_id)
+                        {
+                            db_order.push_back(sess_id.clone());
+                            db_session_ids.insert(sess_id, db_id);
+                        }
+                    }
+                }
+            }
+        }
         Self {
             by_id: HashMap::new(),
-            db_session_ids: HashMap::new(),
-            db_order: VecDeque::new(),
+            db_session_ids,
+            db_order,
+            persist_path,
             touch_seq: 0,
         }
     }
 
-    fn remember_db_session(&mut self, session_id: &str, db_id: String) {
+    fn persist_snapshot(&self) -> Option<(PathBuf, String)> {
+        let path = self.persist_path.clone()?;
+        let ordered: Vec<(&str, &str)> = self
+            .db_order
+            .iter()
+            .filter_map(|k| self.db_session_ids.get(k).map(|v| (k.as_str(), v.as_str())))
+            .collect();
+        let serialized = serde_json::to_string(&ordered).ok()?;
+        Some((path, serialized))
+    }
+
+    fn remember_db_session(
+        &mut self,
+        session_id: &str,
+        db_id: String,
+    ) -> Option<(PathBuf, String)> {
+        let unchanged = self
+            .db_session_ids
+            .get(session_id)
+            .is_some_and(|existing| existing == &db_id);
+        if unchanged {
+            return None;
+        }
         if !self.db_session_ids.contains_key(session_id) {
             self.db_order.push_back(session_id.to_owned());
         }
         self.db_session_ids.insert(session_id.to_owned(), db_id);
+        // H3: never pop an in-RAM entry out of `db_order` without removing it from `db_session_ids`;
+        // scan for the oldest non-resident entry so active entries remain evictable later.
         while self.db_session_ids.len() > MAX_RETAINED_DB_SESSIONS {
-            let Some(oldest) = self.db_order.pop_front() else {
+            let Some(pos) = self
+                .db_order
+                .iter()
+                .position(|cand| !self.by_id.contains_key(cand))
+            else {
                 break;
             };
-            if !self.by_id.contains_key(&oldest) {
+            if let Some(oldest) = self.db_order.remove(pos) {
                 self.db_session_ids.remove(&oldest);
             }
         }
+        self.persist_snapshot()
     }
 
     fn get_or_create(&mut self, session_id: &str) -> Arc<SessionEntry> {
@@ -194,7 +337,7 @@ impl SessionStore {
                     .db_session_id
                     .clone();
                 if let Some(db_id) = db_id {
-                    self.remember_db_session(&key, db_id);
+                    let _ = self.remember_db_session(&key, db_id);
                 }
             }
         }
@@ -211,6 +354,37 @@ impl SessionStore {
             .insert(session_id.to_owned(), Arc::clone(&created));
         created
     }
+}
+
+fn write_session_map_atomic(path: &Path, json_text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // A name of its own per write, so another gateway on this profile cannot share the file.
+    let tmp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let written = options
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(json_text.as_bytes()))
+        // `rename` replaces the target on Windows too.
+        .and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 struct SessionEntry {
@@ -585,6 +759,7 @@ pub(crate) async fn serve_on_listener_with_options(
     body_timeout: Duration,
 ) -> Result<(), String> {
     let api_key = validate_api_key(Some(&api_key))?;
+    let sessions = SessionStore::from_profile(home.as_deref());
     let state = GatewayState {
         home,
         root,
@@ -596,12 +771,14 @@ pub(crate) async fn serve_on_listener_with_options(
         body_timeout,
         mcp_pool: Arc::clone(&mcp_pool),
         runs: Arc::new(StdMutex::new(RunStore::new())),
-        sessions: Arc::new(StdMutex::new(SessionStore::new())),
-        pre_auth_semaphore: Arc::new(Semaphore::new(MAX_PRE_AUTH_CONNECTIONS)),
+        sessions: Arc::new(StdMutex::new(sessions)),
+        pre_auth: Arc::new(PreAuthTracker::new()),
+        connections: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+        drains: Arc::new(Semaphore::new(MAX_EARLY_DRAINS)),
+        session_map_writer: Arc::new(AsyncMutex::new(())),
         run_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RUNS)),
         counter: Arc::new(AtomicU64::new(1)),
     };
-    let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -616,24 +793,11 @@ pub(crate) async fn serve_on_listener_with_options(
             _ = terminate.recv() => break Ok(()),
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((mut stream, _)) => {
-                        match Arc::clone(&conn_semaphore).try_acquire_owned() {
-                            Ok(permit) => {
-                                let st = state.clone();
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    let _ = handle_http_connection(stream, st).await;
-                                });
-                            }
-                            Err(_) => {
-                                let _ = write_json(
-                                    &mut stream,
-                                    503,
-                                    "Service Unavailable",
-                                    &json!({"error": "too many concurrent connections"}),
-                                ).await;
-                            }
-                        }
+                    Ok((stream, peer_addr)) => {
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_http_connection(stream, peer_addr.ip(), state).await;
+                        });
                     }
                     Err(err) => {
                         eprintln!("gateway accept error: {err}");
@@ -650,24 +814,11 @@ pub(crate) async fn serve_on_listener_with_options(
             res = &mut interrupt => break res.map_err(|e| e.to_string()),
             accepted = listener.accept() => {
                 match accepted {
-                    Ok((mut stream, _)) => {
-                        match Arc::clone(&conn_semaphore).try_acquire_owned() {
-                            Ok(permit) => {
-                                let st = state.clone();
-                                tokio::spawn(async move {
-                                    let _permit = permit;
-                                    let _ = handle_http_connection(stream, st).await;
-                                });
-                            }
-                            Err(_) => {
-                                let _ = write_json(
-                                    &mut stream,
-                                    503,
-                                    "Service Unavailable",
-                                    &json!({"error": "too many concurrent connections"}),
-                                ).await;
-                            }
-                        }
+                    Ok((stream, peer_addr)) => {
+                        let state = state.clone();
+                        tokio::spawn(async move {
+                            let _ = handle_http_connection(stream, peer_addr.ip(), state).await;
+                        });
                     }
                     Err(err) => {
                         eprintln!("gateway accept error: {err}");
@@ -993,6 +1144,7 @@ async fn flush_timeout(stream: &mut TcpStream) -> std::io::Result<()> {
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "http flush timed out"))?
 }
 
+#[cfg(test)]
 async fn write_json(
     stream: &mut TcpStream,
     status: u16,
@@ -1021,6 +1173,51 @@ async fn write_json_cors(
     write_all_timeout(stream, header.as_bytes()).await?;
     write_all_timeout(stream, &body).await?;
     flush_timeout(stream).await
+}
+
+/// Half-close the write half (FIN) and briefly drain a bounded slice of unread client body bytes
+/// so closing the socket after an early 401/415/403/413 response does not emit a TCP RST that
+/// wipes the response before the client reads it (C2 / RFC 7230 §6.6).
+async fn drain_unread_request(stream: &mut TcpStream) {
+    let _ = tokio::time::timeout(
+        Duration::from_millis(EARLY_DRAIN_TIMEOUT_MS),
+        stream.shutdown(),
+    )
+    .await;
+    let mut drain_buf = [0u8; 4096];
+    let mut drained = 0usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(EARLY_DRAIN_TIMEOUT_MS);
+    while drained < EARLY_DRAIN_MAX_BYTES {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, stream.read(&mut drain_buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(n)) => drained += n,
+        }
+    }
+}
+
+/// Answer before the request was read in full, then drain it in a task of its own, so that the
+/// caller's connection and pre-auth slots are free at once. With no drain slot left the socket is
+/// closed right away, and the client may see a reset instead of the answer.
+async fn write_early_json_cors(
+    mut stream: TcpStream,
+    status: u16,
+    reason: &str,
+    payload: &Value,
+    cors_origin: Option<&str>,
+    drains: &Arc<Semaphore>,
+) -> std::io::Result<()> {
+    write_json_cors(&mut stream, status, reason, payload, cors_origin).await?;
+    if let Ok(permit) = Arc::clone(drains).try_acquire_owned() {
+        tokio::spawn(async move {
+            drain_unread_request(&mut stream).await;
+            drop(permit);
+        });
+    }
+    Ok(())
 }
 
 async fn write_cors_preflight(
@@ -1182,75 +1379,87 @@ fn has_body_header(headers: &HashMap<String, String>) -> bool {
             .is_some_and(|n| n > 0)
 }
 
-async fn handle_http_connection(stream: TcpStream, state: GatewayState) -> std::io::Result<()> {
-    // C2: bound unauthenticated connections and validate Host, Origin, OPTIONS, /health, and
-    // Bearer auth strictly on the HTTP head BEFORE reading or allocating any request body.
-    let pre_auth_permit = match Arc::clone(&state.pre_auth_semaphore).try_acquire_owned() {
-        Ok(permit) => permit,
-        Err(_) => {
-            let mut raw = stream;
-            return write_json(
-                &mut raw,
-                503,
-                "Service Unavailable",
-                &json!({"error": "too many unauthenticated connections"}),
-            )
-            .await;
-        }
-    };
+async fn handle_http_connection(
+    stream: TcpStream,
+    peer_ip: std::net::IpAddr,
+    state: GatewayState,
+) -> std::io::Result<()> {
+    // C2 + C3: register in the per-IP/global pre-auth tracker (evicting oldest stalled pre-auth
+    // sockets instead of rejecting new legitimate clients) and validate Origin, Host, OPTIONS,
+    // /health, and Bearer auth strictly on the HTTP head BEFORE reading or allocating any body.
+    let pre_auth_guard = state.pre_auth.register(peer_ip);
 
     let mut reader = BufReader::new(stream);
-    let head = match tokio::time::timeout(state.header_timeout, read_http_head(&mut reader)).await {
-        Ok(Ok(Some(h))) => h,
-        Ok(Ok(None)) => return Ok(()),
-        Ok(Err(err)) => {
-            let mut raw = reader.into_inner();
-            return write_json(
-                &mut raw,
-                err.status,
-                err.reason,
-                &json!({"error": err.message}),
-            )
-            .await;
+    let head = tokio::select! {
+        biased;
+        _ = pre_auth_guard.cancelled() => {
+            // Evicted while stalled before authentication.
+            return Ok(());
         }
-        Err(_) => {
-            let mut raw = reader.into_inner();
-            return write_json(
-                &mut raw,
-                408,
-                "Request Timeout",
-                &json!({"error": "header read timed out"}),
-            )
-            .await;
+        res = tokio::time::timeout(state.header_timeout, read_http_head(&mut reader)) => {
+            match res {
+                Ok(Ok(Some(h))) => h,
+                Ok(Ok(None)) => return Ok(()),
+                Ok(Err(err)) => {
+                    let raw = reader.into_inner();
+                    return write_early_json_cors(
+                        raw,
+                        err.status,
+                        err.reason,
+                        &json!({"error": err.message}),
+                        None,
+                        &state.drains,
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    let raw = reader.into_inner();
+                    return write_early_json_cors(
+                        raw,
+                        408,
+                        "Request Timeout",
+                        &json!({"error": "header read timed out"}),
+                        None,
+                        &state.drains,
+                    )
+                    .await;
+                }
+            }
         }
     };
     let (method, path, headers) = head;
 
-    if !check_host(&headers, &state.allowed_host, &state.allowed_hosts) {
-        let mut raw = reader.into_inner();
-        return write_json(
-            &mut raw,
-            403,
-            "Forbidden",
-            &json!({"error": "disallowed Host header"}),
-        )
-        .await;
-    }
-
+    // H5: resolve allowed Origin before Host check so valid-Origin browsers receive CORS headers
+    // even on 403 Host errors.
     let cors_origin = match resolve_cors_origin(&headers, &state.cors_origins) {
         Ok(origin) => origin,
         Err(()) => {
-            let mut raw = reader.into_inner();
-            return write_json(
-                &mut raw,
+            let raw = reader.into_inner();
+            return write_early_json_cors(
+                raw,
                 403,
                 "Forbidden",
                 &json!({"error": "disallowed Origin header"}),
+                None,
+                &state.drains,
             )
             .await;
         }
     };
     let cors = cors_origin.as_deref();
+
+    if !check_host(&headers, &state.allowed_host, &state.allowed_hosts) {
+        let raw = reader.into_inner();
+        return write_early_json_cors(
+            raw,
+            403,
+            "Forbidden",
+            &json!({"error": "disallowed Host header"}),
+            cors,
+            &state.drains,
+        )
+        .await;
+    }
 
     // C6: answer browser CORS preflight OPTIONS after Host & Origin validation, before auth.
     if method == "OPTIONS" {
@@ -1264,31 +1473,45 @@ async fn handle_http_connection(stream: TcpStream, state: GatewayState) -> std::
     }
 
     if !check_auth(&headers, &state.api_key) {
-        let mut raw = reader.into_inner();
-        return write_json_cors(
-            &mut raw,
+        let raw = reader.into_inner();
+        return write_early_json_cors(
+            raw,
             401,
             "Unauthorized",
             &json!({"error": "unauthorized"}),
             cors,
+            &state.drains,
         )
         .await;
     }
 
-    // Authenticated: release the pre-auth slot before reading the body or streaming SSE.
-    drop(pre_auth_permit);
+    // Authenticated: from here the connection counts against the limit for real clients instead.
+    let Ok(_connection) = Arc::clone(&state.connections).try_acquire_owned() else {
+        let raw = reader.into_inner();
+        return write_early_json_cors(
+            raw,
+            503,
+            "Service Unavailable",
+            &json!({"error": "too many concurrent connections"}),
+            cors,
+            &state.drains,
+        )
+        .await;
+    };
+    drop(pre_auth_guard);
 
     if method == "POST"
         && (has_body_header(&headers) || path == "/v1/runs" || path.ends_with("/clarify"))
         && !check_json_content_type(&headers)
     {
-        let mut raw = reader.into_inner();
-        return write_json_cors(
-            &mut raw,
+        let raw = reader.into_inner();
+        return write_early_json_cors(
+            raw,
             415,
             "Unsupported Media Type",
             &json!({"error": "Content-Type must be application/json"}),
             cors,
+            &state.drains,
         )
         .await;
     }
@@ -1300,24 +1523,26 @@ async fn handle_http_connection(stream: TcpStream, state: GatewayState) -> std::
         {
             Ok(Ok(b)) => b,
             Ok(Err(err)) => {
-                let mut raw = reader.into_inner();
-                return write_json_cors(
-                    &mut raw,
+                let raw = reader.into_inner();
+                return write_early_json_cors(
+                    raw,
                     err.status,
                     err.reason,
                     &json!({"error": err.message}),
                     cors,
+                    &state.drains,
                 )
                 .await;
             }
             Err(_) => {
-                let mut raw = reader.into_inner();
-                return write_json_cors(
-                    &mut raw,
+                let raw = reader.into_inner();
+                return write_early_json_cors(
+                    raw,
                     408,
                     "Request Timeout",
                     &json!({"error": "body read timed out"}),
                     cors,
+                    &state.drains,
                 )
                 .await;
             }
@@ -1835,8 +2060,19 @@ async fn execute_run(
     .await;
 
     if let Some(ref db_id) = db_session_id {
-        let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        sessions.remember_db_session(&entry.session_id, db_id.clone());
+        let _writer = state.session_map_writer.lock().await;
+        let persist = {
+            let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            sessions.remember_db_session(&entry.session_id, db_id.clone())
+        };
+        if let Some((path, json_text)) = persist {
+            let written =
+                tokio::task::spawn_blocking(move || write_session_map_atomic(&path, &json_text))
+                    .await;
+            if let Ok(Err(error)) = written {
+                eprintln!("gateway session map save failed: {error}");
+            }
+        }
     }
     {
         let mut guard = session.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -2970,9 +3206,135 @@ mod tests {
                 content: json!([{"qid": "q0", "question": "Still waiting?"}]).to_string(),
                 action: ApprovalAction::Clarify,
                 timeout_secs: 30,
+                argv: None,
             },
         )
         .await;
         assert!(matches!(decision, ApprovalDecision::Denied));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn gateway_r2_graceful_early_close_slowloris_eviction_cors_403_and_session_persistence() {
+        let ws = TempDirGuard::new("hsr-gw-r2");
+        let prof = ws.path().join(".hermes");
+        std::fs::create_dir_all(&prof).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let valid_key = "valid-gateway-key-0123456789";
+        let gw_prof = prof.clone();
+        let gw_root = ws.path().to_path_buf();
+        let gw = tokio::spawn(async move {
+            let _ = serve_on_listener_with_options(
+                listener,
+                Some(gw_prof),
+                gw_root,
+                valid_key.to_owned(),
+                "127.0.0.1".to_owned(),
+                Vec::new(),
+                vec!["https://allowed.example".to_owned()],
+                Arc::new(McpPool::new()),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await;
+        });
+
+        // C2: POST with unread body and invalid key must return clean HTTP 401 (no TCP RST wiping
+        // the response). Test 20 consecutive times with a 32 KiB body sent after headers.
+        let body_32k = vec![b'x'; 32 * 1024];
+        for _ in 0..20 {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let head = format!(
+                "POST /v1/runs HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_32k.len()
+            );
+            s.write_all(head.as_bytes()).await.unwrap();
+            let _ = s.write_all(&body_32k).await;
+            let _ = s.flush().await;
+            let mut resp = Vec::new();
+            let _ = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp)).await;
+            let text = String::from_utf8_lossy(&resp);
+            assert!(
+                text.starts_with("HTTP/1.1 401"),
+                "expected clean 401 without RST, got: {:?}",
+                &text[..text.len().min(120)]
+            );
+        }
+
+        // H5: Disallowed Host with valid Origin still returns Access-Control-Allow-Origin on 403.
+        let mut bad_host = TcpStream::connect(addr).await.unwrap();
+        bad_host
+            .write_all(
+                b"GET /health HTTP/1.1\r\nHost: evil.example\r\nOrigin: https://allowed.example\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut bh_resp = Vec::new();
+        bad_host.read_to_end(&mut bh_resp).await.unwrap();
+        let bh_text = String::from_utf8_lossy(&bh_resp);
+        assert!(bh_text.starts_with("HTTP/1.1 403"), "{bh_text}");
+        assert!(
+            bh_text.contains("Access-Control-Allow-Origin: https://allowed.example"),
+            "403 Host error with valid Origin must include ACAO: {bh_text}"
+        );
+
+        // C3: 160 stalled unauthenticated Slowloris connections must NOT starve a legitimate client
+        // because PreAuthTracker evicts the oldest stalled pre-auth connection.
+        let mut slow_sockets = Vec::new();
+        for _ in 0..160 {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let _ = s
+                .write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+                .await;
+            slow_sockets.push(s);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        for _ in 0..5 {
+            let (st, body) = http_call(addr, "GET", "/health", None, None).await;
+            assert_eq!(st, 200, "legitimate /health starved by slowloris: {body}");
+        }
+        drop(slow_sockets);
+        gw.abort();
+
+        // A burst from one IP (a reverse proxy) evicts nobody until every slot is taken; then the
+        // oldest connection of the heaviest IP gives way, and other addresses are left alone.
+        let tracker = Arc::new(PreAuthTracker::new());
+        let other = tracker.register(std::net::IpAddr::from([10, 0, 0, 2]));
+        let heavy: Vec<PreAuthGuard> = (1..MAX_PRE_AUTH_CONNECTIONS)
+            .map(|_| tracker.register(std::net::IpAddr::from([10, 0, 0, 1])))
+            .collect();
+        let evicted = |guard: &PreAuthGuard| {
+            let registry = tracker.inner.lock().unwrap();
+            !registry.entries.iter().any(|entry| entry.id == guard.id)
+        };
+        assert!(!evicted(&heavy[0]));
+        let _newcomer = tracker.register(std::net::IpAddr::from([10, 0, 0, 3]));
+        assert!(evicted(&heavy[0]));
+        assert!(!evicted(&heavy[1]));
+        assert!(!evicted(&other));
+        tokio::time::timeout(Duration::from_secs(1), heavy[0].cancelled())
+            .await
+            .expect("the evicted connection is told");
+
+        // H3: SessionStore persists `session_id -> db_session_id` under `<profile>/cache/` and
+        // restores it cleanly on gateway restart.
+        let mut store1 = SessionStore::from_profile(Some(&prof));
+        let (path, data) = store1
+            .remember_db_session("sess-persist", "db-id-999".into())
+            .expect("persist snapshot");
+        write_session_map_atomic(&path, &data).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let mut store2 = SessionStore::from_profile(Some(&prof));
+        let entry = store2.get_or_create("sess-persist");
+        assert_eq!(
+            entry.state.lock().unwrap().db_session_id.as_deref(),
+            Some("db-id-999"),
+            "session_id -> db_session_id must survive gateway restart"
+        );
     }
 }

@@ -1810,6 +1810,7 @@ where
                 content: describe_changes(&args),
                 action: ApprovalAction::ManageSkills,
                 timeout_secs: timeout,
+                argv: None,
             },
             policy,
             approve,

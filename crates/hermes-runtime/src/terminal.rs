@@ -516,13 +516,16 @@ where
     A: FnMut(ApprovalRequest) -> F + ?Sized,
     F: Future<Output = ApprovalDecision>,
 {
+    let Some(approval_timeout) = approval_timeout.filter(|_| SUPPORTED) else {
+        return approval_error(ApprovalDecision::Unavailable);
+    };
     #[cfg(target_os = "windows")]
     {
         windows_shell::execute_argv(
             windows_shell::ExecContext {
                 workspace,
                 arguments,
-                approval_timeout: approval_timeout.unwrap_or(180),
+                approval_timeout,
                 settings,
                 session,
                 policy,
@@ -808,6 +811,7 @@ mod shell {
                 content: args.command.clone(),
                 action: ApprovalAction::RunCommand,
                 timeout_secs: approval_timeout,
+                argv: None,
             },
             policy,
             approve,
@@ -1270,7 +1274,7 @@ mod windows_shell {
     use tokio::process::Command;
     use tokio::time::timeout;
 
-    use crate::file_tools::{request_approval, request_argv_approval, ApprovalAction};
+    use crate::file_tools::{request_approval, ApprovalAction};
     use crate::redact::redact_terminal_output;
 
     use super::*;
@@ -1567,6 +1571,7 @@ mod windows_shell {
                 content: args.command.clone(),
                 action: ApprovalAction::RunCommand,
                 timeout_secs: approval_timeout,
+                argv: None,
             },
             policy,
             approve,
@@ -1638,15 +1643,16 @@ mod windows_shell {
             .join(" ");
         let (verified_before, target, path, root) =
             resolve_and_verify_workdir(workspace, session, args.workdir.as_deref())?;
-        // B1: evaluate policy against unescaped argv candidates (never Debug-escaped text);
-        // use `display_command` only for safe human presentation when `Ask` triggers.
-        let decision = request_argv_approval(
-            &args.argv,
+        // B1: carry the true unescaped `argv` inside `ApprovalRequest` so `request_approval` AND
+        // downstream handlers (`precheck_policy`, `answer_for_child`, `explain`, `remember`) all
+        // evaluate policy against the real argv instead of the Debug-formatted display string.
+        let decision = request_approval(
             ApprovalRequest {
                 target: target.clone(),
                 content: display_command.clone(),
                 action: ApprovalAction::RunCommand,
                 timeout_secs: approval_timeout,
+                argv: Some(args.argv.clone()),
             },
             policy,
             approve,
