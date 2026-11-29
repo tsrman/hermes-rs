@@ -65,8 +65,9 @@ pub(crate) struct ToolEnv {
     pub tts_available: bool,
     pub x_search_available: bool,
     pub policy: ToolPolicy,
-    /// Whether the system prompt carries the skills index.
-    pub skills_indexed: bool,
+    /// Whether `skills_list` and `skill_view` are offered. They are even while there are no skills,
+    /// since some can be added during the session; a subagent has no catalog and goes without.
+    pub skills: bool,
     /// The skill index's description width (`skills.index_desc_limit`), which the
     /// `skill_manage` description quotes; 0 means the default of 60.
     pub skill_desc_limit: usize,
@@ -93,7 +94,7 @@ impl ToolEnv {
             tts_available: options.tts.is_some_and(|t| t.is_available()),
             x_search_available: options.x_search.is_some_and(|x| x.is_available()),
             policy: options.tools.clone(),
-            skills_indexed: false,
+            skills: options.system_prompt_override.is_none(),
             skill_desc_limit: 0,
         }
     }
@@ -607,20 +608,12 @@ static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: SKILL_VIEW,
-        offered: |env| {
-            env.skills_indexed
-                .then(|| skill_schema(SKILL_VIEW))
-                .flatten()
-        },
+        offered: |env| env.skills.then(|| skill_schema(SKILL_VIEW)).flatten(),
         call: skill_view_call,
     },
     ToolDef {
         name: SKILLS_LIST,
-        offered: |env| {
-            env.skills_indexed
-                .then(|| skill_schema(SKILLS_LIST))
-                .flatten()
-        },
+        offered: |env| env.skills.then(|| skill_schema(SKILLS_LIST)).flatten(),
         call: skills_list_call,
     },
     ToolDef {
@@ -768,7 +761,7 @@ mod tests {
             no_code_approval: false,
             delegation: Some(10),
             has_profile: true,
-            skills_indexed: true,
+            skills: true,
             skill_desc_limit: 0,
             memory: Some(MemorySettings::default()),
             browser: None,
@@ -859,7 +852,7 @@ mod tests {
         );
         env.write_files = true;
         env.terminal = true;
-        env.skills_indexed = true;
+        env.skills = true;
         env.web = Some(WebSettings {
             search: crate::web_tools::Backend::Searxng,
             ..WebSettings::default()

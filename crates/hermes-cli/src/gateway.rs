@@ -2160,11 +2160,8 @@ async fn handle_gateway_approval(entry: Arc<RunEntry>, req: ApprovalRequest) -> 
 
         match wait_result {
             Ok(ans) => {
-                if ans.trim().eq_ignore_ascii_case("skip") {
-                    answers.insert(qid, Value::Null);
-                } else {
-                    answers.insert(qid, Value::String(ans));
-                }
+                // Passed on as typed, the word "skip" too; a blank answer skips the question.
+                answers.insert(qid, Value::String(ans));
             }
             Err(reason) => {
                 {
@@ -2196,7 +2193,7 @@ async fn handle_gateway_approval(entry: Arc<RunEntry>, req: ApprovalRequest) -> 
 
     let reply = json!({
         "answers": answers,
-        "outcome": "answered",
+        "outcome": "submitted",
     });
     ApprovalDecision::Answered(reply.to_string())
 }

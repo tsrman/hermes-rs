@@ -262,6 +262,7 @@ class GatewayCliTest(unittest.TestCase):
     def _streaming_gateway(self, script, extra=None):
         """A gateway whose model answers with what `script(request, chunk, event)` streams."""
         requests = []
+        offered = self.offered = []
 
         class Model(BaseHTTPRequestHandler):
             def log_message(self, *_):
@@ -270,6 +271,7 @@ class GatewayCliTest(unittest.TestCase):
             def do_POST(self):
                 body = json.loads(self.rfile.read(int(self.headers["content-length"])))
                 requests.append(body["messages"])
+                offered.append([tool["function"]["name"] for tool in body.get("tools", [])])
                 self.send_response(200)
                 self.send_header("content-type", "text/event-stream")
                 self.end_headers()
@@ -440,6 +442,66 @@ class GatewayCliTest(unittest.TestCase):
         time.sleep(1)
         self.assertEqual(marker.stat().st_size, size, "the subagent is still running")
         self.assertEqual(self._end(base, self._begin(base, "second"))["status"], "completed")
+
+    def test_a_skill_added_to_a_session_that_started_without_skills(self):
+        shared = self.workdir / "shared"
+        shared.mkdir()
+
+        def script(messages, chunk, event):
+            if messages[-1]["role"] == "user":
+                return self._calls(chunk, event, ("skills_list", {}), ("skill_view", {"name": "first"}))
+            self._done(chunk, event)
+
+        config = {"display": {"streaming": True}, "skills": {"external_dirs": [str(shared)]},
+                  "platform_toolsets": {"api_server": ["hermes-api-server"]}}
+        base, requests, _ = self._streaming_gateway(script, config)
+
+        def turn(base):
+            final = self._end(base, self._begin(base, "list"))
+            self.assertEqual(final["status"], "completed", final)
+            # Not only the results: an unoffered tool that the model calls anyway answers too.
+            for offered in self.offered[-2:]:
+                self.assertTrue({"skills_list", "skill_view"} <= set(offered), offered)
+            listed, viewed = (json.loads(m["content"]) for m in requests[-1][-2:])
+            return [skill["name"] for skill in listed["skills"]], viewed["success"], requests[-1][0]["content"]
+
+        names, viewed, prompt = turn(base)
+        self.assertEqual((names, viewed), ([], False))
+        self.assertNotIn("<available_skills>", prompt)
+        skill = shared / "first"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("---\nname: first\ndescription: First\n---\nBody\n", encoding="utf-8")
+        # The session keeps its prompt, so that the provider's cache still matches.
+        self.assertEqual(turn(base), (["first"], True, prompt))
+
+        # A restarted gateway reads the session, and its prompt, from the store.
+        self._stop_proc(self.gateway)
+        port = _free_port()
+        self._start_gateway(self.model_url, port, self.key, [], config)
+        names, viewed, _ = turn(f"http://127.0.0.1:{port}")
+        self.assertEqual((names, viewed), (["first"], True))
+
+    def test_clarify_answers_reach_the_model_as_typed(self):
+        def script(messages, chunk, event):
+            if messages[-1]["role"] == "user":
+                return self._calls(chunk, event, ("clarify", {"questions": [{"question": "City?"}]}))
+            self._done(chunk, event)
+
+        base, requests, _ = self._streaming_gateway(
+            script, {"platform_toolsets": {"api_server": ["hermes-api-server", "clarify"]}})
+        for index, (answer, status, response) in enumerate((
+                ("Rome", "answered", "Rome"), ("skip", "answered", "skip"), ("SKIP", "answered", "SKIP"),
+                ("", "skipped", None), ("  ", "skipped", None))):
+            run_id = self._begin(base, "ask", f"s{index}")
+            run = f"{base}/v1/runs/{run_id}"
+            self._wait(lambda: _http_json(run, key=self.key)[1]["status"] == "waiting_for_approval", "no question")
+            # The first question of a run, as `clarify.request` names it.
+            self.assertEqual(_http_json(f"{run}/clarify", "POST", self.key, {
+                "request_id": "clarify_1_0", "execution_generation": 1, "answer": answer})[0], 200)
+            self.assertEqual(self._end(base, run_id)["status"], "completed")
+            result = json.loads(requests[-1][-1]["content"])
+            self.assertEqual(result["outcome"], "submitted")
+            self.assertEqual([(r["status"], r["user_response"]) for r in result["responses"]], [(status, response)])
 
     def test_a_streamed_error_object_reaches_the_output_of_the_run(self):
         error = {}

@@ -1099,7 +1099,7 @@ mod tests {
             terminal: true,
             delegation: Some(10),
             has_profile: true,
-            skills_indexed: true,
+            skills: true,
             memory: Some(MemorySettings::default()),
             web: Some(WebSettings {
                 search: Backend::Tavily,
