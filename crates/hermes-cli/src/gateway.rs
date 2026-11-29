@@ -2412,8 +2412,10 @@ mod tests {
             .await;
         });
 
-        // C1: 128 KiB without newline must fail fast with 431 instead of buffering unbounded RAM.
-        let giant = vec![b'A'; 128 * 1024];
+        // C1: oversized line without newline (> MAX_REQUEST_LINE_BYTES) must fail fast with 431
+        // instead of buffering unbounded RAM. Keep the burst small enough to fit inside a single
+        // loopback TCP send buffer so Windows does not reset the socket before the 431 is read.
+        let giant = vec![b'A'; MAX_REQUEST_LINE_BYTES + 512];
         let mut s = TcpStream::connect(addr).await.unwrap();
         let _ = s.write_all(&giant).await;
         let _ = s.flush().await;

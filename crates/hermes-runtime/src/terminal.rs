@@ -1798,6 +1798,8 @@ mod windows_tests {
     #[tokio::test]
     async fn direct_argv_preserves_percent_vars_and_trailing_backslashes() {
         let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("echo_args.ps1");
+        std::fs::write(&script, "Write-Output ($args -join '|')\r\n").unwrap();
         let res = run_win(
             dir.path(),
             json!({
@@ -1805,8 +1807,10 @@ mod windows_tests {
                 "argv": [
                     "powershell.exe",
                     "-NoProfile",
-                    "-Command",
-                    "Write-Output ($args -join '|')",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-File",
+                    script.to_string_lossy(),
                     "a%OS%b",
                     "a%%OS%%b",
                     "C:\\a b\\"
