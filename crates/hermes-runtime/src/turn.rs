@@ -176,15 +176,10 @@ impl TurnHistory {
             SkillCatalog::default()
         };
         self.env.skill_desc_limit = self.skills.desc_limit();
-        // The skills tools are offered when the prompt carries the index, so the index decides
-        // the tool names the prompt's own gates see.
         let index = self.skills.prompt(
             self.single_query,
             offered_names(&self.env).contains("web_search"),
         );
-        if self.system_prompt.is_none() {
-            self.env.skills_indexed = index.is_some();
-        }
         if self.pinned.is_none() {
             self.pinned = Some(pinned_skills(
                 &self.skills,
@@ -965,7 +960,6 @@ where
     // `compression.max_attempts`: how often this turn may compress its own earlier steps.
     let max_squeezes = options.compression.map_or(3, CompactionSettings::attempts);
     let mut env = ToolEnv::from_options(&options);
-    env.skills_indexed = system_prompt.contains("\n<available_skills>\n");
     env.skill_desc_limit = history.skills.desc_limit();
     let mut tools = tools::offered_schemas(&env);
     if let Some(mcp) = options.mcp {
@@ -1660,10 +1654,8 @@ fn chat_request(model: &str, messages: &[Value], tools: &[Value], prefill: &[Val
 }
 
 fn prefix_bytes(system: &str, env: &ToolEnv) -> usize {
-    let mut env = env.clone();
-    env.skills_indexed = system.contains("\n<available_skills>\n");
-    let mut tools = tools::offered_schemas(&env);
-    tools::append_bridge(&env, &mut tools);
+    let mut tools = tools::offered_schemas(env);
+    tools::append_bridge(env, &mut tools);
     system.len() + messages_bytes(&tools)
 }
 
