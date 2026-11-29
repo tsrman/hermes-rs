@@ -835,8 +835,59 @@ pub async fn run_turn<F, A, D>(
     query: &str,
     options: TurnOptions<'_>,
     history: TurnHistory,
+    on_event: F,
+    approve: A,
+) -> Result<TurnOutcome, TurnError>
+where
+    F: FnMut(TurnEvent<'_>),
+    A: FnMut(ApprovalRequest) -> D + Send,
+    D: Future<Output = ApprovalDecision> + Send + 'static,
+{
+    let mut failed = None;
+    run_turn_keeping_failure(
+        primary,
+        fallbacks,
+        query,
+        options,
+        history,
+        on_event,
+        approve,
+        &mut failed,
+    )
+    .await
+}
+
+/// What the stored turn says in place of the reply that never came, so that the conversation still
+/// alternates and the next request is valid.
+const FAILED_TURN_REPLY: &str = "[The request failed before a reply was produced.]";
+
+impl TurnError {
+    /// Whether the steps of a turn that ended in this error are worth replaying. A request the
+    /// provider refused as invalid or too long would be refused again on every later turn.
+    pub fn keeps_turn(&self) -> bool {
+        !matches!(
+            self,
+            Self::Provider(
+                ProviderError::InvalidRequest
+                    | ProviderError::ContextOverflow
+                    | ProviderError::HttpStatus(400 | 413 | 422)
+            )
+        )
+    }
+}
+
+/// [`run_turn`], which also leaves in `failed` what an unfinished turn had done when it ended in an
+/// error, for a caller that stores it.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_turn_keeping_failure<F, A, D>(
+    primary: &ModelRoute,
+    fallbacks: &[ModelRoute],
+    query: &str,
+    options: TurnOptions<'_>,
+    history: TurnHistory,
     mut on_event: F,
     mut approve: A,
+    failed: &mut Option<CompletedTurn>,
 ) -> Result<TurnOutcome, TurnError>
 where
     F: FnMut(TurnEvent<'_>),
@@ -898,6 +949,27 @@ where
         };
     let mut route = primary;
     let mut fallback_routes = fallbacks.iter();
+    macro_rules! fail {
+        ($error:expr) => {{
+            let error = $error;
+            messages.push(json!({"role": "assistant", "content": FAILED_TURN_REPLY}));
+            let appended = messages.split_off(first_new_message);
+            messages.remove(0);
+            *failed = Some(CompletedTurn {
+                model: route.model.clone(),
+                final_response: String::new(),
+                system_prompt,
+                replayed_history: original.unwrap_or(messages),
+                messages: appended,
+                compaction: history.compaction,
+                input_tokens: usage.0,
+                output_tokens: usage.1,
+                context_tokens: last_context.0,
+                context_estimated: last_context.1,
+            });
+            return Err(error);
+        }};
+    }
     for _ in 0..options.max_turns {
         if options
             .cancel_flag
@@ -1034,10 +1106,10 @@ where
                         }
                     }
                     if emitted_text || !error.allows_fallback() {
-                        return Err(TurnError::Provider(error));
+                        fail!(TurnError::Provider(error));
                     }
                     let Some(next) = fallback_routes.next() else {
-                        return Err(TurnError::Provider(error));
+                        fail!(TurnError::Provider(error));
                     };
                     route = next;
                     if options.system_prompt_override.is_none() {
@@ -1122,7 +1194,7 @@ where
                 }));
             }
             Some("tool_calls") if !result.tool_calls.is_empty() => {}
-            _ => return Err(TurnError::InvalidCompletion),
+            _ => fail!(TurnError::InvalidCompletion),
         }
         let calls: Vec<Value> = result
             .tool_calls
@@ -1342,16 +1414,15 @@ where
     }
     // Keep the active route and tool definitions so the provider can reuse its prompt prefix.
     // Emit the summary only after verifying that the completion contains no tool calls.
-    let summary = route
-        .provider
-        .complete(&request, |_| {})
-        .await
-        .map_err(TurnError::Provider)?;
+    let summary = match route.provider.complete(&request, |_| {}).await {
+        Ok(summary) => summary,
+        Err(error) => fail!(TurnError::Provider(error)),
+    };
     if !matches!(summary.finish_reason.as_deref(), Some("stop" | "length"))
         || !summary.tool_calls.is_empty()
         || summary.content.trim().is_empty()
     {
-        return Err(TurnError::InvalidIterationSummary);
+        fail!(TurnError::InvalidIterationSummary);
     }
     if let Some(u) = summary.usage {
         usage.0 = usage.0.saturating_add(u.input_tokens);

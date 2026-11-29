@@ -39,7 +39,6 @@ const MAX_TRAILER_LINES: usize = 32;
 const MAX_RETAINED_RUNS: usize = 128;
 const MAX_PENDING_RUNS: usize = 128;
 const MAX_RETAINED_SESSIONS: usize = 128;
-const MAX_RETAINED_DB_SESSIONS: usize = 4096;
 const MAX_EVENTS_PER_RUN: usize = 2000;
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 /// Enough slots that a burst of real clients never fills them, and that under a flood the oldest
@@ -169,8 +168,6 @@ struct GatewayState {
     pre_auth: Arc<PreAuthTracker>,
     connections: Arc<Semaphore>,
     drains: Arc<Semaphore>,
-    /// Serializes writes of the session map, so an older snapshot never replaces a newer one.
-    session_map_writer: Arc<AsyncMutex<()>>,
     run_semaphore: Arc<Semaphore>,
     counter: Arc<AtomicU64>,
 }
@@ -223,91 +220,19 @@ impl RunStore {
 
 struct SessionStore {
     by_id: HashMap<String, Arc<SessionEntry>>,
-    /// Lightweight mapping `gateway session_id -> state.db session_id` preserved across in-RAM
-    /// `SessionEntry` evictions and persisted under `<profile>/cache/gateway_sessions.json` so
-    /// returning clients restore history from SQLite even across gateway restarts (C3, H3).
-    db_session_ids: HashMap<String, String>,
-    db_order: VecDeque<String>,
-    persist_path: Option<PathBuf>,
+    /// `<profile>/cache/gateway_sessions`: one file per gateway session, naming its session in
+    /// `state.db`, so a client that returns after an eviction or a restart finds its history.
+    links: Option<PathBuf>,
     touch_seq: u64,
 }
 
 impl SessionStore {
-    #[cfg(test)]
-    fn new() -> Self {
-        Self::from_profile(None)
-    }
-
     fn from_profile(home: Option<&Path>) -> Self {
-        let persist_path = home.map(|p| p.join("cache").join("gateway_sessions.json"));
-        let mut db_session_ids = HashMap::new();
-        let mut db_order = VecDeque::new();
-        if let Some(ref path) = persist_path {
-            if let Ok(raw) = std::fs::read_to_string(path) {
-                if let Ok(entries) = serde_json::from_str::<Vec<(String, String)>>(&raw) {
-                    for (sess_id, db_id) in entries.into_iter().take(MAX_RETAINED_DB_SESSIONS) {
-                        if !sess_id.is_empty()
-                            && !db_id.is_empty()
-                            && !db_session_ids.contains_key(&sess_id)
-                        {
-                            db_order.push_back(sess_id.clone());
-                            db_session_ids.insert(sess_id, db_id);
-                        }
-                    }
-                }
-            }
-        }
         Self {
             by_id: HashMap::new(),
-            db_session_ids,
-            db_order,
-            persist_path,
+            links: home.map(|home| home.join("cache").join("gateway_sessions")),
             touch_seq: 0,
         }
-    }
-
-    fn persist_snapshot(&self) -> Option<(PathBuf, String)> {
-        let path = self.persist_path.clone()?;
-        let ordered: Vec<(&str, &str)> = self
-            .db_order
-            .iter()
-            .filter_map(|k| self.db_session_ids.get(k).map(|v| (k.as_str(), v.as_str())))
-            .collect();
-        let serialized = serde_json::to_string(&ordered).ok()?;
-        Some((path, serialized))
-    }
-
-    fn remember_db_session(
-        &mut self,
-        session_id: &str,
-        db_id: String,
-    ) -> Option<(PathBuf, String)> {
-        let unchanged = self
-            .db_session_ids
-            .get(session_id)
-            .is_some_and(|existing| existing == &db_id);
-        if unchanged {
-            return None;
-        }
-        if !self.db_session_ids.contains_key(session_id) {
-            self.db_order.push_back(session_id.to_owned());
-        }
-        self.db_session_ids.insert(session_id.to_owned(), db_id);
-        // H3: never pop an in-RAM entry out of `db_order` without removing it from `db_session_ids`;
-        // scan for the oldest non-resident entry so active entries remain evictable later.
-        while self.db_session_ids.len() > MAX_RETAINED_DB_SESSIONS {
-            let Some(pos) = self
-                .db_order
-                .iter()
-                .position(|cand| !self.by_id.contains_key(cand))
-            else {
-                break;
-            };
-            if let Some(oldest) = self.db_order.remove(pos) {
-                self.db_session_ids.remove(&oldest);
-            }
-        }
-        self.persist_snapshot()
     }
 
     fn get_or_create(&mut self, session_id: &str) -> Arc<SessionEntry> {
@@ -329,19 +254,12 @@ impl SessionStore {
             let Some(key) = evict_key else {
                 break;
             };
-            if let Some(evicted) = self.by_id.remove(&key) {
-                let db_id = evicted
-                    .state
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .db_session_id
-                    .clone();
-                if let Some(db_id) = db_id {
-                    let _ = self.remember_db_session(&key, db_id);
-                }
-            }
+            self.by_id.remove(&key);
         }
-        let restored_db_id = self.db_session_ids.get(session_id).cloned();
+        let restored_db_id = self
+            .links
+            .as_deref()
+            .and_then(|links| read_session_link(links, session_id));
         let created = Arc::new(SessionEntry {
             lock: AsyncMutex::new(()),
             state: StdMutex::new(SessionTurnState {
@@ -356,13 +274,29 @@ impl SessionStore {
     }
 }
 
-fn write_session_map_atomic(path: &Path, json_text: &str) -> std::io::Result<()> {
+/// Where the link of a client's session id lives. The id is the client's own text, of any length,
+/// so the file is named by its digest.
+fn session_link_path(links: &Path, session_id: &str) -> PathBuf {
+    let digest = hermes_runtime::sha256_hex(session_id.as_bytes());
+    links.join(format!("{digest}.json"))
+}
+
+fn read_session_link(links: &Path, session_id: &str) -> Option<String> {
+    let text = std::fs::read_to_string(session_link_path(links, session_id)).ok()?;
+    let (owner, db_id): (String, String) = serde_json::from_str(&text).ok()?;
+    (owner == session_id && !db_id.is_empty()).then_some(db_id)
+}
+
+fn write_session_link(links: &Path, session_id: &str, db_id: &str) -> std::io::Result<()> {
     use std::io::Write;
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if read_session_link(links, session_id).as_deref() == Some(db_id) {
+        return Ok(());
     }
+    std::fs::create_dir_all(links)?;
+    let path = session_link_path(links, session_id);
+    let text = serde_json::to_string(&(session_id, db_id))?;
     // A name of its own per write, so another gateway on this profile cannot share the file.
     let tmp = path.with_extension(format!(
         "json.{}.{}.tmp",
@@ -378,9 +312,9 @@ fn write_session_map_atomic(path: &Path, json_text: &str) -> std::io::Result<()>
     }
     let written = options
         .open(&tmp)
-        .and_then(|mut file| file.write_all(json_text.as_bytes()))
+        .and_then(|mut file| file.write_all(text.as_bytes()))
         // `rename` replaces the target on Windows too.
-        .and_then(|()| std::fs::rename(&tmp, path));
+        .and_then(|()| std::fs::rename(&tmp, &path));
     if written.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -775,7 +709,6 @@ pub(crate) async fn serve_on_listener_with_options(
         pre_auth: Arc::new(PreAuthTracker::new()),
         connections: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
         drains: Arc::new(Semaphore::new(MAX_EARLY_DRAINS)),
-        session_map_writer: Arc::new(AsyncMutex::new(())),
         run_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RUNS)),
         counter: Arc::new(AtomicU64::new(1)),
     };
@@ -900,9 +833,12 @@ async fn read_bounded_line(
         .map_err(|_| ReadHttpError::new(400, "Bad Request", "invalid UTF-8 in HTTP head"))
 }
 
+/// Headers are collected into `headers` as they arrive, so that an answer to a head that never
+/// completed can still carry CORS headers for its `Origin`.
 async fn read_http_head(
     stream: &mut BufReader<TcpStream>,
-) -> Result<Option<(String, String, HashMap<String, String>)>, ReadHttpError> {
+    headers: &mut HashMap<String, String>,
+) -> Result<Option<(String, String)>, ReadHttpError> {
     let Some(request_line) = read_bounded_line(
         stream,
         MAX_REQUEST_LINE_BYTES,
@@ -927,7 +863,6 @@ async fn read_http_head(
         .unwrap_or(raw_target)
         .to_owned();
 
-    let mut headers = HashMap::new();
     let mut header_bytes = request_line.len();
     loop {
         let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(header_bytes);
@@ -967,7 +902,7 @@ async fn read_http_head(
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
     }
-    Ok(Some((method, path, headers)))
+    Ok(Some((method, path)))
 }
 
 /// Stream exactly `remaining` bytes into `body` in bounded 8 KiB chunks so an untrusted
@@ -1112,10 +1047,11 @@ async fn read_http_request(
     header_timeout: Duration,
     body_timeout: Duration,
 ) -> Result<Option<HttpRequest>, ReadHttpError> {
-    let head = tokio::time::timeout(header_timeout, read_http_head(stream))
+    let mut headers = HashMap::new();
+    let head = tokio::time::timeout(header_timeout, read_http_head(stream, &mut headers))
         .await
         .map_err(|_| ReadHttpError::new(408, "Request Timeout", "header read timed out"))??;
-    let Some((method, path, headers)) = head else {
+    let Some((method, path)) = head else {
         return Ok(None);
     };
     let body = tokio::time::timeout(body_timeout, read_http_body(stream, &headers))
@@ -1390,44 +1326,36 @@ async fn handle_http_connection(
     let pre_auth_guard = state.pre_auth.register(peer_ip);
 
     let mut reader = BufReader::new(stream);
+    let mut headers = HashMap::new();
     let head = tokio::select! {
         biased;
         _ = pre_auth_guard.cancelled() => {
             // Evicted while stalled before authentication.
             return Ok(());
         }
-        res = tokio::time::timeout(state.header_timeout, read_http_head(&mut reader)) => {
-            match res {
-                Ok(Ok(Some(h))) => h,
-                Ok(Ok(None)) => return Ok(()),
-                Ok(Err(err)) => {
-                    let raw = reader.into_inner();
-                    return write_early_json_cors(
-                        raw,
-                        err.status,
-                        err.reason,
-                        &json!({"error": err.message}),
-                        None,
-                        &state.drains,
-                    )
-                    .await;
-                }
-                Err(_) => {
-                    let raw = reader.into_inner();
-                    return write_early_json_cors(
-                        raw,
-                        408,
-                        "Request Timeout",
-                        &json!({"error": "header read timed out"}),
-                        None,
-                        &state.drains,
-                    )
-                    .await;
-                }
-            }
+        head = tokio::time::timeout(
+            state.header_timeout,
+            read_http_head(&mut reader, &mut headers),
+        ) => head.unwrap_or_else(|_| {
+            Err(ReadHttpError::new(408, "Request Timeout", "header read timed out"))
+        }),
+    };
+    let (method, path) = match head {
+        Ok(Some(head)) => head,
+        Ok(None) => return Ok(()),
+        Err(error) => {
+            let origin = resolve_cors_origin(&headers, &state.cors_origins).unwrap_or_default();
+            return write_early_json_cors(
+                reader.into_inner(),
+                error.status,
+                error.reason,
+                &json!({"error": error.message}),
+                origin.as_deref(),
+                &state.drains,
+            )
+            .await;
         }
     };
-    let (method, path, headers) = head;
 
     // H5: resolve allowed Origin before Host check so valid-Origin browsers receive CORS headers
     // even on 403 Host errors.
@@ -2059,19 +1987,15 @@ async fn execute_run(
     )
     .await;
 
-    if let Some(ref db_id) = db_session_id {
-        let _writer = state.session_map_writer.lock().await;
-        let persist = {
-            let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
-            sessions.remember_db_session(&entry.session_id, db_id.clone())
-        };
-        if let Some((path, json_text)) = persist {
-            let written =
-                tokio::task::spawn_blocking(move || write_session_map_atomic(&path, &json_text))
-                    .await;
-            if let Ok(Err(error)) = written {
-                eprintln!("gateway session map save failed: {error}");
-            }
+    // The session lock is held, so runs of one session write its link in order.
+    if let (Some(home), Some(db_id)) = (state.home.as_deref(), db_session_id.clone()) {
+        let links = home.join("cache").join("gateway_sessions");
+        let session_id = entry.session_id.clone();
+        let written =
+            tokio::task::spawn_blocking(move || write_session_link(&links, &session_id, &db_id))
+                .await;
+        if let Ok(Err(error)) = written {
+            eprintln!("gateway session link save failed: {error}");
         }
     }
     {
@@ -3150,12 +3074,14 @@ mod tests {
         );
         assert_eq!(store.by_id.len(), MAX_RETAINED_RUNS);
 
-        // C2 + C3: SessionStore skips entries held by a spawned task (strong_count > 1), and
-        // preserves `db_session_id` across in-RAM eviction so SQLite history can be restored.
-        let mut sessions = SessionStore::new();
+        // C2 + C3: SessionStore skips entries held by a spawned task (strong_count > 1), and finds
+        // the `state.db` session of an evicted entry again through its link.
+        let links = TempDirGuard::new("hsr-gw-links");
+        let mut sessions = SessionStore::from_profile(Some(links.path()));
+        let links = links.path().join("cache").join("gateway_sessions");
+        write_session_link(&links, "sess_saved", "db-sess-42").unwrap();
         let pinned = sessions.get_or_create("sess_pinned");
         let saved = sessions.get_or_create("sess_saved");
-        saved.state.lock().unwrap().db_session_id = Some("db-sess-42".into());
         drop(saved);
         for i in 0..(MAX_RETAINED_SESSIONS + 20) {
             let _ = sessions.get_or_create(&format!("sess_{i}"));
@@ -3318,14 +3244,20 @@ mod tests {
 
         // H3: SessionStore persists `session_id -> db_session_id` under `<profile>/cache/` and
         // restores it cleanly on gateway restart.
-        let mut store1 = SessionStore::from_profile(Some(&prof));
-        let (path, data) = store1
-            .remember_db_session("sess-persist", "db-id-999".into())
-            .expect("persist snapshot");
-        write_session_map_atomic(&path, &data).unwrap();
+        let links = prof.join("cache").join("gateway_sessions");
+        write_session_link(&links, "sess-persist", "db-id-1").unwrap();
+        write_session_link(&links, "sess-persist", "db-id-999").unwrap();
+        // Any text a client may send as an id, even one that looks like a path.
+        write_session_link(&links, "../../evil", "db-id-2").unwrap();
+        assert_eq!(
+            read_session_link(&links, "../../evil").as_deref(),
+            Some("db-id-2")
+        );
+        assert_eq!(std::fs::read_dir(&links).unwrap().count(), 2);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let path = session_link_path(&links, "sess-persist");
             let mode = std::fs::metadata(&path).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }

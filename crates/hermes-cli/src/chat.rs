@@ -18,8 +18,9 @@ use hermes_runtime::providers::{
 use hermes_runtime::storage::SessionWriter;
 use hermes_runtime::tool_policy::ToolPolicy;
 use hermes_runtime::turn::{
-    run_turn, ApprovalDecision, ApprovalRequest, CompactionGuard, CompactionOutcome,
-    CompactionTrigger, ModelRoute, TurnError, TurnEvent, TurnOptions, TurnOutcome,
+    run_turn, run_turn_keeping_failure, ApprovalDecision, ApprovalRequest, CompactionGuard,
+    CompactionOutcome, CompactionTrigger, ModelRoute, TurnError, TurnEvent, TurnOptions,
+    TurnOutcome,
 };
 use hermes_runtime::web_tools::WebSettings;
 use hermes_runtime::BrowserSettings;
@@ -779,9 +780,11 @@ where
     let mut saw_iteration_limit = false;
     let mut iteration_summary = String::new();
     let mut last_prompt_tokens = 0u64;
+    let mut failed;
     let outcome = loop {
         let mut started = false;
-        let result = run_turn(
+        failed = None;
+        let result = run_turn_keeping_failure(
             &primary,
             &fallbacks,
             &effective_query,
@@ -809,6 +812,7 @@ where
                 on_event(event);
             },
             &mut approve,
+            &mut failed,
         )
         .await;
         let overflow = matches!(
@@ -911,17 +915,22 @@ where
                 output_tokens,
             })
         }
-        Err(TurnError::Provider(ProviderError::HttpStatus(code))) => {
-            let msg = format!("provider error: upstream_error {code}");
-            Ok(GatewayTurnResult {
-                status: GatewayTurnStatus::Failed(msg.clone()),
-                output: msg,
-                input_tokens: 0,
-                output_tokens: 0,
-            })
-        }
         Err(err) => {
+            let mut usage = (0, 0);
+            if let Some(turn) = failed.take().filter(|_| err.keeps_turn()) {
+                usage = turn.usage();
+                if let Some(mut w) = writer.take() {
+                    match block_in_place(|| w.save(&turn, root)) {
+                        Ok(saved_id) => *db_session_id = Some(saved_id),
+                        Err(error) => eprintln!("gateway failed-turn session save failed: {error}"),
+                    }
+                }
+                *history = turn.into_history();
+            }
             let msg = match err {
+                TurnError::Provider(ProviderError::HttpStatus(code)) => {
+                    format!("provider error: upstream_error {code}")
+                }
                 TurnError::InvalidIterationSummary => {
                     "Iteration limit reached: the model did not return a text summary.".into()
                 }
@@ -930,8 +939,8 @@ where
             Ok(GatewayTurnResult {
                 status: GatewayTurnStatus::Failed(msg.clone()),
                 output: msg,
-                input_tokens: 0,
-                output_tokens: 0,
+                input_tokens: usage.0,
+                output_tokens: usage.1,
             })
         }
     }

@@ -743,6 +743,50 @@ impl ApprovalPolicy {
             }
         }
 
+        // A shell named further along (`docker run x sh -c "..."`, `find -exec sh -c`) reads the
+        // argument after its switch as a command, whoever starts it.
+        for at in 1..argv.len().saturating_sub(2) {
+            let name = argv[at].rsplit(['\\', '/']).next().unwrap_or_default();
+            let name = name.trim_end_matches(".exe").to_ascii_lowercase();
+            let shell = matches!(
+                name.as_str(),
+                "sh" | "bash"
+                    | "zsh"
+                    | "dash"
+                    | "ash"
+                    | "ksh"
+                    | "fish"
+                    | "cmd"
+                    | "powershell"
+                    | "pwsh"
+            );
+            if shell && argv[at + 1].starts_with(['-', '/']) {
+                for nested in Self::argv_policy_candidates(&argv[at..]) {
+                    push_unique(nested);
+                }
+                break;
+            }
+        }
+        // Code given to an interpreter: a string in it may be a command only if the code can run one.
+        if matches!(
+            stem_lower.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.'),
+            "perl" | "ruby" | "python" | "py" | "node" | "php"
+        ) {
+            for pair in argv.windows(2) {
+                let code = &pair[1];
+                let runs = ["system", "exec", "popen", "spawn", "subprocess", "`"]
+                    .iter()
+                    .any(|word| code.contains(word));
+                if matches!(pair[0].as_str(), "-e" | "-E" | "-c" | "-r" | "--eval") && runs {
+                    for quote in ['\'', '"', '`'] {
+                        for text in code.split(quote).skip(1).step_by(2) {
+                            push_unique(text.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+
         // Only inspect unquoted tails and embedded arguments as commands when argv[0] is a shell
         // or command wrapper that actually interprets them as commands (C4, C5).
         if is_wrapper {
@@ -1634,6 +1678,9 @@ mod tests {
             argv(&["forfiles", "/c", "cmd /c format C:"]),
             argv(&["watch", "rm -rf /"]),
             argv(&["env", "-S", "rm -rf /"]),
+            argv(&["docker", "run", "x", "sh", "-c", "rm -rf /"]),
+            argv(&["perl", "-e", "system('rm -rf /')"]),
+            argv(&["python3", "-c", "import os; os.system(\"rm -rf /\")"]),
             argv(&["sudo", "rm", "-rf", "/"]),
             argv(&["timeout", "5", r"C:\msys64\usr\bin\rm.exe", "-rf", "/"]),
         ] {

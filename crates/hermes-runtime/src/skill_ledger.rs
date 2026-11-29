@@ -50,7 +50,7 @@ pub(crate) fn blobs_dir(home: &Path) -> PathBuf {
     home.join(".curator_backups").join("blobs")
 }
 
-fn sha256_hex(data: &[u8]) -> String {
+pub fn sha256_hex(data: &[u8]) -> String {
     let hash = digest(&SHA256, data);
     let mut out = String::with_capacity(64);
     for b in hash.as_ref() {

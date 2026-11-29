@@ -687,9 +687,7 @@ pub(crate) fn pdf_read_tool(workspace_root: &Path, profile: Option<&Path>, args:
 /// and `requests`). Enforces `website_policy` and `url_safety::is_safe_url` on the initial URL
 /// and on every redirect hop, caps request/response sizes, bypasses ambient proxy env vars so DNS
 /// pinning stays intact, and never attaches host API keys.
-#[doc(hidden)]
-#[allow(clippy::result_unit_err)]
-pub async fn sandbox_http_request(
+pub(crate) async fn sandbox_http_request(
     args: &Value,
     web: Option<&crate::web_tools::WebSettings>,
     deadline: Instant,
@@ -2421,5 +2419,75 @@ mod tests {
             assert_eq!(asked["status"], "approval_denied", "{asked}");
             assert_eq!(prompts.load(Ordering::SeqCst), 1);
         }
+    }
+
+    /// Runs this test again in a process of its own, where `HTTP_PROXY` names a trap: setting it
+    /// here would reach every other test that makes a request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sandbox_http_request_ignores_env_proxy_and_pins_dns() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        const TARGET: &str = "HSR_TEST_PROXY_TARGET";
+        if let Ok(target) = std::env::var(TARGET) {
+            let web = crate::web_tools::WebSettings {
+                allow_private_urls: true,
+                ..Default::default()
+            };
+            let reply = sandbox_http_request(
+                &json!({"url": target, "method": "GET"}),
+                Some(&web),
+                Instant::now() + Duration::from_secs(10),
+            )
+            .await
+            .unwrap();
+            assert_eq!(reply["status"], 200, "{reply}");
+            assert_eq!(reply["body_b64"], "ZGlyZWN0", "{reply}");
+            return;
+        }
+
+        async fn answer_once(listener: TcpListener, body: &'static str, hit: Arc<AtomicBool>) {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                hit.store(true, Ordering::SeqCst);
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request).await;
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(reply.as_bytes()).await;
+            }
+        }
+        let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_url = format!("http://{}/ping", target.local_addr().unwrap());
+        let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+        let target_hit = Arc::new(AtomicBool::new(false));
+        let proxy_hit = Arc::new(AtomicBool::new(false));
+        tokio::spawn(answer_once(target, "direct", Arc::clone(&target_hit)));
+        tokio::spawn(answer_once(proxy, "proxied", Arc::clone(&proxy_hit)));
+
+        let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "execute_code::tests::sandbox_http_request_ignores_env_proxy_and_pins_dns",
+            ])
+            .env(TARGET, target_url)
+            .env("HTTP_PROXY", &proxy_url)
+            .env("http_proxy", &proxy_url)
+            .env_remove("NO_PROXY")
+            .env_remove("no_proxy")
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        // Also proves that the child ran the test at all.
+        assert!(target_hit.load(Ordering::SeqCst));
+        assert!(!proxy_hit.load(Ordering::SeqCst));
     }
 }

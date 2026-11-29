@@ -391,21 +391,28 @@ fn current_profile_dir() -> Option<PathBuf> {
     BRIDGE.with(|slot| slot.borrow().as_ref().and_then(|s| s.profile_dir.clone()))
 }
 
-fn ensure_not_profile_ancestor(target: &Path, vm: &VirtualMachine) -> PyResult<()> {
+fn ensure_not_profile_ancestor(
+    target: &Path,
+    destination: Option<&Path>,
+    vm: &VirtualMachine,
+) -> PyResult<()> {
     let profile = current_profile_dir();
-    crate::file_tools::check_not_ancestor_of_protected_profile(target, profile.as_deref()).map_err(
-        |msg| {
-            vm.new_exception(
-                vm.ctx.exceptions.permission_error.to_owned(),
-                vec![
-                    vm.ctx.new_int(13i32).into(),
-                    vm.ctx
-                        .new_str(format!("{msg}: {}", target.display()))
-                        .into(),
-                ],
-            )
-        },
+    crate::file_tools::check_not_ancestor_of_protected_profile(
+        target,
+        destination,
+        profile.as_deref(),
     )
+    .map_err(|msg| {
+        vm.new_exception(
+            vm.ctx.exceptions.permission_error.to_owned(),
+            vec![
+                vm.ctx.new_int(13i32).into(),
+                vm.ctx
+                    .new_str(format!("{msg}: {}", target.display()))
+                    .into(),
+            ],
+        )
+    })
 }
 
 fn sandbox_chdir(path: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
@@ -830,7 +837,7 @@ fn sandbox_mkdir(
 fn sandbox_rmdir(path: PyObjectRef, _kwargs: KwArgs, vm: &VirtualMachine) -> PyResult<()> {
     let target = resolve_py_path(path, vm)?;
     let canon = ensure_mutation_allowed(&target, vm)?;
-    ensure_not_profile_ancestor(&canon, vm)?;
+    ensure_not_profile_ancestor(&canon, None, vm)?;
     std::fs::remove_dir(&target)
         .map_err(|e| io_err_to_py(e, &format!("rmdir {}", target.display()), vm))
 }
@@ -851,9 +858,9 @@ fn sandbox_rename(
     let src_path = resolve_py_path(src, vm)?;
     let dst_path = resolve_py_path(dst, vm)?;
     let canon_src = ensure_mutation_allowed(&src_path, vm)?;
-    ensure_not_profile_ancestor(&canon_src, vm)?;
     let canon_dst = ensure_mutation_allowed(&dst_path, vm)?;
-    ensure_not_profile_ancestor(&canon_dst, vm)?;
+    ensure_not_profile_ancestor(&canon_src, Some(&canon_dst), vm)?;
+    ensure_not_profile_ancestor(&canon_dst, None, vm)?;
     std::fs::rename(&src_path, &dst_path).map_err(|e| {
         io_err_to_py(
             e,
@@ -4580,7 +4587,6 @@ for src, dst in [
     (".kube", "kube_renamed"),
     (".docker", "docker_renamed"),
     (".config", "config_renamed"),
-    ("proj", "proj_renamed"),
 ]:
     blocked = False
     try:
@@ -4588,6 +4594,16 @@ for src, dst in [
     except PermissionError:
         blocked = True
     assert blocked, f"renaming {src} -> {dst} must be blocked"
+
+# A project directory may move: its `.env` and `.ssh` are protected under any parent.
+os.rename("proj", "proj_renamed")
+for p in ["proj_renamed/.env", "proj_renamed/.ssh/id_rsa"]:
+    blocked = False
+    try:
+        open(p, "r").read()
+    except PermissionError:
+        blocked = True
+    assert blocked, f"reading {p} after the move must be blocked"
 
 os.rename("plain", "plain_renamed")
 assert open("plain_renamed/notes.txt").read() == "hello"

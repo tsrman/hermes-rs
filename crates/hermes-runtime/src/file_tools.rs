@@ -479,6 +479,7 @@ impl<'a> FileWorkspace<'a> {
             || relative.components().any(protected_component)
             || has_protected_subpath(relative)
             || has_protected_subpath(path)
+            || is_home_credential_file(path, home_directory().as_deref())
         {
             return Err(
                 "Path belongs to a protected profile, credential store or repository metadata"
@@ -1058,12 +1059,31 @@ pub(crate) fn check_protected_read_path(
     Ok(())
 }
 
-/// Reject mutating (renaming/removing) a directory that contains a protected Hermes/HSR profile
-/// store or any protected secret/credential path (`.env`, `.ssh`, `.git`, `.kube`, `.docker`,
-/// `.gnupg`, `.config/gh`, etc.), so moving an ancestor folder cannot detach secrets from their
-/// protected location (C5 + H6).
+fn home_directory() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|value| !value.is_empty())?;
+    let home = PathBuf::from(home);
+    Some(home.canonicalize().unwrap_or(home))
+}
+
+/// The reference's `HOME_CREDENTIAL_FILES`: single-file credential stores, which are the person's
+/// own only in the home directory. A project's `.npmrc` or `.netrc` stays an ordinary file.
+fn is_home_credential_file(path: &Path, home: Option<&Path>) -> bool {
+    path.parent().is_some_and(|parent| home == Some(parent))
+        && path
+            .components()
+            .next_back()
+            .is_some_and(protected_sandbox_credential_file)
+}
+
+/// Reject moving or removing a directory that holds a Hermes/HSR profile store, and moving one when
+/// that would strip a secret in it of its protection. `.env`, `.git` or `.kube` are recognized by
+/// their own name and stay protected wherever their parent goes, so a project with a `.git` can be
+/// renamed; `.config/gh` is recognized by its parent too, so `.config` cannot (C4, C5, H6).
 pub(crate) fn check_not_ancestor_of_protected_profile(
     target: &Path,
+    destination: Option<&Path>,
     profile: Option<&Path>,
 ) -> Result<(), String> {
     let canon = target.canonical().unwrap_or_else(|_| target.to_path_buf());
@@ -1075,65 +1095,61 @@ pub(crate) fn check_not_ancestor_of_protected_profile(
     {
         return Err("Refusing to move or remove a directory containing a protected profile".into());
     }
-    if let Ok(meta) = std::fs::symlink_metadata(&canon) {
-        if meta.is_dir() && dir_contains_protected_entry(&canon, &protected_profiles)? {
-            return Err(
-                "Refusing to move or remove a directory containing protected secret or credential files"
-                    .into(),
-            );
-        }
+    let Some(destination) = destination else {
+        return Ok(());
+    };
+    match std::fs::symlink_metadata(&canon) {
+        Ok(meta) if meta.is_dir() => check_move_keeps_protection(&canon, destination),
+        _ => Ok(()),
     }
-    Ok(())
 }
 
-fn dir_contains_protected_entry(
-    dir: &Path,
-    protected_profiles: &[PathBuf],
-) -> Result<bool, String> {
+fn is_protected_entry(path: &Path) -> bool {
+    path.components().any(protected_component)
+        || path.components().any(protected_sandbox_credential_file)
+        || has_protected_subpath(path)
+        || crate::redact::is_secret_file_arg(&path.display().to_string(), &[])
+        || crate::redact::is_secret_file_arg(&normalize_ntfs_path_for_secret_check(path), &[])
+}
+
+fn check_move_keeps_protection(source: &Path, destination: &Path) -> Result<(), String> {
+    // The longest name that identifies a secret has three parts (`.local/share/keyrings`). Deeper
+    // entries are identified without the directory being moved, so they need no look.
+    const MAX_DEPTH: usize = 3;
     const MAX_WALK_ENTRIES: usize = 50_000;
-    let profile_refs: Vec<&Path> = protected_profiles.iter().map(PathBuf::as_path).collect();
-    let mut stack = vec![dir.to_path_buf()];
+    let mut stack = vec![(source.to_path_buf(), destination.to_path_buf(), 1usize)];
     let mut visited = 0usize;
-    while let Some(cur) = stack.pop() {
-        // C4: fail closed if any subdirectory is unreadable (e.g. `os.chmod(dir, 0)` before
-        // `os.rename`) so hidden secrets cannot be moved out of a protected subpath.
-        let entries = std::fs::read_dir(&cur).map_err(|_| {
-            "Refusing to move or remove a directory with unreadable subdirectories".to_owned()
+    while let Some((from, to, depth)) = stack.pop() {
+        // Fail closed if a subdirectory is unreadable (`os.chmod(dir, 0)` before `os.rename`).
+        let entries = std::fs::read_dir(&from).map_err(|_| {
+            "Refusing to move a directory with unreadable subdirectories".to_owned()
         })?;
-        for entry_res in entries {
-            let entry = entry_res.map_err(|_| {
-                "Refusing to move or remove a directory with unreadable entries".to_owned()
-            })?;
+        for entry in entries {
+            let entry = entry
+                .map_err(|_| "Refusing to move a directory with unreadable entries".to_owned())?;
             visited += 1;
             if visited > MAX_WALK_ENTRIES {
                 return Err(
-                    "Refusing to move or remove a directory too large to verify for protected secrets"
+                    "Refusing to move a directory too large to verify for protected secrets".into(),
+                );
+            }
+            let old = entry.path();
+            let new = to.join(entry.file_name());
+            if is_protected_entry(&old) && !is_protected_entry(&new) {
+                return Err(
+                    "Refusing to move a directory containing protected secret or credential files"
                         .into(),
                 );
             }
-            let path = entry.path();
-            if path.components().any(protected_component)
-                || path.components().any(protected_sandbox_credential_file)
-                || has_protected_subpath(&path)
-            {
-                return Ok(true);
-            }
-            let path_str = path.display().to_string();
-            let norm_str = normalize_ntfs_path_for_secret_check(&path);
-            if crate::redact::is_secret_file_arg(&path_str, &profile_refs)
-                || crate::redact::is_secret_file_arg(&norm_str, &profile_refs)
-            {
-                return Ok(true);
-            }
-            let ft = entry.file_type().map_err(|_| {
-                "Refusing to move or remove a directory with unreadable entries".to_owned()
-            })?;
-            if ft.is_dir() && !ft.is_symlink() {
-                stack.push(path);
+            let kind = entry
+                .file_type()
+                .map_err(|_| "Refusing to move a directory with unreadable entries".to_owned())?;
+            if kind.is_dir() && depth < MAX_DEPTH {
+                stack.push((old, new, depth + 1));
             }
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 fn strip_ntfs_component_suffix(raw: &str) -> &str {
@@ -1873,5 +1889,19 @@ mod limit_tests {
                 "expected sandbox read of {rel} to be blocked"
             );
         }
+    }
+
+    #[test]
+    fn credential_files_are_protected_in_the_home_directory_only() {
+        let home = Path::new("/home/someone");
+        for name in [".netrc", "_netrc", ".npmrc", ".pgpass", ".git-credentials"] {
+            assert!(is_home_credential_file(&home.join(name), Some(home)));
+            assert!(!is_home_credential_file(
+                &home.join("project").join(name),
+                Some(home)
+            ));
+            assert!(!is_home_credential_file(&home.join(name), None));
+        }
+        assert!(!is_home_credential_file(&home.join("notes"), Some(home)));
     }
 }
