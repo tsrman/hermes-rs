@@ -661,13 +661,16 @@ where
         Some(route) => Some(route.open(route.model.clone().unwrap_or(model), request.attempts)?),
         None => None,
     };
-    let (mcp, _warnings) = mcp_pool
+    let (mcp, warnings) = mcp_pool
         .acquire(
             &request.mcp_servers,
             home.map(Path::to_path_buf),
             request.mcp_result_size_chars,
         )
         .await;
+    for warning in warnings {
+        eprintln!("gateway MCP warning: {warning}");
+    }
     let delegate_route = match &request.delegate {
         Some(route) => Some(route.open(
             route.model.clone().unwrap_or_else(|| primary.model.clone()),
@@ -761,6 +764,9 @@ where
         )
         .await;
     let mut retried = false;
+    let mut saw_iteration_limit = false;
+    let mut iteration_summary = String::new();
+    let mut last_prompt_tokens = 0u64;
     let outcome = loop {
         let mut started = false;
         let result = run_turn(
@@ -770,7 +776,24 @@ where
             options,
             history.clone(),
             |event| {
-                started |= matches!(event, TurnEvent::Text(_) | TurnEvent::ToolStarted { .. });
+                match &event {
+                    TurnEvent::Text(text) => {
+                        started = true;
+                        if saw_iteration_limit {
+                            iteration_summary.push_str(text);
+                        }
+                    }
+                    TurnEvent::ToolStarted { .. } => {
+                        started = true;
+                    }
+                    TurnEvent::IterationLimit(_) => {
+                        saw_iteration_limit = true;
+                    }
+                    TurnEvent::ContextUsage { prompt_tokens, .. } => {
+                        last_prompt_tokens = (*prompt_tokens).max(last_prompt_tokens);
+                    }
+                    _ => {}
+                }
                 on_event(event);
             },
             &mut approve,
@@ -808,8 +831,19 @@ where
             let output = turn.final_response().to_owned();
             let (input_tokens, output_tokens) = turn.usage();
             if let Some(mut w) = writer.take() {
-                if let Ok(saved_id) = block_in_place(|| w.save(&turn, root)) {
-                    *db_session_id = Some(saved_id);
+                match block_in_place(|| w.save(&turn, root)) {
+                    Ok(saved_id) => *db_session_id = Some(saved_id),
+                    Err(err) => {
+                        eprintln!("gateway session save failed: {err}");
+                        *history = turn.into_history();
+                        let msg = format!("failed saving session: {err}");
+                        return Ok(GatewayTurnResult {
+                            status: GatewayTurnStatus::Failed(msg.clone()),
+                            output: msg,
+                            input_tokens,
+                            output_tokens,
+                        });
+                    }
                 }
             }
             *history = turn.into_history();
@@ -824,8 +858,11 @@ where
             let output = turn.final_response().to_owned();
             let (input_tokens, output_tokens) = turn.usage();
             if let Some(mut w) = writer.take() {
-                if let Ok(saved_id) = block_in_place(|| w.save(&turn, root)) {
-                    *db_session_id = Some(saved_id);
+                match block_in_place(|| w.save(&turn, root)) {
+                    Ok(saved_id) => *db_session_id = Some(saved_id),
+                    Err(err) => {
+                        eprintln!("gateway interrupted session save failed: {err}");
+                    }
                 }
             }
             *history = turn.into_history();
@@ -836,14 +873,19 @@ where
                 output_tokens,
             })
         }
-        Ok(TurnOutcome::IterationLimit) => Ok(GatewayTurnResult {
-            status: GatewayTurnStatus::Failed(
-                "Iteration limit reached without a final response.".into(),
-            ),
-            output: "Iteration limit reached without a final response.".into(),
-            input_tokens: 0,
-            output_tokens: 0,
-        }),
+        Ok(TurnOutcome::IterationLimit) => {
+            let output = if iteration_summary.trim().is_empty() {
+                "Iteration limit reached without a final response.".to_owned()
+            } else {
+                iteration_summary
+            };
+            Ok(GatewayTurnResult {
+                status: GatewayTurnStatus::Failed(output.clone()),
+                output,
+                input_tokens: last_prompt_tokens,
+                output_tokens: 0,
+            })
+        }
         Err(TurnError::Provider(ProviderError::HttpStatus(code))) => {
             let msg = format!("provider error: upstream_error {code}");
             Ok(GatewayTurnResult {

@@ -972,6 +972,8 @@ pub(crate) fn check_protected_workspace_path(
         .iter()
         .any(|profile| path.starts_with(profile))
         || relative.components().any(protected_component)
+        || has_protected_subpath(relative)
+        || has_protected_subpath(path)
     {
         return Err(
             "Path belongs to a protected profile, credential store or repository metadata".into(),
@@ -1020,6 +1022,10 @@ pub(crate) fn check_protected_read_path(
         }
         if canon.components().any(protected_component)
             || target.components().any(protected_component)
+            || canon.components().any(protected_sandbox_credential_file)
+            || target.components().any(protected_sandbox_credential_file)
+            || has_protected_subpath(&canon)
+            || has_protected_subpath(target)
         {
             return Err("Refusing to read protected secret or credential path".into());
         }
@@ -1045,7 +1051,9 @@ pub(crate) fn check_protected_read_path(
 }
 
 /// Reject mutating (renaming/removing) a directory that contains a protected Hermes/HSR profile
-/// store, so moving an ancestor folder cannot detach a custom profile from its protected path.
+/// store or any protected secret/credential path (`.env`, `.ssh`, `.git`, `.kube`, `.docker`,
+/// `.gnupg`, `.config/gh`, etc.), so moving an ancestor folder cannot detach secrets from their
+/// protected location (C5 + H6).
 pub(crate) fn check_not_ancestor_of_protected_profile(
     target: &Path,
     profile: Option<&Path>,
@@ -1059,7 +1067,59 @@ pub(crate) fn check_not_ancestor_of_protected_profile(
     {
         return Err("Refusing to move or remove a directory containing a protected profile".into());
     }
+    if let Ok(meta) = std::fs::symlink_metadata(&canon) {
+        if meta.is_dir() && dir_contains_protected_entry(&canon, &protected_profiles)? {
+            return Err(
+                "Refusing to move or remove a directory containing protected secret or credential files"
+                    .into(),
+            );
+        }
+    }
     Ok(())
+}
+
+fn dir_contains_protected_entry(
+    dir: &Path,
+    protected_profiles: &[PathBuf],
+) -> Result<bool, String> {
+    const MAX_WALK_ENTRIES: usize = 50_000;
+    let profile_refs: Vec<&Path> = protected_profiles.iter().map(PathBuf::as_path).collect();
+    let mut stack = vec![dir.to_path_buf()];
+    let mut visited = 0usize;
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_WALK_ENTRIES {
+                return Err(
+                    "Refusing to move or remove a directory too large to verify for protected secrets"
+                        .into(),
+                );
+            }
+            let path = entry.path();
+            if path.components().any(protected_component)
+                || path.components().any(protected_sandbox_credential_file)
+                || has_protected_subpath(&path)
+            {
+                return Ok(true);
+            }
+            let path_str = path.display().to_string();
+            let norm_str = normalize_ntfs_path_for_secret_check(&path);
+            if crate::redact::is_secret_file_arg(&path_str, &profile_refs)
+                || crate::redact::is_secret_file_arg(&norm_str, &profile_refs)
+            {
+                return Ok(true);
+            }
+            if let Ok(ft) = entry.file_type() {
+                if ft.is_dir() && !ft.is_symlink() {
+                    stack.push(path);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn strip_ntfs_component_suffix(raw: &str) -> &str {
@@ -1088,6 +1148,64 @@ fn normalize_ntfs_path_for_secret_check(path: &Path) -> String {
     out.display().to_string()
 }
 
+fn has_protected_subpath(path: &Path) -> bool {
+    let segs: Vec<String> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(os) => {
+                let raw = os.to_string_lossy().to_ascii_lowercase();
+                Some(strip_ntfs_component_suffix(&raw).to_owned())
+            }
+            _ => None,
+        })
+        .collect();
+    for win in segs.windows(2) {
+        let a = win[0].as_str();
+        let b = win[1].as_str();
+        if (a == ".config"
+            && matches!(
+                b,
+                "gh" | "gcloud"
+                    | "helm"
+                    | "doctl"
+                    | "hub"
+                    | "pip"
+                    | "sops"
+                    | "aws"
+                    | "docker"
+                    | "kube"
+            ))
+            || (a == ".cargo" && matches!(b, "credentials" | "credentials.toml"))
+            || (a == ".gem" && b == "credentials")
+        {
+            return true;
+        }
+    }
+    for win in segs.windows(3) {
+        if win[0] == ".local" && win[1] == "share" && win[2] == "keyrings" {
+            return true;
+        }
+    }
+    false
+}
+
+fn protected_sandbox_credential_file(component: Component<'_>) -> bool {
+    let raw = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+    let name = strip_ntfs_component_suffix(&raw);
+    matches!(
+        name,
+        ".git-credentials"
+            | ".netrc"
+            | "_netrc"
+            | ".pgpass"
+            | ".my.cnf"
+            | ".npmrc"
+            | ".pypirc"
+            | ".yarnrc"
+            | ".yarnrc.yml"
+    )
+}
+
 fn protected_component(component: Component<'_>) -> bool {
     let raw = component.as_os_str().to_string_lossy().to_ascii_lowercase();
     let name = strip_ntfs_component_suffix(&raw);
@@ -1098,6 +1216,14 @@ fn protected_component(component: Component<'_>) -> bool {
                 | ".git"
                 | ".ssh"
                 | ".aws"
+                | ".kube"
+                | ".docker"
+                | ".gnupg"
+                | ".azure"
+                | ".boto"
+                | ".gcloud"
+                | ".password-store"
+                | ".pki"
                 | ".hermes"
                 | ".hsr"
                 | "vault"

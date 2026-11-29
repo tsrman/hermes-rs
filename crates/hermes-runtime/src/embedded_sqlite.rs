@@ -8,6 +8,8 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void, CStr};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use rusqlite::types::{Value as SqlValue, ValueRef};
 use rusqlite::{Connection, OpenFlags};
@@ -15,6 +17,17 @@ use serde_json::{json, Value};
 
 const MAX_SQLITE_CONNS: usize = 32;
 const FIRST_CONN_ID: i32 = 1;
+const SQLITE_PROGRESS_STEP_OPS: c_int = 1_000;
+
+/// SQLite progress callback checked every `SQLITE_PROGRESS_STEP_OPS` VM instructions so
+/// runaway or infinite SQL queries abort cleanly when the sandbox times out or shuts down (H7).
+unsafe extern "C" fn sandbox_sqlite_progress(user_data: *mut c_void) -> c_int {
+    if user_data.is_null() {
+        return 0;
+    }
+    let aborted = &*(user_data as *const AtomicBool);
+    c_int::from(aborted.load(Ordering::Acquire))
+}
 
 /// SQLite authorizer callback that blocks `ATTACH`/`DETACH` (preventing creating or opening
 /// database files outside the workspace/temp scope) and dangerous schema-tampering pragmas.
@@ -42,9 +55,10 @@ unsafe extern "C" fn sandbox_sqlite_authorizer(
     rusqlite::ffi::SQLITE_OK
 }
 
-fn harden_connection(conn: &Connection) -> Result<(), String> {
-    // Disallow attaching any auxiliary database file at the engine level, and install the
-    // authorizer to deny ATTACH/DETACH and dangerous pragmas.
+fn harden_connection(conn: &Connection, aborted: &Arc<AtomicBool>) -> Result<(), String> {
+    // Disallow attaching any auxiliary database file at the engine level, install the authorizer
+    // to deny ATTACH/DETACH and dangerous pragmas, and install the progress handler so timeouts
+    // and shutdown interrupt infinite queries.
     unsafe {
         let handle = conn.handle();
         rusqlite::ffi::sqlite3_limit(handle, rusqlite::ffi::SQLITE_LIMIT_ATTACHED, 0);
@@ -58,6 +72,12 @@ fn harden_connection(conn: &Connection) -> Result<(), String> {
                 "failed installing sqlite3 sandbox authorizer (rc={rc})"
             ));
         }
+        rusqlite::ffi::sqlite3_progress_handler(
+            handle,
+            SQLITE_PROGRESS_STEP_OPS,
+            Some(sandbox_sqlite_progress),
+            Arc::as_ptr(aborted) as *mut c_void,
+        );
     }
     Ok(())
 }
@@ -138,14 +158,25 @@ fn reject_vacuum_into(sql: &str) -> Result<(), String> {
 }
 
 pub(crate) struct SqliteStore {
+    // `conns` MUST be declared before `aborted` (and cleared in `Drop`) so every SQLite
+    // connection is closed while the `AtomicBool` pointer held by `sqlite3_progress_handler`
+    // remains valid.
     conns: HashMap<i32, Connection>,
+    aborted: Arc<AtomicBool>,
     next_id: i32,
 }
 
+impl Drop for SqliteStore {
+    fn drop(&mut self) {
+        self.conns.clear();
+    }
+}
+
 impl SqliteStore {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(aborted: Arc<AtomicBool>) -> Self {
         Self {
             conns: HashMap::new(),
+            aborted,
             next_id: FIRST_CONN_ID,
         }
     }
@@ -153,7 +184,7 @@ impl SqliteStore {
     pub(crate) fn open_memory(&mut self) -> Result<i32, String> {
         self.check_limit()?;
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
-        harden_connection(&conn)?;
+        harden_connection(&conn, &self.aborted)?;
         Ok(self.insert(conn))
     }
 
@@ -167,7 +198,7 @@ impl SqliteStore {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
         };
         let conn = Connection::open_with_flags(path, flags).map_err(|e| e.to_string())?;
-        harden_connection(&conn)?;
+        harden_connection(&conn, &self.aborted)?;
         Ok(self.insert(conn))
     }
 
@@ -459,4 +490,41 @@ fn yaml_value_to_json(val: serde_yaml::Value) -> Result<Value, String> {
 pub(crate) fn json_to_yaml(json_text: &str) -> Result<String, String> {
     let val: Value = serde_json::from_str(json_text).map_err(|e| e.to_string())?;
     serde_yaml::to_string(&val).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn progress_handler_interrupts_infinite_query_on_abort() {
+        let aborted = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&aborted);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            flag.store(true, Ordering::Release);
+        });
+
+        let mut store = SqliteStore::new(aborted);
+        let id = store.open_memory().unwrap();
+        let started = Instant::now();
+        let err = store
+            .execute(
+                id,
+                "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x + 1 FROM cnt) SELECT max(x) FROM cnt",
+                "[]",
+            )
+            .unwrap_err();
+        killer.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "infinite SQL query did not abort promptly: {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_ascii_lowercase().contains("interrupt"),
+            "expected SQLite interrupt error, got: {err}"
+        );
+    }
 }

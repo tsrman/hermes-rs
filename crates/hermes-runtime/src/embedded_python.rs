@@ -40,7 +40,7 @@ enum PyEvent {
 }
 
 struct AbortState {
-    aborted: AtomicBool,
+    aborted: Arc<AtomicBool>,
     in_cell: AtomicBool,
     exited: AtomicBool,
     nudge_started: AtomicBool,
@@ -51,7 +51,7 @@ struct AbortState {
 impl AbortState {
     fn new() -> Self {
         Self {
-            aborted: AtomicBool::new(false),
+            aborted: Arc::new(AtomicBool::new(false)),
             in_cell: AtomicBool::new(false),
             exited: AtomicBool::new(false),
             nudge_started: AtomicBool::new(false),
@@ -126,6 +126,7 @@ impl BridgeState {
         env: Vec<(String, String)>,
         abort: Arc<AbortState>,
     ) -> Self {
+        let sqlite_abort = Arc::clone(&abort.aborted);
         Self {
             transport,
             workspace_root: cwd.clone(),
@@ -136,7 +137,7 @@ impl BridgeState {
             abort,
             fds: HashMap::new(),
             next_fd: FIRST_SANDBOX_FD,
-            sqlite: crate::embedded_sqlite::SqliteStore::new(),
+            sqlite: crate::embedded_sqlite::SqliteStore::new(sqlite_abort),
         }
     }
 
@@ -3001,17 +3002,6 @@ def _install_subprocess_shim():
                 result.append('"')
         return "".join(result)
 
-    def _quote_cmd_arg(s):
-        if "\r" in s or "\n" in s:
-            raise ValueError("newlines are not supported in Windows subprocess argument lists")
-        # Quote any argument containing whitespace or cmd.exe metacharacters so shell=False does
-        # not let cmd.exe interpret &, |, <, >, ^, %, !, (, ) as command separators.
-        meta = set(' \t&|<>^%!()')
-        if not s or any(c in meta for c in s) or '"' in s:
-            escaped = s.replace('"', '""').replace('%', '%%')
-            return '"' + escaped + '"'
-        return s
-
     def _format_cmd(args, shell):
         if isinstance(args, (str, bytes)):
             return args.decode("utf-8", errors="replace") if isinstance(args, bytes) else args
@@ -3021,9 +3011,7 @@ def _install_subprocess_shim():
         if shell and len(parts) == 1:
             return parts[0]
         if os.name == "nt":
-            if shell:
-                return list2cmdline(parts)
-            return " ".join(_quote_cmd_arg(p) for p in parts)
+            return list2cmdline(parts)
         return " ".join(shlex.quote(p) for p in parts)
 
     def run(args, *, stdin=None, input=None, stdout=None, stderr=None, capture_output=False,
@@ -3035,6 +3023,16 @@ def _install_subprocess_shim():
             raise NotImplementedError("sandbox subprocess does not support input, stdin, or env overrides")
         cmd = _format_cmd(args, shell)
         payload = {"command": cmd}
+        # C6: On Windows with shell=False, pass the exact argv list directly to CreateProcessW
+        # (bypassing cmd.exe) so `%VAR%` is never expanded and trailing backslashes stay intact.
+        if os.name == "nt" and not shell:
+            if isinstance(args, (str, bytes)):
+                raw = args.decode("utf-8", errors="replace") if isinstance(args, bytes) else args
+                payload["argv"] = [raw]
+            elif hasattr(args, "__fspath__"):
+                payload["argv"] = [os.fspath(args)]
+            else:
+                payload["argv"] = [os.fspath(a) for a in args]
         if timeout is not None:
             payload["timeout"] = timeout
         if cwd is not None:
@@ -4464,5 +4462,78 @@ print("STDLIB_AND_NTFS_OK")
             })
             .expect("spawn test thread");
         handle.join().expect("winreg test thread panicked");
+    }
+
+    #[tokio::test]
+    async fn blocks_home_credential_stores_and_renaming_dirs_containing_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // C5: credential stores outside .env/.ssh/.aws/.git
+        std::fs::create_dir_all(root.join(".kube")).unwrap();
+        std::fs::write(root.join(".kube/config"), "kube-secret").unwrap();
+        std::fs::create_dir_all(root.join(".docker")).unwrap();
+        std::fs::write(root.join(".docker/config.json"), "docker-secret").unwrap();
+        std::fs::create_dir_all(root.join(".gnupg")).unwrap();
+        std::fs::write(root.join(".gnupg/secring.gpg"), "gpg-secret").unwrap();
+        std::fs::create_dir_all(root.join(".config/gh")).unwrap();
+        std::fs::write(root.join(".config/gh/hosts.yml"), "gh-secret").unwrap();
+        std::fs::create_dir_all(root.join(".config/gcloud")).unwrap();
+        std::fs::write(root.join(".config/gcloud/credentials.db"), "gcloud-secret").unwrap();
+        // H6: regular directory containing .env / .ssh
+        std::fs::create_dir_all(root.join("proj/.ssh")).unwrap();
+        std::fs::write(root.join("proj/.env"), "API_KEY=secret").unwrap();
+        std::fs::write(root.join("proj/.ssh/id_rsa"), "ssh-secret").unwrap();
+        // Normal directory with normal file should still rename cleanly.
+        std::fs::create_dir_all(root.join("plain")).unwrap();
+        std::fs::write(root.join("plain/notes.txt"), "hello").unwrap();
+
+        let mut kernel = EmbeddedKernel::spawn(&[], Vec::new(), None).expect("spawn kernel");
+        let script = r#"
+import os
+
+for p in [
+    ".kube/config",
+    ".docker/config.json",
+    ".gnupg/secring.gpg",
+    ".config/gh/hosts.yml",
+    ".config/gcloud/credentials.db",
+]:
+    blocked = False
+    try:
+        open(p, "r").read()
+    except PermissionError:
+        blocked = True
+    assert blocked, f"reading {p} must be blocked"
+
+for src, dst in [
+    (".kube", "kube_renamed"),
+    (".docker", "docker_renamed"),
+    (".config", "config_renamed"),
+    ("proj", "proj_renamed"),
+]:
+    blocked = False
+    try:
+        os.rename(src, dst)
+    except PermissionError:
+        blocked = True
+    assert blocked, f"renaming {src} -> {dst} must be blocked"
+
+os.rename("plain", "plain_renamed")
+assert open("plain_renamed/notes.txt").read() == "hello"
+print("ALL_OK")
+"#;
+        let out = run_test_cell(
+            &mut kernel,
+            script,
+            root,
+            Instant::now() + Duration::from_secs(15),
+        )
+        .await;
+        kernel.shutdown();
+        assert_eq!(out["status"], "ok", "{out}");
+        assert!(
+            out["stdout"].as_str().unwrap_or("").contains("ALL_OK"),
+            "{out}"
+        );
     }
 }

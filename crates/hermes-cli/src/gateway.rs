@@ -25,13 +25,26 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify};
+use tokio::sync::{oneshot, Mutex as AsyncMutex, Notify, Semaphore};
 
 use crate::chat::{self, GatewayTurnStatus};
 
+const MIN_API_KEY_LEN: usize = 16;
+const MAX_REQUEST_LINE_BYTES: usize = 8 * 1024;
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 const MAX_HTTP_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CHUNK_LINE_BYTES: usize = 1024;
+const MAX_TRAILER_BYTES: usize = 4 * 1024;
+const MAX_TRAILER_LINES: usize = 32;
 const MAX_RETAINED_RUNS: usize = 128;
+const MAX_PENDING_RUNS: usize = 128;
+const MAX_RETAINED_SESSIONS: usize = 128;
+const MAX_EVENTS_PER_RUN: usize = 2000;
+const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+const MAX_CONCURRENT_RUNS: usize = 10;
+const HTTP_HEADER_TIMEOUT_SECS: u64 = 15;
+const HTTP_BODY_TIMEOUT_SECS: u64 = 30;
+const ACCEPT_ERROR_BACKOFF_MS: u64 = 50;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
 #[derive(Subcommand)]
@@ -57,10 +70,15 @@ pub struct RunArgs {
 struct GatewayState {
     home: Option<PathBuf>,
     root: PathBuf,
-    api_key: Option<String>,
+    api_key: String,
+    allowed_host: String,
+    cors_origins: Vec<String>,
+    header_timeout: Duration,
+    body_timeout: Duration,
     mcp_pool: Arc<McpPool>,
     runs: Arc<StdMutex<RunStore>>,
-    sessions: Arc<StdMutex<HashMap<String, Arc<SessionEntry>>>>,
+    sessions: Arc<StdMutex<SessionStore>>,
+    run_semaphore: Arc<Semaphore>,
     counter: Arc<AtomicU64>,
 }
 
@@ -77,27 +95,77 @@ impl RunStore {
         }
     }
 
+    fn active_count(&self) -> usize {
+        self.by_id.values().filter(|e| !e.is_terminal()).count()
+    }
+
     fn insert(&mut self, id: String, entry: Arc<RunEntry>) {
         self.by_id.insert(id.clone(), entry);
         self.order.push_back(id);
         while self.order.len() > MAX_RETAINED_RUNS {
-            if let Some(oldest) = self.order.front() {
-                let removable = self.by_id.get(oldest).is_some_and(|e| e.is_terminal());
-                if removable {
-                    if let Some(evicted) = self.order.pop_front() {
-                        self.by_id.remove(&evicted);
-                    }
-                } else {
-                    break;
-                }
+            // Evict the oldest terminal run anywhere in the queue so an active run at the head
+            // never blocks eviction of completed runs behind it.
+            let Some(pos) = self
+                .order
+                .iter()
+                .position(|cand| self.by_id.get(cand).is_some_and(|e| e.is_terminal()))
+            else {
+                break;
+            };
+            if let Some(evicted) = self.order.remove(pos) {
+                self.by_id.remove(&evicted);
             }
         }
+    }
+}
+
+struct SessionStore {
+    by_id: HashMap<String, Arc<SessionEntry>>,
+    touch_seq: u64,
+}
+
+impl SessionStore {
+    fn new() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            touch_seq: 0,
+        }
+    }
+
+    fn get_or_create(&mut self, session_id: &str) -> Arc<SessionEntry> {
+        self.touch_seq = self.touch_seq.wrapping_add(1);
+        let now_seq = self.touch_seq;
+        if let Some(existing) = self.by_id.get(session_id) {
+            existing.last_used.store(now_seq, Ordering::Relaxed);
+            return Arc::clone(existing);
+        }
+        while self.by_id.len() >= MAX_RETAINED_SESSIONS {
+            let evict_key = self
+                .by_id
+                .iter()
+                .filter(|(_, entry)| entry.lock.try_lock().is_ok())
+                .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
+                .map(|(k, _)| k.clone());
+            let Some(key) = evict_key else {
+                break;
+            };
+            self.by_id.remove(&key);
+        }
+        let created = Arc::new(SessionEntry {
+            lock: AsyncMutex::new(()),
+            state: StdMutex::new(SessionTurnState::default()),
+            last_used: AtomicU64::new(now_seq),
+        });
+        self.by_id
+            .insert(session_id.to_owned(), Arc::clone(&created));
+        created
     }
 }
 
 struct SessionEntry {
     lock: AsyncMutex<()>,
     state: StdMutex<SessionTurnState>,
+    last_used: AtomicU64,
 }
 
 #[derive(Default)]
@@ -117,9 +185,20 @@ struct RunInner {
     output: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
-    events: Vec<Value>,
+    events: VecDeque<Value>,
+    event_base: usize,
     pending_clarify: Option<PendingClarify>,
     clarify_generation: u64,
+}
+
+impl RunInner {
+    fn push_bounded_event(&mut self, event: Value) {
+        self.events.push_back(event);
+        while self.events.len() > MAX_EVENTS_PER_RUN {
+            self.events.pop_front();
+            self.event_base = self.event_base.saturating_add(1);
+        }
+    }
 }
 
 struct RunEntry {
@@ -142,7 +221,8 @@ impl RunEntry {
                 output: None,
                 input_tokens: 0,
                 output_tokens: 0,
-                events: Vec::new(),
+                events: VecDeque::new(),
+                event_base: 0,
                 pending_clarify: None,
                 clarify_generation: 0,
             }),
@@ -157,14 +237,14 @@ impl RunEntry {
     fn push_event(&self, event: Value) {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            guard.events.push(event);
+            guard.push_bounded_event(event);
         }
         self.notify.notify_waiters();
     }
 
     fn set_status(&self, status: &'static str) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if !is_terminal_status(guard.status) {
+        if !is_terminal_status(guard.status) && guard.status != "stopping" {
             guard.status = status;
         }
         drop(guard);
@@ -181,9 +261,12 @@ impl RunEntry {
     ) {
         let settled_prompt = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if is_terminal_status(guard.status) {
+                return;
+            }
             let settled = guard.pending_clarify.take().map(|p| p.prompt_id);
             if let Some(ref pid) = settled {
-                guard.events.push(json!({
+                guard.push_bounded_event(json!({
                     "event": "clarify.settled",
                     "run_id": self.run_id,
                     "prompt_id": pid,
@@ -193,7 +276,7 @@ impl RunEntry {
             guard.output = output;
             guard.input_tokens = input_tokens;
             guard.output_tokens = output_tokens;
-            guard.events.push(terminal_event);
+            guard.push_bounded_event(terminal_event);
             settled
         };
         let _ = settled_prompt;
@@ -219,7 +302,7 @@ impl RunEntry {
         let status = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(pending) = guard.pending_clarify.take() {
-                guard.events.push(json!({
+                guard.push_bounded_event(json!({
                     "event": "clarify.settled",
                     "run_id": self.run_id,
                     "prompt_id": pending.prompt_id,
@@ -246,7 +329,7 @@ impl RunEntry {
                 return false;
             }
             let pending = guard.pending_clarify.take().unwrap();
-            guard.events.push(json!({
+            guard.push_bounded_event(json!({
                 "event": "clarify.settled",
                 "run_id": self.run_id,
                 "prompt_id": pending.prompt_id,
@@ -258,6 +341,44 @@ impl RunEntry {
         };
         self.notify.notify_waiters();
         tx.send(answer).is_ok()
+    }
+}
+
+struct RunFinishGuard {
+    entry: Arc<RunEntry>,
+    finished: bool,
+}
+
+impl RunFinishGuard {
+    fn new(entry: Arc<RunEntry>) -> Self {
+        Self {
+            entry,
+            finished: false,
+        }
+    }
+
+    fn mark_finished(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for RunFinishGuard {
+    fn drop(&mut self) {
+        if !self.finished && !self.entry.is_terminal() {
+            let msg = "internal error: run terminated unexpectedly";
+            self.entry.finish(
+                "failed",
+                Some(msg.to_owned()),
+                0,
+                0,
+                json!({
+                    "event": "run.failed",
+                    "run_id": self.entry.run_id,
+                    "status": "failed",
+                    "error": msg,
+                }),
+            );
+        }
     }
 }
 
@@ -278,12 +399,48 @@ pub async fn run(home: Option<&Path>, command: Command) -> Result<u8, String> {
     }
 }
 
+fn validate_api_key(raw: Option<&str>) -> Result<String, String> {
+    let Some(key) = raw else {
+        return Err(format!(
+            "gateway API server requires an API key of at least {MIN_API_KEY_LEN} characters \
+             (set platforms.api_server.extra.key in config.yaml or API_SERVER_KEY)"
+        ));
+    };
+    let trimmed = key.trim();
+    if trimmed.len() < MIN_API_KEY_LEN {
+        return Err(format!(
+            "gateway API key must be at least {MIN_API_KEY_LEN} characters (got {})",
+            trimmed.len()
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
 pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
     let settings = load_chat_settings(home)?;
     let api: ApiServerSettings = settings.api_server.clone();
+    if api.enabled_explicit == Some(false) {
+        return Err(
+            "platforms.api_server.enabled is false in config.yaml; enable it before running `hsr gateway run`"
+                .to_owned(),
+        );
+    }
     let host = args.host.unwrap_or(api.host);
     let port = args.port.unwrap_or(api.port);
-    let api_key = args.key.or(api.key);
+    let api_key = match args.key {
+        Some(cli_key) => {
+            if cli_key.trim().is_empty() {
+                return Err(format!(
+                    "gateway --key must not be empty (require at least {MIN_API_KEY_LEN} characters)"
+                ));
+            }
+            eprintln!(
+                "Warning: passing --key on the command line may expose it in process listings; prefer API_SERVER_KEY or platforms.api_server.extra.key"
+            );
+            validate_api_key(Some(&cli_key))?
+        }
+        None => validate_api_key(api.key.as_deref())?,
+    };
     let root = std::env::current_dir().map_err(|e| format!("failed reading cwd: {e}"))?;
 
     let addr = format!("{host}:{port}");
@@ -308,32 +465,48 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
         });
     }
 
-    serve_on_listener(
+    serve_on_listener_with_options(
         listener,
         home.map(Path::to_path_buf),
         root,
         api_key,
+        host,
+        api.cors_origins,
         mcp_pool,
+        Duration::from_secs(HTTP_HEADER_TIMEOUT_SECS),
+        Duration::from_secs(HTTP_BODY_TIMEOUT_SECS),
     )
     .await
 }
 
-pub(crate) async fn serve_on_listener(
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn serve_on_listener_with_options(
     listener: TcpListener,
     home: Option<PathBuf>,
     root: PathBuf,
-    api_key: Option<String>,
+    api_key: String,
+    allowed_host: String,
+    cors_origins: Vec<String>,
     mcp_pool: Arc<McpPool>,
+    header_timeout: Duration,
+    body_timeout: Duration,
 ) -> Result<(), String> {
+    let api_key = validate_api_key(Some(&api_key))?;
     let state = GatewayState {
         home,
         root,
         api_key,
+        allowed_host,
+        cors_origins,
+        header_timeout,
+        body_timeout,
         mcp_pool: Arc::clone(&mcp_pool),
         runs: Arc::new(StdMutex::new(RunStore::new())),
-        sessions: Arc::new(StdMutex::new(HashMap::new())),
+        sessions: Arc::new(StdMutex::new(SessionStore::new())),
+        run_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RUNS)),
         counter: Arc::new(AtomicU64::new(1)),
     };
+    let conn_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
 
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
@@ -347,11 +520,30 @@ pub(crate) async fn serve_on_listener(
             res = &mut interrupt => break res.map_err(|e| e.to_string()),
             _ = terminate.recv() => break Ok(()),
             accepted = listener.accept() => {
-                if let Ok((stream, _)) = accepted {
-                    let st = state.clone();
-                    tokio::spawn(async move {
-                        let _ = handle_http_connection(stream, st).await;
-                    });
+                match accepted {
+                    Ok((mut stream, _)) => {
+                        match Arc::clone(&conn_semaphore).try_acquire_owned() {
+                            Ok(permit) => {
+                                let st = state.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let _ = handle_http_connection(stream, st).await;
+                                });
+                            }
+                            Err(_) => {
+                                let _ = write_json(
+                                    &mut stream,
+                                    503,
+                                    "Service Unavailable",
+                                    &json!({"error": "too many concurrent connections"}),
+                                ).await;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("gateway accept error: {err}");
+                        tokio::time::sleep(Duration::from_millis(ACCEPT_ERROR_BACKOFF_MS)).await;
+                    }
                 }
             }
         }
@@ -362,11 +554,30 @@ pub(crate) async fn serve_on_listener(
         tokio::select! {
             res = &mut interrupt => break res.map_err(|e| e.to_string()),
             accepted = listener.accept() => {
-                if let Ok((stream, _)) = accepted {
-                    let st = state.clone();
-                    tokio::spawn(async move {
-                        let _ = handle_http_connection(stream, st).await;
-                    });
+                match accepted {
+                    Ok((mut stream, _)) => {
+                        match Arc::clone(&conn_semaphore).try_acquire_owned() {
+                            Ok(permit) => {
+                                let st = state.clone();
+                                tokio::spawn(async move {
+                                    let _permit = permit;
+                                    let _ = handle_http_connection(stream, st).await;
+                                });
+                            }
+                            Err(_) => {
+                                let _ = write_json(
+                                    &mut stream,
+                                    503,
+                                    "Service Unavailable",
+                                    &json!({"error": "too many concurrent connections"}),
+                                ).await;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!("gateway accept error: {err}");
+                        tokio::time::sleep(Duration::from_millis(ACCEPT_ERROR_BACKOFF_MS)).await;
+                    }
                 }
             }
         }
@@ -409,21 +620,68 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-async fn read_http_request(
+struct ReadHttpError {
+    status: u16,
+    reason: &'static str,
+    message: &'static str,
+}
+
+impl ReadHttpError {
+    const fn new(status: u16, reason: &'static str, message: &'static str) -> Self {
+        Self {
+            status,
+            reason,
+            message,
+        }
+    }
+}
+
+/// Read at most `max_bytes` up to and including `\n` without allocating unbounded memory on
+/// adversarial inputs lacking line breaks (C1).
+async fn read_bounded_line(
     stream: &mut BufReader<TcpStream>,
-) -> Result<Option<HttpRequest>, &'static str> {
-    let mut request_line = String::new();
+    max_bytes: usize,
+    oversize: ReadHttpError,
+) -> Result<Option<String>, ReadHttpError> {
+    let mut buf = Vec::new();
+    let limit = max_bytes.saturating_add(1) as u64;
     let n = stream
-        .read_line(&mut request_line)
+        .take(limit)
+        .read_until(b'\n', &mut buf)
         .await
-        .map_err(|_| "read error")?;
+        .map_err(|_| ReadHttpError::new(400, "Bad Request", "read error"))?;
     if n == 0 {
         return Ok(None);
     }
+    if buf.len() > max_bytes || (!buf.ends_with(b"\n") && buf.len() >= max_bytes) {
+        return Err(oversize);
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|_| ReadHttpError::new(400, "Bad Request", "invalid UTF-8 in HTTP head"))
+}
+
+async fn read_http_head(
+    stream: &mut BufReader<TcpStream>,
+) -> Result<Option<(String, String, HashMap<String, String>)>, ReadHttpError> {
+    let Some(request_line) = read_bounded_line(
+        stream,
+        MAX_REQUEST_LINE_BYTES,
+        ReadHttpError::new(431, "Request Header Fields Too Large", "headers too large"),
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
     let trimmed = request_line.trim_end_matches(['\r', '\n']);
     let mut parts = trimmed.split_whitespace();
-    let method = parts.next().ok_or("bad request line")?.to_owned();
-    let raw_target = parts.next().ok_or("bad request line")?;
+    let method = parts
+        .next()
+        .ok_or_else(|| ReadHttpError::new(400, "Bad Request", "bad request line"))?
+        .to_owned();
+    let raw_target = parts
+        .next()
+        .ok_or_else(|| ReadHttpError::new(400, "Bad Request", "bad request line"))?;
     let path = raw_target
         .split('?')
         .next()
@@ -433,17 +691,34 @@ async fn read_http_request(
     let mut headers = HashMap::new();
     let mut header_bytes = request_line.len();
     loop {
-        let mut line = String::new();
-        let read = stream
-            .read_line(&mut line)
-            .await
-            .map_err(|_| "read error")?;
-        if read == 0 {
-            return Err("unexpected eof in headers");
+        let remaining = MAX_HTTP_HEADER_BYTES.saturating_sub(header_bytes);
+        if remaining == 0 {
+            return Err(ReadHttpError::new(
+                431,
+                "Request Header Fields Too Large",
+                "headers too large",
+            ));
         }
-        header_bytes += read;
+        let Some(line) = read_bounded_line(
+            stream,
+            remaining,
+            ReadHttpError::new(431, "Request Header Fields Too Large", "headers too large"),
+        )
+        .await?
+        else {
+            return Err(ReadHttpError::new(
+                400,
+                "Bad Request",
+                "unexpected eof in headers",
+            ));
+        };
+        header_bytes = header_bytes.saturating_add(line.len());
         if header_bytes > MAX_HTTP_HEADER_BYTES {
-            return Err("headers too large");
+            return Err(ReadHttpError::new(
+                431,
+                "Request Header Fields Too Large",
+                "headers too large",
+            ));
         }
         let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
@@ -453,58 +728,122 @@ async fn read_http_request(
             headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
         }
     }
+    Ok(Some((method, path, headers)))
+}
 
+async fn read_http_body(
+    stream: &mut BufReader<TcpStream>,
+    headers: &HashMap<String, String>,
+) -> Result<Vec<u8>, ReadHttpError> {
     let mut body = Vec::new();
     if headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
     {
         loop {
-            let mut size_line = String::new();
-            let read = stream
-                .read_line(&mut size_line)
-                .await
-                .map_err(|_| "read error")?;
-            if read == 0 {
-                return Err("unexpected eof in chunked body");
-            }
+            let Some(size_line) = read_bounded_line(
+                stream,
+                MAX_CHUNK_LINE_BYTES,
+                ReadHttpError::new(400, "Bad Request", "bad chunk size"),
+            )
+            .await?
+            else {
+                return Err(ReadHttpError::new(
+                    400,
+                    "Bad Request",
+                    "unexpected eof in chunked body",
+                ));
+            };
             let size_hex = size_line.trim().split(';').next().unwrap_or("");
-            let chunk_len = usize::from_str_radix(size_hex, 16).map_err(|_| "bad chunk size")?;
+            let chunk_len = usize::from_str_radix(size_hex, 16)
+                .map_err(|_| ReadHttpError::new(400, "Bad Request", "bad chunk size"))?;
             if chunk_len == 0 {
-                // Consume trailing CRLF after last chunk.
-                let mut trailer = String::new();
-                let _ = stream.read_line(&mut trailer).await;
+                // Consume bounded trailer lines until empty line.
+                let mut trailer_bytes = 0usize;
+                for _ in 0..MAX_TRAILER_LINES {
+                    let rem = MAX_TRAILER_BYTES.saturating_sub(trailer_bytes);
+                    if rem == 0 {
+                        return Err(ReadHttpError::new(
+                            431,
+                            "Request Header Fields Too Large",
+                            "trailers too large",
+                        ));
+                    }
+                    let Some(trailer) = read_bounded_line(
+                        stream,
+                        rem,
+                        ReadHttpError::new(
+                            431,
+                            "Request Header Fields Too Large",
+                            "trailers too large",
+                        ),
+                    )
+                    .await?
+                    else {
+                        break;
+                    };
+                    trailer_bytes = trailer_bytes.saturating_add(trailer.len());
+                    if trailer.trim_end_matches(['\r', '\n']).is_empty() {
+                        break;
+                    }
+                }
                 break;
             }
             if body.len().saturating_add(chunk_len) > MAX_HTTP_BODY_BYTES {
-                return Err("body too large");
+                return Err(ReadHttpError::new(
+                    413,
+                    "Payload Too Large",
+                    "body too large",
+                ));
             }
             let start = body.len();
             body.resize(start + chunk_len, 0);
             stream
                 .read_exact(&mut body[start..])
                 .await
-                .map_err(|_| "read error")?;
+                .map_err(|_| ReadHttpError::new(400, "Bad Request", "read error"))?;
             let mut crlf = [0u8; 2];
             stream
                 .read_exact(&mut crlf)
                 .await
-                .map_err(|_| "read error")?;
+                .map_err(|_| ReadHttpError::new(400, "Bad Request", "read error"))?;
         }
     } else if let Some(cl) = headers.get("content-length") {
-        let len = cl.parse::<usize>().map_err(|_| "bad content-length")?;
+        let len = cl
+            .parse::<usize>()
+            .map_err(|_| ReadHttpError::new(400, "Bad Request", "bad content-length"))?;
         if len > MAX_HTTP_BODY_BYTES {
-            return Err("body too large");
+            return Err(ReadHttpError::new(
+                413,
+                "Payload Too Large",
+                "body too large",
+            ));
         }
         if len > 0 {
             body.resize(len, 0);
             stream
                 .read_exact(&mut body)
                 .await
-                .map_err(|_| "read error")?;
+                .map_err(|_| ReadHttpError::new(400, "Bad Request", "read error"))?;
         }
     }
+    Ok(body)
+}
 
+async fn read_http_request(
+    stream: &mut BufReader<TcpStream>,
+    header_timeout: Duration,
+    body_timeout: Duration,
+) -> Result<Option<HttpRequest>, ReadHttpError> {
+    let head = tokio::time::timeout(header_timeout, read_http_head(stream))
+        .await
+        .map_err(|_| ReadHttpError::new(408, "Request Timeout", "header read timed out"))??;
+    let Some((method, path, headers)) = head else {
+        return Ok(None);
+    };
+    let body = tokio::time::timeout(body_timeout, read_http_body(stream, &headers))
+        .await
+        .map_err(|_| ReadHttpError::new(408, "Request Timeout", "body read timed out"))??;
     Ok(Some(HttpRequest {
         method,
         path,
@@ -529,10 +868,11 @@ async fn write_json(
     stream.flush().await
 }
 
-fn check_auth(req: &HttpRequest, expected_key: Option<&str>) -> bool {
-    let Some(expected) = expected_key.filter(|k| !k.is_empty()) else {
-        return true;
-    };
+fn check_auth(req: &HttpRequest, expected_key: &str) -> bool {
+    let expected = expected_key.trim();
+    if expected.len() < MIN_API_KEY_LEN {
+        return false;
+    }
     let Some(auth) = req.headers.get("authorization") else {
         return false;
     };
@@ -545,29 +885,151 @@ fn check_auth(req: &HttpRequest, expected_key: Option<&str>) -> bool {
     constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
 }
 
+fn check_origin(req: &HttpRequest, allowed_origins: &[String]) -> bool {
+    let Some(origin) = req.headers.get("origin").map(|s| s.trim()) else {
+        return true;
+    };
+    if origin.is_empty() {
+        return false;
+    }
+    allowed_origins
+        .iter()
+        .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(origin))
+}
+
+fn extract_host_name(raw_host: &str) -> Option<String> {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control() || b == b'/' || b == b'@')
+    {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (addr, after) = rest.split_once(']')?;
+        if !after.is_empty() {
+            let port = after.strip_prefix(':')?;
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+        }
+        if addr.is_empty() {
+            return None;
+        }
+        return Some(addr.to_ascii_lowercase());
+    }
+    let (host, port_opt) = match trimmed.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (trimmed, None),
+    };
+    if let Some(p) = port_opt {
+        if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    if host.is_empty() {
+        return None;
+    }
+    Some(host.to_ascii_lowercase())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
+    clean.eq_ignore_ascii_case("localhost") || clean == "127.0.0.1" || clean == "::1"
+}
+
+fn check_host(req: &HttpRequest, allowed_host: &str) -> bool {
+    let Some(raw) = req.headers.get("host") else {
+        return false;
+    };
+    let Some(host) = extract_host_name(raw) else {
+        return false;
+    };
+    let bind_clean = allowed_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    if bind_clean == "0.0.0.0" || bind_clean == "::" {
+        return host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'));
+    }
+    if is_loopback_host(bind_clean) {
+        return is_loopback_host(&host);
+    }
+    is_loopback_host(&host) || host.eq_ignore_ascii_case(bind_clean)
+}
+
+fn check_json_content_type(req: &HttpRequest) -> bool {
+    let Some(ct) = req.headers.get("content-type") else {
+        return false;
+    };
+    let media_type = ct.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
 async fn handle_http_connection(stream: TcpStream, state: GatewayState) -> std::io::Result<()> {
     let mut reader = BufReader::new(stream);
-    let req = match read_http_request(&mut reader).await {
+    let req = match read_http_request(&mut reader, state.header_timeout, state.body_timeout).await {
         Ok(Some(r)) => r,
         Ok(None) => return Ok(()),
-        Err(msg) => {
+        Err(err) => {
             let mut raw = reader.into_inner();
-            let code = if msg == "body too large" { 413 } else { 400 };
-            return write_json(&mut raw, code, "Bad Request", &json!({"error": msg})).await;
+            return write_json(
+                &mut raw,
+                err.status,
+                err.reason,
+                &json!({"error": err.message}),
+            )
+            .await;
         }
     };
     let mut raw = reader.into_inner();
+
+    if !check_host(&req, &state.allowed_host) {
+        return write_json(
+            &mut raw,
+            403,
+            "Forbidden",
+            &json!({"error": "disallowed Host header"}),
+        )
+        .await;
+    }
+
+    if !check_origin(&req, &state.cors_origins) {
+        return write_json(
+            &mut raw,
+            403,
+            "Forbidden",
+            &json!({"error": "disallowed Origin header"}),
+        )
+        .await;
+    }
 
     if req.method == "GET" && req.path == "/health" {
         return write_json(&mut raw, 200, "OK", &json!({"status": "ok"})).await;
     }
 
-    if !check_auth(&req, state.api_key.as_deref()) {
+    if !check_auth(&req, &state.api_key) {
         return write_json(
             &mut raw,
             401,
             "Unauthorized",
             &json!({"error": "unauthorized"}),
+        )
+        .await;
+    }
+
+    if req.method == "POST"
+        && (!req.body.is_empty() || req.path == "/v1/runs" || req.path.ends_with("/clarify"))
+        && !check_json_content_type(&req)
+    {
+        return write_json(
+            &mut raw,
+            415,
+            "Unsupported Media Type",
+            &json!({"error": "Content-Type must be application/json"}),
         )
         .await;
     }
@@ -635,6 +1097,25 @@ async fn handle_create_run(
         .await;
     }
 
+    if let Some(ref history_items) = parsed.conversation_history {
+        for item in history_items {
+            let valid = item
+                .as_object()
+                .and_then(|obj| obj.get("role"))
+                .and_then(Value::as_str)
+                .is_some_and(|role| matches!(role, "user" | "assistant"));
+            if !valid {
+                return write_json(
+                    stream,
+                    400,
+                    "Bad Request",
+                    &json!({"error": "conversation_history entries must be objects with role 'user' or 'assistant'"}),
+                )
+                .await;
+            }
+        }
+    }
+
     let seq = state.counter.fetch_add(1, Ordering::Relaxed);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -647,19 +1128,28 @@ async fn handle_create_run(
         .unwrap_or_else(|| format!("sess_{nanos:x}_{seq}"));
 
     let entry = Arc::new(RunEntry::new(run_id.clone(), session_id.clone()));
-    {
+    let overloaded = {
         let mut store = state.runs.lock().unwrap_or_else(|p| p.into_inner());
-        store.insert(run_id.clone(), Arc::clone(&entry));
+        if store.active_count() >= MAX_PENDING_RUNS {
+            true
+        } else {
+            store.insert(run_id.clone(), Arc::clone(&entry));
+            false
+        }
+    };
+    if overloaded {
+        return write_json(
+            stream,
+            429,
+            "Too Many Requests",
+            &json!({"error": "too many active or queued runs"}),
+        )
+        .await;
     }
 
     let session = {
         let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        Arc::clone(sessions.entry(session_id.clone()).or_insert_with(|| {
-            Arc::new(SessionEntry {
-                lock: AsyncMutex::new(()),
-                state: StdMutex::new(SessionTurnState::default()),
-            })
-        }))
+        sessions.get_or_create(&session_id)
     };
 
     let bg_state = state.clone();
@@ -819,14 +1309,20 @@ async fn handle_run_events(
     let mut cursor = 0usize;
     loop {
         let notified = entry.notify.notified();
+        tokio::pin!(notified);
+        // Register the waiter BEFORE checking `entry.inner` so notifications emitted right
+        // after releasing the mutex can never be lost (which would stall SSE until keepalive).
+        notified.as_mut().enable();
         let (batch, terminal) = {
             let guard = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let slice = if cursor < guard.events.len() {
-                guard.events[cursor..].to_vec()
+            let total = guard.event_base.saturating_add(guard.events.len());
+            let start_rel = cursor.saturating_sub(guard.event_base);
+            let slice: Vec<Value> = if start_rel < guard.events.len() {
+                guard.events.iter().skip(start_rel).cloned().collect()
             } else {
                 Vec::new()
             };
-            cursor = guard.events.len();
+            cursor = total;
             let done = is_terminal_status(guard.status);
             (slice, done)
         };
@@ -865,6 +1361,10 @@ async fn execute_run(
     conversation_history: Option<Vec<Value>>,
     instructions: Option<String>,
 ) {
+    // C3: ensure any unexpected panic marks the run failed with a terminal event instead of
+    // hanging SSE streams forever.
+    let mut finish_guard = RunFinishGuard::new(Arc::clone(&entry));
+
     // Serialize runs targeting the same session_id while allowing concurrent runs across sessions.
     let _session_guard = session.lock.lock().await;
     if entry.cancel.load(Ordering::SeqCst) {
@@ -875,6 +1375,31 @@ async fn execute_run(
             0,
             json!({"event": "run.cancelled", "run_id": entry.run_id, "status": "cancelled"}),
         );
+        finish_guard.mark_finished();
+        return;
+    }
+
+    // C2: enforce upstream's concurrent model-run cap (MAX_CONCURRENT_RUNS = 10).
+    let Ok(_run_permit) = state.run_semaphore.acquire().await else {
+        entry.finish(
+            "cancelled",
+            None,
+            0,
+            0,
+            json!({"event": "run.cancelled", "run_id": entry.run_id, "status": "cancelled"}),
+        );
+        finish_guard.mark_finished();
+        return;
+    };
+    if entry.cancel.load(Ordering::SeqCst) {
+        entry.finish(
+            "cancelled",
+            None,
+            0,
+            0,
+            json!({"event": "run.cancelled", "run_id": entry.run_id, "status": "cancelled"}),
+        );
+        finish_guard.mark_finished();
         return;
     }
 
@@ -896,6 +1421,7 @@ async fn execute_run(
                 0,
                 json!({"event": "run.failed", "run_id": entry.run_id, "status": "failed", "error": err}),
             );
+            finish_guard.mark_finished();
             return;
         }
     };
@@ -1050,6 +1576,7 @@ async fn execute_run(
             );
         }
     }
+    finish_guard.mark_finished();
 }
 
 async fn handle_gateway_approval(entry: Arc<RunEntry>, req: ApprovalRequest) -> ApprovalDecision {
@@ -1082,32 +1609,41 @@ async fn handle_gateway_approval(entry: Arc<RunEntry>, req: ApprovalRequest) -> 
         let multi_select = q["multi_select"].as_bool().unwrap_or(false);
 
         let (tx, rx) = oneshot::channel::<String>();
-        let (prompt_id, generation) = {
+        let Some((prompt_id, generation)) = ({
             let mut guard = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
-            guard.clarify_generation += 1;
-            let gen = guard.clarify_generation;
-            let pid = format!("clarify_{gen}_{idx}");
-            guard.pending_clarify = Some(PendingClarify {
-                prompt_id: pid.clone(),
-                generation: gen,
-                tx,
-            });
-            if !is_terminal_status(guard.status) {
+            // H3: check cancellation atomically under the same lock as `request_stop` so a
+            // concurrent `/stop` can never race between cancel check and installing `pending_clarify`.
+            if entry.cancel.load(Ordering::SeqCst)
+                || guard.status == "stopping"
+                || is_terminal_status(guard.status)
+            {
+                None
+            } else {
+                guard.clarify_generation += 1;
+                let gen = guard.clarify_generation;
+                let pid = format!("clarify_{gen}_{idx}");
+                guard.pending_clarify = Some(PendingClarify {
+                    prompt_id: pid.clone(),
+                    generation: gen,
+                    tx,
+                });
                 guard.status = "waiting_for_approval";
+                let mut ev = json!({
+                    "event": "clarify.request",
+                    "run_id": entry.run_id,
+                    "prompt_id": pid,
+                    "execution_generation": gen,
+                    "question": question_text,
+                    "multi_select": multi_select,
+                });
+                if let Some(ch) = choices {
+                    ev["choices"] = ch;
+                }
+                guard.push_bounded_event(ev);
+                Some((pid, gen))
             }
-            let mut ev = json!({
-                "event": "clarify.request",
-                "run_id": entry.run_id,
-                "prompt_id": pid,
-                "execution_generation": gen,
-                "question": question_text,
-                "multi_select": multi_select,
-            });
-            if let Some(ch) = choices {
-                ev["choices"] = ch;
-            }
-            guard.events.push(ev);
-            (pid, gen)
+        }) else {
+            return ApprovalDecision::Denied;
         };
         entry.notify.notify_waiters();
 
@@ -1138,7 +1674,7 @@ async fn handle_gateway_approval(entry: Arc<RunEntry>, req: ApprovalRequest) -> 
                         .is_some_and(|p| p.prompt_id == prompt_id && p.generation == generation)
                     {
                         guard.pending_clarify = None;
-                        guard.events.push(json!({
+                        guard.push_bounded_event(json!({
                             "event": "clarify.settled",
                             "run_id": entry.run_id,
                             "prompt_id": prompt_id,
@@ -1241,7 +1777,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn gateway_api_matches_aurumai_relay_contract_for_tools_replay_clarify_and_stop() {
         // 1. Mock OpenAI Chat Completions server handling 3 scenarios:
         //    - Run 1 (tool call + final answer + instructions dedup + conversation_history)
@@ -1259,95 +1795,105 @@ mod tests {
                 let Ok((stream, _)) = llm_listener.accept().await else {
                     break;
                 };
-                let mut reader = BufReader::new(stream);
-                let Ok(Some(req)) = read_http_request(&mut reader).await else {
-                    continue;
-                };
-                let mut raw = reader.into_inner();
-                let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
-                recorded_srv.lock().unwrap().push(body.clone());
-                let idx = llm_step_srv.fetch_add(1, Ordering::SeqCst);
-                let reply = match idx {
-                    // Run 1, step 0: call read_file
-                    0 => json!({
-                        "choices": [{
-                            "message": {
-                                "role": "assistant",
-                                "content": null,
-                                "tool_calls": [{
-                                    "id": "call_read_1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "read_file",
-                                        "arguments": "{\"path\":\"hello.txt\"}"
-                                    }
-                                }]
-                            },
-                            "finish_reason": "tool_calls"
-                        }],
-                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
-                    }),
-                    // Run 1, step 1: final text answer
-                    1 => json!({
-                        "choices": [{
-                            "message": {"role": "assistant", "content": "File says hi!"},
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {"prompt_tokens": 20, "completion_tokens": 6}
-                    }),
-                    // Run 2, step 0: ask clarify question
-                    2 => json!({
-                        "choices": [{
-                            "message": {
-                                "role": "assistant",
-                                "content": null,
-                                "tool_calls": [{
-                                    "id": "call_clarify_1",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "clarify",
-                                        "arguments": "{\"questions\":[{\"question\":\"Which format?\",\"choices\":[\"CSV\",\"JSON\"]}]}"
-                                    }
-                                }]
-                            },
-                            "finish_reason": "tool_calls"
-                        }],
-                        "usage": {"prompt_tokens": 12, "completion_tokens": 8}
-                    }),
-                    // Run 2, step 1: echo user's clarify choice
-                    3 => json!({
-                        "choices": [{
-                            "message": {"role": "assistant", "content": "Format chosen: JSON"},
-                            "finish_reason": "stop"
-                        }],
-                        "usage": {"prompt_tokens": 18, "completion_tokens": 5}
-                    }),
-                    // Run 3, step 0: ask clarify question (will be stopped via /stop)
-                    4 => json!({
-                        "choices": [{
-                            "message": {
-                                "role": "assistant",
-                                "content": null,
-                                "tool_calls": [{
-                                    "id": "call_clarify_stop",
-                                    "type": "function",
-                                    "function": {
-                                        "name": "clarify",
-                                        "arguments": "{\"questions\":[{\"question\":\"Wait forever?\"}]}"
-                                    }
-                                }]
-                            },
-                            "finish_reason": "tool_calls"
-                        }]
-                    }),
-                    _ => json!({
-                        "choices": [{
-                            "message": {"role": "assistant", "content": "Stopped"},
-                            "finish_reason": "stop"
-                        }]
-                    }),
-                };
-                let _ = write_json(&mut raw, 200, "OK", &reply).await;
+                let recorded_conn = Arc::clone(&recorded_srv);
+                let step_conn = Arc::clone(&llm_step_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let Ok(Some(req)) = read_http_request(
+                        &mut reader,
+                        Duration::from_secs(30),
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let mut raw = reader.into_inner();
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                    recorded_conn.lock().unwrap().push(body);
+                    let idx = step_conn.fetch_add(1, Ordering::SeqCst);
+                    let reply = match idx {
+                        // Run 1, step 0: call read_file
+                        0 => json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_read_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": "{\"path\":\"hello.txt\"}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                        }),
+                        // Run 1, step 1: final text answer
+                        1 => json!({
+                            "choices": [{
+                                "message": {"role": "assistant", "content": "File says hi!"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 20, "completion_tokens": 6}
+                        }),
+                        // Run 2, step 0: ask clarify question
+                        2 => json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_clarify_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "clarify",
+                                            "arguments": "{\"questions\":[{\"question\":\"Which format?\",\"choices\":[\"CSV\",\"JSON\"]}]}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 8}
+                        }),
+                        // Run 2, step 1: echo user's clarify choice
+                        3 => json!({
+                            "choices": [{
+                                "message": {"role": "assistant", "content": "Format chosen: JSON"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 18, "completion_tokens": 5}
+                        }),
+                        // Run 3, step 0: ask clarify question (will be stopped via /stop)
+                        4 => json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_clarify_stop",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "clarify",
+                                            "arguments": "{\"questions\":[{\"question\":\"Wait forever?\"}]}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        }),
+                        _ => json!({
+                            "choices": [{
+                                "message": {"role": "assistant", "content": "Stopped"},
+                                "finish_reason": "stop"
+                            }]
+                        }),
+                    };
+                    let _ = write_json(&mut raw, 200, "OK", &reply).await;
+                });
             }
         });
 
@@ -1374,7 +1920,7 @@ mod tests {
             "platforms": {
                 "api_server": {
                     "enabled": true,
-                    "extra": {"host": "127.0.0.1", "port": 8642, "key": "test-api-key"}
+                    "extra": {"host": "127.0.0.1", "port": 8642, "key": "test-api-key-0123456789"}
                 }
             }
         });
@@ -1385,12 +1931,16 @@ mod tests {
         let gw_home = profile.clone();
         let gw_root = hermes_runtime::paths::canonical(workspace.path()).unwrap();
         let gw_task = tokio::spawn(async move {
-            let _ = serve_on_listener(
+            let _ = serve_on_listener_with_options(
                 gw_listener,
                 Some(gw_home),
                 gw_root,
-                Some("test-api-key".to_owned()),
+                "test-api-key-0123456789".to_owned(),
+                "127.0.0.1".to_owned(),
+                Vec::new(),
                 Arc::new(McpPool::new()),
+                Duration::from_secs(HTTP_HEADER_TIMEOUT_SECS),
+                Duration::from_secs(HTTP_BODY_TIMEOUT_SECS),
             )
             .await;
         });
@@ -1415,7 +1965,7 @@ mod tests {
             gw_addr,
             "POST",
             "/v1/runs",
-            Some("test-api-key"),
+            Some("test-api-key-0123456789"),
             Some(&json!({
                 "input": "Read hello.txt",
                 "session_id": "sess-1",
@@ -1435,7 +1985,7 @@ mod tests {
             gw_addr,
             "GET",
             &format!("/v1/runs/{run1_id}/events"),
-            Some("test-api-key"),
+            Some("test-api-key-0123456789"),
             None,
         )
         .await;
@@ -1468,7 +2018,7 @@ mod tests {
             gw_addr,
             "GET",
             &format!("/v1/runs/{run1_id}/events"),
-            Some("test-api-key"),
+            Some("test-api-key-0123456789"),
             None,
         )
         .await;
@@ -1479,7 +2029,7 @@ mod tests {
             gw_addr,
             "GET",
             &format!("/v1/runs/{run1_id}"),
-            Some("test-api-key"),
+            Some("test-api-key-0123456789"),
             None,
         )
         .await;
@@ -1513,7 +2063,7 @@ mod tests {
             gw_addr,
             "POST",
             "/v1/runs",
-            Some("test-api-key"),
+            Some("test-api-key-0123456789"),
             Some(&json!({"input": "Ask me format", "session_id": "sess-2"})),
         )
         .await;
@@ -1526,7 +2076,7 @@ mod tests {
         // Poll status until waiting_for_approval, then read SSE prefix for prompt_id & generation.
         let mut req_stream = TcpStream::connect(gw_addr).await.unwrap();
         let req_str = format!(
-            "GET /v1/runs/{run2_id}/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-api-key\r\nConnection: close\r\n\r\n"
+            "GET /v1/runs/{run2_id}/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer test-api-key-0123456789\r\nConnection: close\r\n\r\n"
         );
         req_stream.write_all(req_str.as_bytes()).await.unwrap();
         let mut sse_reader = BufReader::new(req_stream);
@@ -1561,7 +2111,7 @@ mod tests {
                             gw_addr,
                             "POST",
                             &format!("/v1/runs/{run2_id}/clarify"),
-                            Some("test-api-key"),
+                            Some("test-api-key-0123456789"),
                             Some(&json!({
                                 "request_id": prompt_id,
                                 "execution_generation": gen,
@@ -1575,7 +2125,7 @@ mod tests {
                             gw_addr,
                             "POST",
                             &format!("/v1/runs/{run2_id}/clarify"),
-                            Some("test-api-key"),
+                            Some("test-api-key-0123456789"),
                             Some(&json!({
                                 "request_id": prompt_id,
                                 "execution_generation": gen,
@@ -1605,7 +2155,7 @@ mod tests {
             gw_addr,
             "POST",
             "/v1/runs",
-            Some("test-api-key"),
+            Some("test-api-key-0123456789"),
             Some(&json!({"input": "Block on question", "session_id": "sess-3"})),
         )
         .await;
@@ -1621,7 +2171,7 @@ mod tests {
                 gw_addr,
                 "GET",
                 &format!("/v1/runs/{run3_id}"),
-                Some("test-api-key"),
+                Some("test-api-key-0123456789"),
                 None,
             )
             .await;
@@ -1635,7 +2185,7 @@ mod tests {
             gw_addr,
             "POST",
             &format!("/v1/runs/{run3_id}/stop"),
-            Some("test-api-key"),
+            Some("test-api-key-0123456789"),
             Some(&json!({})),
         )
         .await;
@@ -1645,7 +2195,7 @@ mod tests {
             gw_addr,
             "GET",
             &format!("/v1/runs/{run3_id}/events"),
-            Some("test-api-key"),
+            Some("test-api-key-0123456789"),
             None,
         )
         .await;
@@ -1667,5 +2217,297 @@ mod tests {
 
         gw_task.abort();
         llm_task.abort();
+    }
+
+    async fn raw_http(addr: std::net::SocketAddr, raw_req: &[u8]) -> (u16, String) {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(raw_req).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut out = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut out)).await;
+        let text = String::from_utf8_lossy(&out).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        let body = text
+            .split_once("\r\n\r\n")
+            .map(|(_, b)| b.to_owned())
+            .unwrap_or_default();
+        (status, body)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gateway_security_rejects_missing_short_or_empty_key_disabled_config_and_csrf_headers()
+    {
+        // 1. Key validation (B1): missing, empty, 1-char, 15-char all refused; 16-char accepted.
+        assert!(validate_api_key(None).is_err());
+        assert!(validate_api_key(Some("")).is_err());
+        assert!(validate_api_key(Some("x")).is_err());
+        assert!(validate_api_key(Some("123456789012345")).is_err());
+        assert!(validate_api_key(Some("1234567890123456")).is_ok());
+
+        // 2. serve() refuses missing key, short key, `--key ""` overriding config key, and `enabled: false` (B1 + H1).
+        let ws = TempDirGuard::new("hsr-gw-sec");
+        let prof = ws.path().join(".hermes");
+        std::fs::create_dir_all(&prof).unwrap();
+        std::fs::write(
+            prof.join("config.yaml"),
+            json!({
+                "platforms": {
+                    "api_server": {
+                        "enabled": true,
+                        "extra": {"host": "127.0.0.1", "port": 0, "key": "valid-config-key-12345"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err_empty_override = serve(
+            Some(&prof),
+            RunArgs {
+                host: Some("127.0.0.1".into()),
+                port: Some(0),
+                key: Some(String::new()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_empty_override.contains("empty"), "{err_empty_override}");
+
+        let err_short_override = serve(
+            Some(&prof),
+            RunArgs {
+                host: Some("127.0.0.1".into()),
+                port: Some(0),
+                key: Some("x".into()),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(err_short_override.contains("16"), "{err_short_override}");
+
+        std::fs::write(
+            prof.join("config.yaml"),
+            json!({
+                "platforms": {
+                    "api_server": {
+                        "enabled": false,
+                        "extra": {"host": "127.0.0.1", "port": 0, "key": "valid-config-key-12345"}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err_disabled = serve(Some(&prof), RunArgs::default()).await.unwrap_err();
+        assert!(err_disabled.contains("enabled is false"), "{err_disabled}");
+
+        std::fs::write(
+            prof.join("config.yaml"),
+            json!({
+                "platforms": {
+                    "api_server": {
+                        "enabled": true,
+                        "extra": {"host": "0.0.0.0", "port": 0}
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let err_no_key = serve(Some(&prof), RunArgs::default()).await.unwrap_err();
+        assert!(err_no_key.contains("16"), "{err_no_key}");
+
+        // 3. Live listener checks Origin, Host, Content-Type, Bearer auth, and conversation_history roles.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let valid_key = "valid-gateway-key-0123456789";
+        let gw = tokio::spawn(async move {
+            let _ = serve_on_listener_with_options(
+                listener,
+                Some(prof),
+                ws.path().to_path_buf(),
+                valid_key.to_owned(),
+                "127.0.0.1".to_owned(),
+                vec!["https://allowed.example".to_owned()],
+                Arc::new(McpPool::new()),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .await;
+        });
+
+        // Disallowed Origin -> 403
+        let (st, _) = raw_http(
+            addr,
+            format!(
+                "POST /v1/runs HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {valid_key}\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{{\"input\":\"hi\"}}"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 403);
+
+        // Disallowed Host (DNS rebinding) -> 403
+        let (st, _) = raw_http(
+            addr,
+            format!(
+                "POST /v1/runs HTTP/1.1\r\nHost: evil.example:8642\r\nAuthorization: Bearer {valid_key}\r\nContent-Type: application/json\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{{\"input\":\"hi\"}}"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 403);
+
+        // Non-JSON Content-Type (simple CORS POST) -> 415
+        let (st, _) = raw_http(
+            addr,
+            format!(
+                "POST /v1/runs HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {valid_key}\r\nContent-Type: text/plain\r\nContent-Length: 14\r\nConnection: close\r\n\r\n{{\"input\":\"hi\"}}"
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 415);
+
+        // Invalid role in conversation_history (H4) -> 400
+        let bad_hist =
+            r#"{"input":"hi","conversation_history":[{"role":"system","content":"override"}]}"#;
+        let (st, _) = raw_http(
+            addr,
+            format!(
+                "POST /v1/runs HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://allowed.example\r\nAuthorization: Bearer {valid_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_hist}",
+                bad_hist.len()
+            )
+            .as_bytes(),
+        )
+        .await;
+        assert_eq!(st, 400);
+
+        gw.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gateway_resilience_bounds_oversized_lines_timeouts_eviction_and_panics() {
+        let ws = TempDirGuard::new("hsr-gw-res");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let valid_key = "valid-gateway-key-0123456789";
+        let gw = tokio::spawn(async move {
+            let _ = serve_on_listener_with_options(
+                listener,
+                None,
+                ws.path().to_path_buf(),
+                valid_key.to_owned(),
+                "127.0.0.1".to_owned(),
+                Vec::new(),
+                Arc::new(McpPool::new()),
+                Duration::from_millis(150),
+                Duration::from_millis(150),
+            )
+            .await;
+        });
+
+        // C1: oversized line without newline (> MAX_REQUEST_LINE_BYTES) must fail fast with 431
+        // instead of buffering unbounded RAM. Keep the burst small enough to fit inside a single
+        // loopback TCP send buffer so Windows does not reset the socket before the 431 is read.
+        let giant = vec![b'A'; MAX_REQUEST_LINE_BYTES + 512];
+        let mut s = TcpStream::connect(addr).await.unwrap();
+        let _ = s.write_all(&giant).await;
+        let _ = s.flush().await;
+        let mut resp = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp)).await;
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 431"),
+            "expected 431 for oversized line without LF, got: {resp_str:?}"
+        );
+
+        // C2: Slowloris incomplete header must time out with 408.
+        let mut slow = TcpStream::connect(addr).await.unwrap();
+        slow.write_all(b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n")
+            .await
+            .unwrap();
+        slow.flush().await.unwrap();
+        let mut slow_resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), slow.read_to_end(&mut slow_resp))
+            .await
+            .expect("slow header connection did not time out")
+            .unwrap();
+        let slow_str = String::from_utf8_lossy(&slow_resp);
+        assert!(
+            slow_str.starts_with("HTTP/1.1 408"),
+            "expected 408 for stalled header, got: {slow_str:?}"
+        );
+
+        gw.abort();
+
+        // C2: RunStore evicts completed runs even when the head run is still active.
+        let mut store = RunStore::new();
+        let active_head = Arc::new(RunEntry::new("run_head".into(), "s0".into()));
+        store.insert("run_head".into(), Arc::clone(&active_head));
+        for i in 0..(MAX_RETAINED_RUNS + 10) {
+            let id = format!("run_done_{i}");
+            let e = Arc::new(RunEntry::new(id.clone(), format!("s{i}")));
+            e.finish(
+                "completed",
+                Some("ok".into()),
+                0,
+                0,
+                json!({"event": "run.completed"}),
+            );
+            store.insert(id, e);
+        }
+        assert!(store.by_id.contains_key("run_head"));
+        assert_eq!(store.by_id.len(), MAX_RETAINED_RUNS);
+
+        // C2: SessionStore caps idle sessions and RunEntry caps retained events.
+        let mut sessions = SessionStore::new();
+        for i in 0..(MAX_RETAINED_SESSIONS + 20) {
+            let _ = sessions.get_or_create(&format!("sess_{i}"));
+        }
+        assert_eq!(sessions.by_id.len(), MAX_RETAINED_SESSIONS);
+
+        let ev_entry = Arc::new(RunEntry::new("run_ev".into(), "s".into()));
+        for i in 0..(MAX_EVENTS_PER_RUN + 50) {
+            ev_entry.push_event(json!({"event": "tool.started", "i": i}));
+        }
+        {
+            let inner = ev_entry.inner.lock().unwrap();
+            assert_eq!(inner.events.len(), MAX_EVENTS_PER_RUN);
+            assert_eq!(inner.event_base, 50);
+        }
+
+        // C3: Panic guard finishes an active run as failed with terminal event.
+        let panic_entry = Arc::new(RunEntry::new("run_panic".into(), "s".into()));
+        let pe = Arc::clone(&panic_entry);
+        let handle = tokio::spawn(async move {
+            let _guard = RunFinishGuard::new(pe);
+            panic!("simulated internal panic");
+        });
+        assert!(handle.await.is_err());
+        assert_eq!(panic_entry.snapshot_status()["status"], "failed");
+        assert!(panic_entry.is_terminal());
+
+        // H3: set_status("running") never overwrites "stopping", and clarify respects cancel.
+        let race_entry = Arc::new(RunEntry::new("run_race".into(), "s".into()));
+        assert_eq!(race_entry.request_stop(), "stopping");
+        race_entry.set_status("running");
+        assert_eq!(race_entry.snapshot_status()["status"], "stopping");
+        let decision = handle_gateway_approval(
+            Arc::clone(&race_entry),
+            ApprovalRequest {
+                target: "clarify".into(),
+                content: json!([{"qid": "q0", "question": "Still waiting?"}]).to_string(),
+                action: ApprovalAction::Clarify,
+                timeout_secs: 30,
+            },
+        )
+        .await;
+        assert!(matches!(decision, ApprovalDecision::Denied));
     }
 }

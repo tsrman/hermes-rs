@@ -796,9 +796,10 @@ pub(crate) async fn sandbox_http_request(
             }));
         };
 
-        // Pin the DNS resolution verified above so a rebinding DNS server cannot redirect
-        // reqwest's dial to a private or cloud-metadata address on a second lookup (C3).
+        // Pin the DNS resolution verified above AND disable environment HTTP(S)_PROXY (C4) so
+        // neither a rebinding DNS server nor a system proxy can bypass SSRF/DNS-pinning checks.
         let mut client_builder = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(req_timeout)
             .user_agent("hermes-rs-sandbox/1.0");
@@ -2245,5 +2246,90 @@ mod tests {
 
         server_a.abort();
         server_b.abort();
+    }
+
+    #[tokio::test]
+    async fn sandbox_http_request_ignores_env_proxy_and_pins_dns() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let target_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = target_listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\ndirect",
+                    )
+                    .await;
+            }
+        });
+
+        // Trap proxy: if `sandbox_http_request` honored HTTP_PROXY, this would intercept the request.
+        let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_listener.local_addr().unwrap();
+        let proxy_hit = Arc::new(AtomicBool::new(false));
+        let proxy_hit_srv = Arc::clone(&proxy_hit);
+        let proxy_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = proxy_listener.accept().await {
+                proxy_hit_srv.store(true, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let _ = s
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nproxied",
+                    )
+                    .await;
+            }
+        });
+
+        let prev_http = std::env::var_os("HTTP_PROXY");
+        let prev_lower = std::env::var_os("http_proxy");
+        let prev_no = std::env::var_os("NO_PROXY");
+        let proxy_url = format!("http://{proxy_addr}");
+        std::env::set_var("HTTP_PROXY", &proxy_url);
+        std::env::set_var("http_proxy", &proxy_url);
+        std::env::remove_var("NO_PROXY");
+
+        let priv_web = crate::web_tools::WebSettings {
+            allow_private_urls: true,
+            ..Default::default()
+        };
+        let res = sandbox_http_request(
+            &json!({
+                "url": format!("http://{target_addr}/ping"),
+                "method": "GET",
+            }),
+            Some(&priv_web),
+            Instant::now() + Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+
+        match prev_http {
+            Some(v) => std::env::set_var("HTTP_PROXY", v),
+            None => std::env::remove_var("HTTP_PROXY"),
+        }
+        match prev_lower {
+            Some(v) => std::env::set_var("http_proxy", v),
+            None => std::env::remove_var("http_proxy"),
+        }
+        match prev_no {
+            Some(v) => std::env::set_var("NO_PROXY", v),
+            None => std::env::remove_var("NO_PROXY"),
+        }
+
+        assert_eq!(res["status"], 200, "{res}");
+        assert_eq!(res["body_b64"], "ZGlyZWN0", "{res}");
+        assert!(
+            !proxy_hit.load(Ordering::SeqCst),
+            "sandbox_http_request must ignore HTTP_PROXY so DNS pinning cannot be bypassed"
+        );
+
+        target_srv.abort();
+        proxy_srv.abort();
     }
 }
