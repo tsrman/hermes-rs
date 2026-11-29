@@ -476,7 +476,11 @@ const MARKER_SLACK: usize = 8192;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Arguments {
+    #[serde(default)]
     command: String,
+    #[serde(default)]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    argv: Option<Vec<String>>,
     workdir: Option<String>,
     timeout: Option<u32>,
     background: Option<bool>,
@@ -1480,12 +1484,39 @@ mod windows_shell {
         } = ctx;
         let args: Arguments = serde_json::from_str(arguments)
             .map_err(|_| "terminal expects a command and optional workdir and timeout")?;
-        if args.command.trim().is_empty()
-            || args.command.len() > 16 * 1024
-            || args.command.contains('\0')
-        {
-            return Err("The command must be nonempty and no larger than 16 KiB".into());
-        }
+        // C6: When `argv` is supplied (embedded Python `subprocess` with `shell=False`), derive
+        // the approval display string directly from `argv` on the Rust side so it cannot diverge
+        // from the executed process, and spawn directly without `cmd.exe`.
+        let effective_command = if let Some(ref argv) = args.argv {
+            if argv.is_empty() || argv[0].trim().is_empty() {
+                return Err("argv must be a non-empty list with a non-empty program name".into());
+            }
+            let total_len: usize = argv.iter().map(|s| s.len() + 1).sum();
+            if total_len > 16 * 1024 || argv.iter().any(|s| s.contains('\0')) {
+                return Err("The command must be nonempty and no larger than 16 KiB".into());
+            }
+            argv.iter()
+                .map(|a| {
+                    if a.is_empty()
+                        || a.bytes()
+                            .any(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\\'))
+                    {
+                        format!("{a:?}")
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        } else {
+            if args.command.trim().is_empty()
+                || args.command.len() > 16 * 1024
+                || args.command.contains('\0')
+            {
+                return Err("The command must be nonempty and no larger than 16 KiB".into());
+            }
+            args.command.clone()
+        };
         if args.background == Some(true) {
             return Err(
                 "Background processes need process_manage, which this session does not offer"
@@ -1535,7 +1566,7 @@ mod windows_shell {
         let decision = request_approval(
             ApprovalRequest {
                 target: target.to_owned(),
-                content: args.command.clone(),
+                content: effective_command.clone(),
                 action: ApprovalAction::RunCommand,
                 timeout_secs: approval_timeout,
             },
@@ -1560,7 +1591,8 @@ mod windows_shell {
         }
 
         run(
-            &args.command,
+            &effective_command,
+            args.argv.as_deref(),
             &verified_after,
             Duration::from_secs(u64::from(seconds)),
             settings,
@@ -1615,20 +1647,30 @@ mod windows_shell {
 
     async fn run(
         command: &str,
+        argv: Option<&[String]>,
         directory: &Path,
         duration: Duration,
         settings: &TerminalSettings,
         live_output: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> Result<Value, String> {
-        let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
         let job = JobObject::create().map_err(|e| format!("Failed creating job object: {e}"))?;
 
-        let mut cmd = Command::new(comspec);
-        // Use `raw_arg` with `/S` so `cmd.exe` strips only the outer quotes and passes inner
-        // quotes verbatim (standard `args()` applies MSVC `\"` escaping, which `cmd.exe` does
-        // not unescape).
-        cmd.raw_arg(format!("/D /S /C \"{command}\""))
-            .current_dir(directory)
+        let mut cmd = if let Some(argv) = argv {
+            // Direct CreateProcessW invocation (C6): avoids `cmd.exe` `%VAR%` expansion and
+            // preserves MSVC trailing-backslash/quote argument boundaries byte-for-byte.
+            let mut c = Command::new(&argv[0]);
+            c.args(&argv[1..]);
+            c
+        } else {
+            let comspec = std::env::var_os("COMSPEC").unwrap_or_else(|| "cmd.exe".into());
+            let mut c = Command::new(comspec);
+            // Use `raw_arg` with `/S` so `cmd.exe` strips only the outer quotes and passes inner
+            // quotes verbatim (standard `args()` applies MSVC `\"` escaping, which `cmd.exe` does
+            // not unescape).
+            c.raw_arg(format!("/D /S /C \"{command}\""));
+            c
+        };
+        cmd.current_dir(directory)
             .env_clear()
             .envs(settings.environment())
             .stdin(Stdio::null())
@@ -1751,6 +1793,31 @@ mod windows_tests {
             &mut approve,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn direct_argv_preserves_percent_vars_and_trailing_backslashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let res = run_win(
+            dir.path(),
+            json!({
+                "command": "ignored-spoof",
+                "argv": [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-Command",
+                    "Write-Output ($args -join '|')",
+                    "a%OS%b",
+                    "a%%OS%%b",
+                    "C:\\a b\\"
+                ]
+            }),
+            ApprovalDecision::Approved,
+        )
+        .await;
+        assert_eq!(res["exit_code"], 0, "{res}");
+        let out = res["output"].as_str().unwrap_or("").trim();
+        assert_eq!(out, "a%OS%b|a%%OS%%b|C:\\a b\\", "{res}");
     }
 
     #[tokio::test]

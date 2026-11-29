@@ -251,18 +251,24 @@ pub struct ChatSettings {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiServerSettings {
     pub enabled: bool,
+    /// `Some(false)` when `platforms.api_server.enabled` was explicitly disabled in `config.yaml`.
+    pub enabled_explicit: Option<bool>,
     pub host: String,
     pub port: u16,
     pub key: Option<String>,
+    /// Allowed browser `Origin` headers (empty = reject all cross-origin requests).
+    pub cors_origins: Vec<String>,
 }
 
 impl Default for ApiServerSettings {
     fn default() -> Self {
         Self {
             enabled: false,
+            enabled_explicit: None,
             host: "127.0.0.1".to_owned(),
             port: 8642,
             key: None,
+            cors_origins: Vec::new(),
         }
     }
 }
@@ -328,15 +334,55 @@ impl ApiServerSettings {
                     .filter(|s| !s.trim().is_empty())
                     .cloned()
             });
-        let enabled = truthy(
-            section.get("enabled").unwrap_or(&serde_yaml::Value::Null),
-            false,
-        );
+        let enabled_val = section.get("enabled").filter(|v| !v.is_null());
+        let enabled_explicit = enabled_val.map(|v| truthy(v, false));
+        let enabled = enabled_explicit.unwrap_or(false);
+        let mut cors_origins = Vec::new();
+        let raw_origins = extra
+            .get("cors_origins")
+            .or_else(|| section.get("cors_origins"));
+        match raw_origins {
+            Some(serde_yaml::Value::Sequence(items)) => {
+                for item in items {
+                    if let Some(s) = item.as_str() {
+                        let expanded = expand_env(s, secrets);
+                        let trimmed = expanded.trim();
+                        if !trimmed.is_empty() {
+                            cors_origins.push(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+            Some(serde_yaml::Value::String(s)) => {
+                for part in expand_env(s, secrets).split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        cors_origins.push(trimmed.to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+        if cors_origins.is_empty() {
+            if let Some(env_val) = std::env::var("API_SERVER_CORS_ORIGINS")
+                .ok()
+                .or_else(|| secrets.get("API_SERVER_CORS_ORIGINS").cloned())
+            {
+                for part in env_val.split(',') {
+                    let trimmed = part.trim();
+                    if !trimmed.is_empty() {
+                        cors_origins.push(trimmed.to_owned());
+                    }
+                }
+            }
+        }
         Self {
             enabled,
+            enabled_explicit,
             host,
             port,
             key,
+            cors_origins,
         }
     }
 }

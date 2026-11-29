@@ -74,7 +74,7 @@ class GatewayCliTest(unittest.TestCase):
 
     def test_hsr_gateway_run_serves_runs_api_and_sse_stream(self):
         gw_port = _free_port()
-        api_key = "compat-gateway-secret"
+        api_key = "compat-gateway-secret-0123456789"
         config = {
             "model": {
                 "provider": "custom",
