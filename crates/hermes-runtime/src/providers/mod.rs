@@ -20,9 +20,80 @@ pub enum ProviderError {
     IncompleteStream,
     /// The request exceeds the model's context window.
     ContextOverflow,
+    /// The provider answered with an error object instead of a completion.
+    Upstream {
+        /// What it said, with credential shapes masked and the length bounded.
+        message: String,
+        /// The fault is the provider's or the account's: another route may answer.
+        fallback: bool,
+        /// The request itself was refused, and would be again.
+        rejected: bool,
+    },
 }
 
+const MAX_UPSTREAM_MESSAGE: usize = 500;
+
 impl ProviderError {
+    /// The error an event or a response body carries in `error`, if it carries one.
+    pub(super) fn from_payload(payload: &serde_json::Value) -> Option<Self> {
+        use serde_json::Value;
+        let error = payload.get("error")?;
+        match error {
+            Value::String(text) if !text.is_empty() => Some(Self::upstream(error)),
+            Value::Object(fields) if !fields.is_empty() => Some(Self::upstream(error)),
+            _ => None,
+        }
+    }
+
+    /// `error` is the error object itself, or its text.
+    pub(super) fn upstream(error: &serde_json::Value) -> Self {
+        use serde_json::Value;
+        let body = serde_json::json!({"error": error}).to_string();
+        if openai::context_overflow_body(body.as_bytes()) {
+            return Self::ContextOverflow;
+        }
+        let text = error
+            .as_str()
+            .or_else(|| error.get("message").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|text| !text.is_empty());
+        let field = |key: &str| error.get(key).and_then(Value::as_str).unwrap_or("");
+        let status = ["code", "status"]
+            .iter()
+            .find_map(|key| match error.get(*key) {
+                Some(Value::Number(code)) => code.as_u64(),
+                Some(Value::String(code)) => code.parse().ok(),
+                _ => None,
+            });
+        let labels = format!("{} {}", field("type"), field("code")).to_ascii_lowercase();
+        let labelled = |names: &[&str]| names.iter().any(|name| labels.contains(name));
+        let rejected = match status {
+            Some(code) => matches!(code, 400 | 413 | 422),
+            None => labelled(&["invalid_request"]) && !labelled(&["quota", "rate_limit"]),
+        };
+        let fallback = !rejected
+            && (status.is_some_and(|code| matches!(code, 401..=404 | 429 | 500..=599))
+                || labelled(&[
+                    "api_error",
+                    "overloaded",
+                    "quota",
+                    "rate_limit",
+                    "server_error",
+                    "upstream_error",
+                ]));
+        // Masked before it is cut: a key cut in half would no longer look like one.
+        let message = crate::redact::redact_sensitive_text(match text {
+            Some(text) => text,
+            None if labels.trim().is_empty() => "unspecified error",
+            None => labels.trim(),
+        });
+        Self::Upstream {
+            message: message.chars().take(MAX_UPSTREAM_MESSAGE).collect(),
+            fallback,
+            rejected,
+        }
+    }
+
     pub(crate) fn allows_fallback(&self) -> bool {
         match self {
             Self::Http(error) => {
@@ -30,6 +101,7 @@ impl ProviderError {
             }
             Self::HttpStatus(status) => matches!(status, 401..=404 | 429 | 500..=599),
             Self::IncompleteStream | Self::InvalidSse(SseError::IncompleteEvent) => true,
+            Self::Upstream { fallback, .. } => *fallback,
             _ => false,
         }
     }
@@ -204,5 +276,63 @@ impl From<ResponsesProvider> for Provider {
 impl From<BedrockProvider> for Provider {
     fn from(provider: BedrockProvider) -> Self {
         Self::Bedrock(provider)
+    }
+}
+
+#[cfg(test)]
+mod upstream_tests {
+    use super::ProviderError;
+    use serde_json::json;
+
+    #[test]
+    fn error_objects_are_sorted_by_who_is_at_fault() {
+        // (error, whether another route may answer, whether the request itself was refused)
+        for (error, fallback, rejected) in [
+            (
+                json!({"type": "upstream_error", "message": "m"}),
+                true,
+                false,
+            ),
+            (json!({"code": 402, "message": "m"}), true, false),
+            (json!({"code": "429", "message": "m"}), true, false),
+            (
+                json!({"code": 400, "type": "upstream_error", "message": "m"}),
+                false,
+                true,
+            ),
+            (
+                json!({"type": "invalid_request_error", "message": "m"}),
+                false,
+                true,
+            ),
+            (
+                json!({"type": "invalid_request_error", "code": "insufficient_quota"}),
+                true,
+                false,
+            ),
+            (
+                json!({"type": "overloaded_error", "message": "m"}),
+                true,
+                false,
+            ),
+            (json!("plain text"), false, false),
+        ] {
+            let parsed = ProviderError::from_payload(&json!({"error": error.clone()}));
+            let Some(parsed @ ProviderError::Upstream { rejected: got, .. }) = parsed else {
+                panic!("{error}: {parsed:?}");
+            };
+            assert_eq!(
+                (parsed.allows_fallback(), got),
+                (fallback, rejected),
+                "{error}"
+            );
+        }
+        for nothing in [json!(null), json!({}), json!(""), json!(false)] {
+            assert!(ProviderError::from_payload(&json!({"error": nothing})).is_none());
+        }
+        assert!(matches!(
+            ProviderError::from_payload(&json!({"error": {"code": "context_length_exceeded"}})),
+            Some(ProviderError::ContextOverflow)
+        ));
     }
 }

@@ -120,10 +120,11 @@ jobs:
           ldd "target/$TARGET/release/hsr-gui"
           mkdir -p "$RUNNER_TEMP/dist" "$RUNNER_TEMP/stage"
           cp "target/$TARGET/release/hsr-gui" "$RUNNER_TEMP/stage/hsr-gui"
+          cp LICENSE "$RUNNER_TEMP/stage/LICENSE"
           version="${GITHUB_REF_NAME#gui-v}"
           if [[ -z "$version" || "$version" == "$GITHUB_REF_NAME" ]]; then version="0.1.0"; fi
           archive="hsr-gui-$version-$TARGET.tar.gz"
-          tar -czf "$RUNNER_TEMP/dist/$archive" -C "$RUNNER_TEMP/stage" hsr-gui
+          tar -czf "$RUNNER_TEMP/dist/$archive" -C "$RUNNER_TEMP/stage" hsr-gui LICENSE
           (cd "$RUNNER_TEMP/dist" && sha256sum "$archive" > "$archive.sha256")
       - name: Build and package (Windows MSVC)
         if: runner.os == 'Windows'
@@ -141,7 +142,7 @@ jobs:
           & .github/scripts/sign-windows.ps1 "$env:RUNNER_TEMP/stage/hsr-gui.exe"
           $version = if ($env:GITHUB_REF_NAME -like 'gui-v*') { $env:GITHUB_REF_NAME.Substring(5) } else { '0.1.0' }
           $archive = "hsr-gui-$version-$env:TARGET.zip"
-          Compress-Archive -Path "$env:RUNNER_TEMP/stage/hsr-gui.exe" -DestinationPath "$env:RUNNER_TEMP/dist/$archive" -Force
+          Compress-Archive -Path "$env:RUNNER_TEMP/stage/hsr-gui.exe", "LICENSE" -DestinationPath "$env:RUNNER_TEMP/dist/$archive" -Force
           $hash = (Get-FileHash "$env:RUNNER_TEMP/dist/$archive" -Algorithm SHA256).Hash.ToLower()
           "$hash  $archive" | Out-File -Encoding ascii "$env:RUNNER_TEMP/dist/$archive.sha256"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -186,10 +187,11 @@ jobs:
           ldd "target/$TARGET/release/hsr-gui"
           mkdir -p "$RUNNER_TEMP/dist" "$RUNNER_TEMP/stage"
           cp "target/$TARGET/release/hsr-gui" "$RUNNER_TEMP/stage/hsr-gui"
+          cp LICENSE "$RUNNER_TEMP/stage/LICENSE"
           version="${GITHUB_REF_NAME#gui-v}"
           if [[ -z "$version" || "$version" == "$GITHUB_REF_NAME" ]]; then version="0.1.0"; fi
           archive="hsr-gui-$version-$TARGET.tar.gz"
-          tar -czf "$RUNNER_TEMP/dist/$archive" -C "$RUNNER_TEMP/stage" hsr-gui
+          tar -czf "$RUNNER_TEMP/dist/$archive" -C "$RUNNER_TEMP/stage" hsr-gui LICENSE
           (cd "$RUNNER_TEMP/dist" && sha256sum "$archive" > "$archive.sha256")
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

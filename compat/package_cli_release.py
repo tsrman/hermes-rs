@@ -28,6 +28,9 @@ def checksum(archive):
     return f"{digest}  {archive.name}\n"
 
 
+LICENSE = Path(__file__).resolve().parent.parent / "LICENSE"
+
+
 def archive_binary(binary, archive):
     if archive.suffix == ".zip":
         # Output paths and source mtimes are excluded from both archive formats.
@@ -36,6 +39,9 @@ def archive_binary(binary, archive):
         with zipfile.ZipFile(archive, "w") as package:
             with binary.open("rb") as source, package.open(info, "w") as target:
                 shutil.copyfileobj(source, target)
+            info = zipfile.ZipInfo("LICENSE")
+            info.compress_type = zipfile.ZIP_DEFLATED
+            package.writestr(info, LICENSE.read_bytes())
     else:
         entry = tarfile.TarInfo(binary.name)
         entry.size = binary.stat().st_size
@@ -43,6 +49,11 @@ def archive_binary(binary, archive):
         with archive.open("wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
             with binary.open("rb") as source, tarfile.open(fileobj=compressed, mode="w") as package:
                 package.addfile(entry, source)
+                entry = tarfile.TarInfo("LICENSE")
+                entry.size = LICENSE.stat().st_size
+                entry.mode = 0o644
+                with LICENSE.open("rb") as text:
+                    package.addfile(entry, text)
 
 
 def package(target, output):

@@ -33,13 +33,13 @@ def unpack(archive, destination):
         raise ValueError(f"checksum mismatch for {archive.name}")
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as contents:
-            if contents.namelist() != ["hsr.exe"]:
+            if contents.namelist() != ["hsr.exe", "LICENSE"]:
                 raise ValueError(f"unexpected archive contents in {archive.name}")
             contents.extract("hsr.exe", destination)
         return destination / "hsr.exe"
     with tarfile.open(archive, "r:gz") as contents:
         members = contents.getmembers()
-        if len(members) != 1 or members[0].name != "hsr" or not members[0].isfile():
+        if [m.name for m in members] != ["hsr", "LICENSE"] or not all(m.isfile() for m in members):
             raise ValueError(f"unexpected archive contents in {archive.name}")
         contents.extractall(destination, filter="data")
     return destination / "hsr"

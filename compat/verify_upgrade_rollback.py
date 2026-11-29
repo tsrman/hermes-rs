@@ -46,19 +46,20 @@ def unpack_verified(archive: Path, destination: Path) -> Path:
     destination.mkdir(parents=True, exist_ok=True)
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as contents:
-            names = contents.namelist()
+            # Releases up to v0.7.20 carry the binary alone.
+            names = [name for name in contents.namelist() if name != "LICENSE"]
             if len(names) != 1 or names[0] not in BIN_NAMES:
                 raise ValueError(f"unexpected archive contents in {archive.name}: {names}")
             contents.extract(names[0], destination)
             return destination / names[0]
 
     with tarfile.open(archive, "r:gz") as contents:
-        members = contents.getmembers()
+        members = [member for member in contents.getmembers() if member.name != "LICENSE"]
         if len(members) != 1 or members[0].name not in BIN_NAMES or not members[0].isfile():
             raise ValueError(
                 f"unexpected archive contents in {archive.name}: {[m.name for m in members]}"
             )
-        contents.extractall(destination, filter="data")
+        contents.extract(members[0], destination, filter="data")
         return destination / members[0].name
 
 

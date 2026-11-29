@@ -175,6 +175,9 @@ impl OpenAiProvider {
                 }
                 let event: Value =
                     serde_json::from_str(&data).map_err(|_| ProviderError::InvalidEvent)?;
+                if let Some(error) = ProviderError::from_payload(&event) {
+                    return Err(error);
+                }
                 if let Some(usage) = event.get("usage").filter(|usage| usage.is_object()) {
                     let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
                     completion.usage = Some(super::Usage {
@@ -265,6 +268,9 @@ fn parse_non_streaming_completion<F>(
 where
     F: FnMut(super::StreamDelta<'_>),
 {
+    if let Some(error) = ProviderError::from_payload(payload) {
+        return Err(error);
+    }
     let mut completion = Completion::default();
     if let Some(usage) = payload.get("usage").filter(|u| u.is_object()) {
         let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);

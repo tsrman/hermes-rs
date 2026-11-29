@@ -3641,6 +3641,13 @@ pub(crate) struct EmbeddedSubprocessKernel {
     pub(crate) cells: u64,
 }
 
+#[cfg(unix)]
+impl Drop for EmbeddedSubprocessKernel {
+    fn drop(&mut self) {
+        crate::execute_code::release_group(self.pgid);
+    }
+}
+
 impl EmbeddedSubprocessKernel {
     pub(crate) async fn spawn(
         exe: &Path,

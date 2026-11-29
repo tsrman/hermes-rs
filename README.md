@@ -215,3 +215,7 @@ HERMES_API_KEY=test target/debug/hsr chat --oneshot \
 - **Extensions & Python Integration**: [docs/extensions.md](docs/extensions.md) — Markdown skills, MCP servers, `execute_code`, and `--events-json` SDK usage.
 - **Windows Code Signing**: [docs/windows-code-signing.md](docs/windows-code-signing.md) — generating a self-signed Authenticode certificate on Linux, configuring GitHub Actions secrets, and installing the public `.cer` on Windows.
 - **Repository Guidelines**: [AGENTS.md](AGENTS.md) — build, style, testing, and security conventions.
+
+## License
+
+MIT, see [LICENSE](LICENSE). hermes-rs is a rewrite of [Hermes Agent](https://github.com/NousResearch/hermes-agent), © 2025 Nous Research, also under the MIT license.
