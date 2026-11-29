@@ -472,6 +472,8 @@ impl<'a> FileWorkspace<'a> {
             .iter()
             .any(|profile| path.starts_with(profile))
             || relative.components().any(protected_component)
+            || has_protected_subpath(relative)
+            || has_protected_subpath(path)
         {
             return Err(
                 "Path belongs to a protected profile, credential store or repository metadata"
@@ -1087,10 +1089,15 @@ fn dir_contains_protected_entry(
     let mut stack = vec![dir.to_path_buf()];
     let mut visited = 0usize;
     while let Some(cur) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in entries.flatten() {
+        // C4: fail closed if any subdirectory is unreadable (e.g. `os.chmod(dir, 0)` before
+        // `os.rename`) so hidden secrets cannot be moved out of a protected subpath.
+        let entries = std::fs::read_dir(&cur).map_err(|_| {
+            "Refusing to move or remove a directory with unreadable subdirectories".to_owned()
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|_| {
+                "Refusing to move or remove a directory with unreadable entries".to_owned()
+            })?;
             visited += 1;
             if visited > MAX_WALK_ENTRIES {
                 return Err(
@@ -1112,10 +1119,11 @@ fn dir_contains_protected_entry(
             {
                 return Ok(true);
             }
-            if let Ok(ft) = entry.file_type() {
-                if ft.is_dir() && !ft.is_symlink() {
-                    stack.push(path);
-                }
+            let ft = entry.file_type().map_err(|_| {
+                "Refusing to move or remove a directory with unreadable entries".to_owned()
+            })?;
+            if ft.is_dir() && !ft.is_symlink() {
+                stack.push(path);
             }
         }
     }
@@ -1171,10 +1179,15 @@ fn has_protected_subpath(path: &Path) -> bool {
                     | "hub"
                     | "pip"
                     | "sops"
+                    | "rclone"
                     | "aws"
                     | "docker"
                     | "kube"
             ))
+            || (a == ".docker" && b == "config.json")
+            || (a == ".claude" && b == ".credentials.json")
+            || (a == ".codex" && b == "auth.json")
+            || (a == ".m2" && b == "settings.xml")
             || (a == ".cargo" && matches!(b, "credentials" | "credentials.toml"))
             || (a == ".gem" && b == "credentials")
         {
@@ -1182,19 +1195,40 @@ fn has_protected_subpath(path: &Path) -> bool {
         }
     }
     for win in segs.windows(3) {
-        if win[0] == ".local" && win[1] == "share" && win[2] == "keyrings" {
+        // Linux keyrings + Windows Roaming credential stores (C5).
+        if (win[0] == ".local" && win[1] == "share" && win[2] == "keyrings")
+            || (win[0] == "appdata"
+                && win[1] == "roaming"
+                && matches!(win[2].as_str(), "gcloud" | "github cli" | "gnupg"))
+        {
             return true;
         }
     }
     false
 }
 
+/// Credential stores blocked for direct reads/renames inside the embedded Python sandbox (C5, H2,
+/// H3), kept separate from `protected_component` so normal `read_file`/`write_file` on project
+/// files (such as `.docker/Dockerfile` or redacted `.npmrc`/`.netrc`) keep working without false
+/// positives.
 fn protected_sandbox_credential_file(component: Component<'_>) -> bool {
     let raw = component.as_os_str().to_string_lossy().to_ascii_lowercase();
     let name = strip_ntfs_component_suffix(&raw);
     matches!(
         name,
-        ".git-credentials"
+        ".kube"
+            | ".gnupg"
+            | ".azure"
+            | ".boto"
+            | ".gcloud"
+            | ".password-store"
+            | ".pki"
+            | ".vault-token"
+            | ".terraform.d"
+            | ".s3cfg"
+            | ".bash_history"
+            | ".zsh_history"
+            | ".git-credentials"
             | ".netrc"
             | "_netrc"
             | ".pgpass"
@@ -1216,14 +1250,6 @@ fn protected_component(component: Component<'_>) -> bool {
                 | ".git"
                 | ".ssh"
                 | ".aws"
-                | ".kube"
-                | ".docker"
-                | ".gnupg"
-                | ".azure"
-                | ".boto"
-                | ".gcloud"
-                | ".password-store"
-                | ".pki"
                 | ".hermes"
                 | ".hsr"
                 | "vault"
@@ -1284,6 +1310,36 @@ where
     };
     if let Some(policy) = effective {
         match policy.decide(&request) {
+            crate::approval_policy::Verdict::Allow => return ApprovalDecision::Approved,
+            crate::approval_policy::Verdict::Deny => return ApprovalDecision::Denied,
+            crate::approval_policy::Verdict::Ask => {}
+        }
+    }
+    tokio::time::timeout(
+        Duration::from_secs(u64::from(request.timeout_secs)),
+        approve(request),
+    )
+    .await
+    .unwrap_or(ApprovalDecision::TimedOut)
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) async fn request_argv_approval<A, F>(
+    argv: &[String],
+    request: ApprovalRequest,
+    policy: Option<&crate::approval_policy::ApprovalPolicy>,
+    approve: &mut A,
+) -> ApprovalDecision
+where
+    A: FnMut(ApprovalRequest) -> F + ?Sized,
+    F: Future<Output = ApprovalDecision>,
+{
+    let effective = match policy {
+        Some(policy) => Some(policy),
+        None => crate::approval_policy::installed(),
+    };
+    if let Some(policy) = effective {
+        match policy.decide_argv(argv) {
             crate::approval_policy::Verdict::Allow => return ApprovalDecision::Approved,
             crate::approval_policy::Verdict::Deny => return ApprovalDecision::Denied,
             crate::approval_policy::Verdict::Ask => {}
@@ -1760,5 +1816,51 @@ mod limit_tests {
                 .contains("ok spillover"),
             "expected spillover cache read to succeed, got: {ok}"
         );
+    }
+
+    #[test]
+    fn project_docker_files_allowed_while_docker_config_and_windows_roaming_creds_blocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".docker")).unwrap();
+        std::fs::write(root.join(".docker/Dockerfile"), "FROM alpine:3.20\n").unwrap();
+        std::fs::write(root.join(".docker/config.json"), r#"{"auths":{}}"#).unwrap();
+
+        // H2: project `.docker/Dockerfile` is readable via `read_file`, while `.docker/config.json` is blocked.
+        let mut workspace = FileWorkspace::new(root, None);
+        let ok = workspace.read(&json!({"path": ".docker/Dockerfile"}).to_string());
+        assert!(
+            ok["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("FROM alpine:3.20"),
+            "project .docker/Dockerfile must remain readable: {ok}"
+        );
+        let blocked_cfg = workspace.read(&json!({"path": ".docker/config.json"}).to_string());
+        assert!(
+            blocked_cfg["error"].is_string(),
+            ".docker/config.json must be blocked: {blocked_cfg}"
+        );
+
+        // C5 + H3: Windows AppData/Roaming credential stores and extra home stores blocked in sandbox.
+        for rel in [
+            "AppData/Roaming/gcloud/credentials.db",
+            "AppData/Roaming/GitHub CLI/hosts.yml",
+            "AppData/Roaming/gnupg/secring.gpg",
+            ".claude/.credentials.json",
+            ".codex/auth.json",
+            ".config/rclone/rclone.conf",
+            ".vault-token",
+            ".terraform.d/credentials.tfrc.json",
+            ".m2/settings.xml",
+            ".s3cfg",
+            ".bash_history",
+        ] {
+            let p = root.join(rel);
+            assert!(
+                check_protected_read_path(&p, None).is_err(),
+                "expected sandbox read of {rel} to be blocked"
+            );
+        }
     }
 }

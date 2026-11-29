@@ -596,6 +596,78 @@ impl ApprovalPolicy {
         }
     }
 
+    /// Build unescaped command candidates for direct `argv` execution (Windows `subprocess` with
+    /// `shell=False`) so `ApprovalPolicy` inspects the true program path, basename/stem, and any
+    /// multi-token or multiline argument payloads without Rust `Debug` escaping (B1).
+    pub(crate) fn argv_policy_candidates(argv: &[String]) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |cand: String| {
+            let trimmed = cand.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        };
+        if argv.is_empty() {
+            return out;
+        }
+        let raw_joined = argv.join(" ");
+        push_unique(raw_joined.clone());
+        if raw_joined.contains('\\') {
+            push_unique(raw_joined.replace('\\', "/"));
+        }
+        let prog = argv[0].trim();
+        let tail = if argv.len() > 1 {
+            format!(" {}", argv[1..].join(" "))
+        } else {
+            String::new()
+        };
+        if let Some(base) = prog.rsplit(['\\', '/']).next().filter(|b| !b.is_empty()) {
+            push_unique(format!("{base}{tail}"));
+            let lower = base.to_ascii_lowercase();
+            for suffix in [".exe", ".com", ".bat", ".cmd"] {
+                if lower.ends_with(suffix) && base.len() > suffix.len() {
+                    push_unique(format!("{}{tail}", &base[..base.len() - suffix.len()]));
+                    break;
+                }
+            }
+        }
+        // Inspect individual arguments carrying multiline or compound payloads (e.g.
+        // `powershell "ls\nFormat-Volume -DriveLetter C"` or `bash -lc "ls\nrm -rf /"`).
+        for arg in &argv[1..] {
+            if arg.contains('\n')
+                || arg.contains('\r')
+                || arg.contains(char::is_whitespace)
+                || arg.contains(';')
+                || arg.contains('|')
+                || arg.contains('&')
+            {
+                push_unique(arg.clone());
+                if arg.contains('\\') {
+                    push_unique(arg.replace('\\', "/"));
+                }
+            }
+        }
+        out
+    }
+
+    /// Decide approval for direct `argv` execution by checking every unescaped candidate and taking
+    /// the strictest verdict (`Deny` > `Ask` > `Allow`).
+    pub fn decide_argv(&self, argv: &[String]) -> Verdict {
+        let grants = self
+            .grants
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut verdict = Verdict::Allow;
+        for candidate in Self::argv_policy_candidates(argv) {
+            match self.decide_command(candidate.trim(), &grants) {
+                Verdict::Deny => return Verdict::Deny,
+                Verdict::Ask => verdict = Verdict::Ask,
+                Verdict::Allow => {}
+            }
+        }
+        verdict
+    }
+
     pub fn decide(&self, request: &ApprovalRequest) -> Verdict {
         let grants = self
             .grants
@@ -1139,5 +1211,101 @@ mod tests {
         let reloaded_skills = ApprovalPolicy::new(ApprovalSettings::from_config(&skills_disk));
         assert!(reloaded_skills.allows_skills());
         assert!(!reloaded_skills.settings().approve_edits);
+    }
+
+    #[test]
+    fn decide_argv_blocks_windows_paths_and_embedded_payloads_even_in_yolo() {
+        // B1 regression: every row of the bypass table in audit-2026-11-29-reaudit.md.
+        let default_policy = ApprovalPolicy::new(ApprovalSettings::default());
+        let yolo_policy = ApprovalPolicy::new(ApprovalSettings {
+            approve_all: true,
+            ..ApprovalSettings::default()
+        });
+
+        let to_vec =
+            |items: &[&str]| -> Vec<String> { items.iter().map(|s| (*s).into()).collect() };
+
+        // Row 1: Direct Windows path to format.com -> hardline Deny even with mode: off
+        let format_argv = to_vec(&[r"C:\Windows\System32\format.com", "C:"]);
+        assert_eq!(default_policy.decide_argv(&format_argv), Verdict::Deny);
+        assert_eq!(yolo_policy.decide_argv(&format_argv), Verdict::Deny);
+
+        // Row 2: Direct Windows path to rm.exe -rf / -> hardline Deny even with mode: off
+        let rm_root = to_vec(&[r"C:\msys64\usr\bin\rm.exe", "-rf", "/"]);
+        assert_eq!(default_policy.decide_argv(&rm_root), Verdict::Deny);
+        assert_eq!(yolo_policy.decide_argv(&rm_root), Verdict::Deny);
+
+        // Row 3: Direct Windows path to reg.exe delete HKLM\SOFTWARE /f -> Ask / Allow
+        let reg_del = to_vec(&[
+            r"C:\Windows\System32\reg.exe",
+            "delete",
+            r"HKLM\SOFTWARE",
+            "/f",
+        ]);
+        assert_eq!(default_policy.decide_argv(&reg_del), Verdict::Ask);
+        assert_eq!(yolo_policy.decide_argv(&reg_del), Verdict::Allow);
+
+        // Row 4: powershell with multiline Format-Volume payload -> hardline Deny (Format-Volume)
+        let ps_format = to_vec(&["powershell", "ls\nFormat-Volume -DriveLetter C"]);
+        assert_eq!(default_policy.decide_argv(&ps_format), Verdict::Deny);
+        assert_eq!(yolo_policy.decide_argv(&ps_format), Verdict::Deny);
+
+        // Row 5: bash -lc with multiline rm -rf / -> hardline Deny even with mode: off
+        let bash_rm = to_vec(&["bash", "-lc", "ls\nrm -rf /"]);
+        assert_eq!(default_policy.decide_argv(&bash_rm), Verdict::Deny);
+        assert_eq!(yolo_policy.decide_argv(&bash_rm), Verdict::Deny);
+
+        // Additional hardline Windows vectors mentioned in B1: shutdown.exe /s and cmd.exe /c rd
+        let shutdown_argv = to_vec(&[r"C:\Windows\System32\shutdown.exe", "/s"]);
+        assert_eq!(default_policy.decide_argv(&shutdown_argv), Verdict::Deny);
+        assert_eq!(yolo_policy.decide_argv(&shutdown_argv), Verdict::Deny);
+
+        let cmd_rd = to_vec(&[r"C:\Windows\System32\cmd.exe", "/c", r"rd /s /q C:\"]);
+        assert_eq!(default_policy.decide_argv(&cmd_rd), Verdict::Deny);
+        assert_eq!(yolo_policy.decide_argv(&cmd_rd), Verdict::Deny);
+
+        // Bare `.exe` without directory prefix must also strip suffix for detection.
+        let bare_rm = to_vec(&["rm.exe", "-rf", "/"]);
+        assert_eq!(default_policy.decide_argv(&bare_rm), Verdict::Deny);
+        assert_eq!(yolo_policy.decide_argv(&bare_rm), Verdict::Deny);
+
+        // Safe command still allowed without prompting.
+        let safe = to_vec(&[r"C:\Program Files\Git\cmd\git.exe", "status"]);
+        assert_eq!(default_policy.decide_argv(&safe), Verdict::Allow);
+    }
+
+    #[test]
+    fn quoted_windows_executable_paths_do_not_bypass_hardline_or_dangerous_detection() {
+        // C1 regression: quoted Windows executable paths (including paths with spaces) must still
+        // trigger hardline/dangerous rules.
+        let default_policy = ApprovalPolicy::new(ApprovalSettings::default());
+        let yolo_policy = ApprovalPolicy::new(ApprovalSettings {
+            approve_all: true,
+            ..ApprovalSettings::default()
+        });
+
+        for cmd in [
+            r#""C:\Windows\System32\format.com" C:"#,
+            r#"'C:\Windows\System32\format.com' C:"#,
+            r#""C:\msys64\usr\bin\rm.exe" -rf /"#,
+            r#""C:/msys64/usr/bin/rm.exe" -rf /"#,
+            r#""C:\Program Files\MSYS2\usr\bin\rm.exe" -rf /"#,
+        ] {
+            assert_eq!(
+                default_policy.decide(&command(cmd)),
+                Verdict::Deny,
+                "default policy must Deny {cmd}"
+            );
+            assert_eq!(
+                yolo_policy.decide(&command(cmd)),
+                Verdict::Deny,
+                "yolo policy must Deny {cmd}"
+            );
+        }
+
+        assert_eq!(
+            default_policy.decide(&command(r#""C:\msys64\usr\bin\rm.exe" -rf build"#)),
+            Verdict::Ask
+        );
     }
 }

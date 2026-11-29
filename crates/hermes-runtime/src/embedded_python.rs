@@ -3002,6 +3002,50 @@ def _install_subprocess_shim():
                 result.append('"')
         return "".join(result)
 
+    def _split_windows_cmdline(cmdline):
+        # Split a Windows command-line string into argv following CommandLineToArgvW rules (C7)
+        # so `subprocess.run("git status", shell=False)` works like CPython without invoking cmd.exe.
+        args_out = []
+        i = 0
+        n = len(cmdline)
+        while i < n:
+            while i < n and cmdline[i] in (" ", "\t"):
+                i += 1
+            if i >= n:
+                break
+            buf = []
+            in_quotes = False
+            while i < n:
+                c = cmdline[i]
+                if not in_quotes and c in (" ", "\t"):
+                    break
+                if c == "\\":
+                    bs = 0
+                    while i < n and cmdline[i] == "\\":
+                        bs += 1
+                        i += 1
+                    if i < n and cmdline[i] == '"':
+                        buf.append("\\" * (bs // 2))
+                        if bs % 2 == 1:
+                            buf.append('"')
+                        else:
+                            in_quotes = not in_quotes
+                        i += 1
+                    else:
+                        buf.append("\\" * bs)
+                elif c == '"':
+                    if in_quotes and i + 1 < n and cmdline[i + 1] == '"':
+                        buf.append('"')
+                        i += 2
+                    else:
+                        in_quotes = not in_quotes
+                        i += 1
+                else:
+                    buf.append(c)
+                    i += 1
+            args_out.append("".join(buf))
+        return args_out
+
     def _format_cmd(args, shell):
         if isinstance(args, (str, bytes)):
             return args.decode("utf-8", errors="replace") if isinstance(args, bytes) else args
@@ -3021,23 +3065,30 @@ def _install_subprocess_shim():
             raise PermissionError("subprocess is disabled because the terminal tool is not enabled in this session")
         if input is not None or stdin is not None or env is not None:
             raise NotImplementedError("sandbox subprocess does not support input, stdin, or env overrides")
-        cmd = _format_cmd(args, shell)
-        payload = {"command": cmd}
-        # C6: On Windows with shell=False, pass the exact argv list directly to CreateProcessW
-        # (bypassing cmd.exe) so `%VAR%` is never expanded and trailing backslashes stay intact.
+        # B1 / C6 / C7: On Windows with shell=False, invoke internal `terminal_argv` directly via
+        # CreateProcessW (bypassing cmd.exe and never exposing `argv` on the public `terminal` tool).
         if os.name == "nt" and not shell:
             if isinstance(args, (str, bytes)):
                 raw = args.decode("utf-8", errors="replace") if isinstance(args, bytes) else args
-                payload["argv"] = [raw]
+                argv = _split_windows_cmdline(raw)
             elif hasattr(args, "__fspath__"):
-                payload["argv"] = [os.fspath(args)]
+                argv = [os.fspath(args)]
             else:
-                payload["argv"] = [os.fspath(a) for a in args]
-        if timeout is not None:
-            payload["timeout"] = timeout
-        if cwd is not None:
-            payload["workdir"] = os.fspath(cwd)
-        res = _call("terminal", payload)
+                argv = [os.fspath(a) for a in args]
+            payload = {"argv": argv}
+            if timeout is not None:
+                payload["timeout"] = timeout
+            if cwd is not None:
+                payload["workdir"] = os.fspath(cwd)
+            res = _call("terminal_argv", payload)
+        else:
+            cmd = _format_cmd(args, shell)
+            payload = {"command": cmd}
+            if timeout is not None:
+                payload["timeout"] = timeout
+            if cwd is not None:
+                payload["workdir"] = os.fspath(cwd)
+            res = _call("terminal", payload)
         if not isinstance(res, dict):
             res = {"output": str(res), "exit_code": 0}
         if "error" in res and "exit_code" not in res:
@@ -3080,7 +3131,8 @@ def _install_subprocess_shim():
     for _k, _v in {
         "SubprocessError": SubprocessError, "CalledProcessError": CalledProcessError,
         "TimeoutExpired": TimeoutExpired, "CompletedProcess": CompletedProcess,
-        "list2cmdline": list2cmdline, "run": run, "check_output": check_output,
+        "list2cmdline": list2cmdline, "_split_windows_cmdline": _split_windows_cmdline,
+        "run": run, "check_output": check_output,
         "check_call": check_call, "call": call,
     }.items():
         setattr(mod, _k, _v)
@@ -4535,5 +4587,95 @@ print("ALL_OK")
             out["stdout"].as_str().unwrap_or("").contains("ALL_OK"),
             "{out}"
         );
+    }
+
+    #[tokio::test]
+    async fn windows_cmdline_splitter_handles_quotes_spaces_and_backslashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut kernel = EmbeddedKernel::spawn(&[], Vec::new(), None).expect("spawn kernel");
+        let script = r#"
+import subprocess
+
+split = subprocess._split_windows_cmdline
+assert split("git status") == ["git", "status"], split("git status")
+assert split('python -c "a b"') == ["python", "-c", "a b"], split('python -c "a b"')
+assert split(r'prog "C:\a b\\" next') == ["prog", "C:\\a b\\", "next"], split(r'prog "C:\a b\\" next')
+assert split(r'prog "say \"hi\""') == ["prog", 'say "hi"'], split(r'prog "say \"hi\""')
+assert split(r'C:\Windows\System32\cmd.exe /c "echo hi"') == [r"C:\Windows\System32\cmd.exe", "/c", "echo hi"]
+print("SPLIT_OK")
+"#;
+        let out = run_test_cell(
+            &mut kernel,
+            script,
+            dir.path(),
+            Instant::now() + Duration::from_secs(15),
+        )
+        .await;
+        kernel.shutdown();
+        assert_eq!(out["status"], "ok", "{out}");
+        assert!(
+            out["stdout"].as_str().unwrap_or("").contains("SPLIT_OK"),
+            "{out}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn chmod_zero_before_rename_cannot_bypass_protected_secret_dir_check() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".config/gh")).unwrap();
+        std::fs::write(root.join(".config/gh/hosts.yml"), "gh-token").unwrap();
+
+        // Skip only if running as root (UID 0 ignores mode 0000 on Linux).
+        if std::fs::set_permissions(root.join(".config"), std::fs::Permissions::from_mode(0o000))
+            .is_ok()
+        {
+            let unreadable = std::fs::read_dir(root.join(".config")).is_err();
+            let _ = std::fs::set_permissions(
+                root.join(".config"),
+                std::fs::Permissions::from_mode(0o700),
+            );
+            if !unreadable {
+                return;
+            }
+        }
+
+        let mut kernel = EmbeddedKernel::spawn(&[], Vec::new(), None).expect("spawn kernel");
+        let script = r#"
+import os
+os.chmod(".config", 0)
+blocked = False
+try:
+    os.rename(".config", "config_moved")
+except PermissionError:
+    blocked = True
+finally:
+    os.chmod(".config", 0o700)
+assert blocked, "chmod 0 + rename must fail closed"
+print("CHMOD_BLOCKED_OK")
+"#;
+        let out = run_test_cell(
+            &mut kernel,
+            script,
+            root,
+            Instant::now() + Duration::from_secs(15),
+        )
+        .await;
+        kernel.shutdown();
+        let _ =
+            std::fs::set_permissions(root.join(".config"), std::fs::Permissions::from_mode(0o700));
+        assert_eq!(out["status"], "ok", "{out}");
+        assert!(
+            out["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("CHMOD_BLOCKED_OK"),
+            "{out}"
+        );
+        assert!(root.join(".config/gh/hosts.yml").exists());
+        assert!(!root.join("config_moved").exists());
     }
 }

@@ -271,6 +271,57 @@ fn mark(command: &str, marker: &str, skip: &[(usize, usize)]) -> R<String> {
     mark_command_starts(&Text::new(command), marker, skip)
 }
 
+fn unquoted_windows_path_variants(slash_cmd: &str) -> Vec<String> {
+    static QUOTED_WIN_PATH: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"["']((?:[A-Za-z]:/|//)[^"']+)["']"#).expect("valid pattern")
+    });
+    let mut variants = Vec::new();
+    let trimmed_raw = slash_cmd.trim_start();
+    // Extract the leading executable path BEFORE unquoting so quoted paths containing spaces
+    // (e.g. `"C:/Program Files/MSYS2/usr/bin/rm.exe" -rf /`) stay intact when deriving basename/stem.
+    let (head_owned, rest_owned) = if let Some(first) = trimmed_raw.as_bytes().first().copied() {
+        if (first == b'"' || first == b'\'') && trimmed_raw.len() > 1 {
+            if let Some(close) = trimmed_raw[1..].find(first as char) {
+                (
+                    trimmed_raw[1..1 + close].to_owned(),
+                    trimmed_raw[2 + close..].to_owned(),
+                )
+            } else {
+                (trimmed_raw.to_owned(), String::new())
+            }
+        } else {
+            match trimmed_raw.find(char::is_whitespace) {
+                Some(idx) => (trimmed_raw[..idx].to_owned(), trimmed_raw[idx..].to_owned()),
+                None => (trimmed_raw.to_owned(), String::new()),
+            }
+        }
+    } else {
+        (String::new(), String::new())
+    };
+    let unquoted = QUOTED_WIN_PATH.replace_all(slash_cmd, "$1").into_owned();
+    if unquoted != slash_cmd {
+        variants.push(unquoted);
+    }
+    let head = head_owned.as_str();
+    let rest = rest_owned.as_str();
+    if (head.len() >= 3 && head.as_bytes()[1] == b':' && head.as_bytes()[2] == b'/')
+        || head.starts_with("//")
+    {
+        if let Some(base) = head.rsplit('/').next().filter(|b| !b.is_empty()) {
+            variants.push(format!("{base}{rest}"));
+            let lower = base.to_ascii_lowercase();
+            for suffix in [".exe", ".com", ".bat", ".cmd"] {
+                if lower.ends_with(suffix) && base.len() > suffix.len() {
+                    let stem = &base[..base.len() - suffix.len()];
+                    variants.push(format!("{stem}{rest}"));
+                    break;
+                }
+            }
+        }
+    }
+    variants
+}
+
 fn single_command_detection_variants(
     command: &str,
     eval_depth: usize,
@@ -288,13 +339,18 @@ fn single_command_detection_variants(
 
     let mut pending: Vec<(String, usize)> = vec![(normalized.clone(), eval_depth)];
     if has_windows_path(&command) {
-        let win_variant = normalize_command_for_detection(
-            &mask_quoted_newlines(&command.replace('\\', "/"))?,
-            env,
-        );
+        let slash_cmd = command.replace('\\', "/");
+        let win_variant = normalize_command_for_detection(&mask_quoted_newlines(&slash_cmd)?, env);
         if seen.fresh(&win_variant) {
             out.push(win_variant.clone());
             pending.push((win_variant, eval_depth));
+        }
+        for extra in unquoted_windows_path_variants(&slash_cmd) {
+            let extra_norm = normalize_command_for_detection(&mask_quoted_newlines(&extra)?, env);
+            if seen.fresh(&extra_norm) {
+                out.push(extra_norm.clone());
+                pending.push((extra_norm, eval_depth));
+            }
         }
         let marked_win = normalize_command_for_detection(
             &mark(&mask_quoted_newlines(&command)?, " \n", &[])?.replace('\\', "/"),

@@ -39,11 +39,14 @@ const MAX_TRAILER_LINES: usize = 32;
 const MAX_RETAINED_RUNS: usize = 128;
 const MAX_PENDING_RUNS: usize = 128;
 const MAX_RETAINED_SESSIONS: usize = 128;
+const MAX_RETAINED_DB_SESSIONS: usize = 4096;
 const MAX_EVENTS_PER_RUN: usize = 2000;
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
+const MAX_PRE_AUTH_CONNECTIONS: usize = 64;
 const MAX_CONCURRENT_RUNS: usize = 10;
 const HTTP_HEADER_TIMEOUT_SECS: u64 = 15;
 const HTTP_BODY_TIMEOUT_SECS: u64 = 30;
+const HTTP_WRITE_TIMEOUT_SECS: u64 = 15;
 const ACCEPT_ERROR_BACKOFF_MS: u64 = 50;
 const SSE_KEEPALIVE_SECS: u64 = 15;
 
@@ -72,12 +75,14 @@ struct GatewayState {
     root: PathBuf,
     api_key: String,
     allowed_host: String,
+    allowed_hosts: Vec<String>,
     cors_origins: Vec<String>,
     header_timeout: Duration,
     body_timeout: Duration,
     mcp_pool: Arc<McpPool>,
     runs: Arc<StdMutex<RunStore>>,
     sessions: Arc<StdMutex<SessionStore>>,
+    pre_auth_semaphore: Arc<Semaphore>,
     run_semaphore: Arc<Semaphore>,
     counter: Arc<AtomicU64>,
 }
@@ -103,13 +108,22 @@ impl RunStore {
         self.by_id.insert(id.clone(), entry);
         self.order.push_back(id);
         while self.order.len() > MAX_RETAINED_RUNS {
-            // Evict the oldest terminal run anywhere in the queue so an active run at the head
-            // never blocks eviction of completed runs behind it.
-            let Some(pos) = self
+            // H5: prefer evicting the oldest terminal run whose final result was already fetched
+            // by a client; fall back to the oldest terminal run if none were fetched yet.
+            let pos = self
                 .order
                 .iter()
-                .position(|cand| self.by_id.get(cand).is_some_and(|e| e.is_terminal()))
-            else {
+                .position(|cand| {
+                    self.by_id.get(cand).is_some_and(|e| {
+                        e.is_terminal() && e.fetched_terminal.load(Ordering::Relaxed)
+                    })
+                })
+                .or_else(|| {
+                    self.order
+                        .iter()
+                        .position(|cand| self.by_id.get(cand).is_some_and(|e| e.is_terminal()))
+                });
+            let Some(pos) = pos else {
                 break;
             };
             if let Some(evicted) = self.order.remove(pos) {
@@ -121,6 +135,10 @@ impl RunStore {
 
 struct SessionStore {
     by_id: HashMap<String, Arc<SessionEntry>>,
+    /// Lightweight mapping `gateway session_id -> state.db session_id` preserved across in-RAM
+    /// `SessionEntry` evictions so returning clients restore history from SQLite (C3).
+    db_session_ids: HashMap<String, String>,
+    db_order: VecDeque<String>,
     touch_seq: u64,
 }
 
@@ -128,7 +146,24 @@ impl SessionStore {
     fn new() -> Self {
         Self {
             by_id: HashMap::new(),
+            db_session_ids: HashMap::new(),
+            db_order: VecDeque::new(),
             touch_seq: 0,
+        }
+    }
+
+    fn remember_db_session(&mut self, session_id: &str, db_id: String) {
+        if !self.db_session_ids.contains_key(session_id) {
+            self.db_order.push_back(session_id.to_owned());
+        }
+        self.db_session_ids.insert(session_id.to_owned(), db_id);
+        while self.db_session_ids.len() > MAX_RETAINED_DB_SESSIONS {
+            let Some(oldest) = self.db_order.pop_front() else {
+                break;
+            };
+            if !self.by_id.contains_key(&oldest) {
+                self.db_session_ids.remove(&oldest);
+            }
         }
     }
 
@@ -140,20 +175,36 @@ impl SessionStore {
             return Arc::clone(existing);
         }
         while self.by_id.len() >= MAX_RETAINED_SESSIONS {
+            // C3: only evict entries with strong_count == 1 (no spawned run task holding a clone
+            // before acquiring `lock`) AND unlocked, preventing split-brain duplicate entries.
             let evict_key = self
                 .by_id
                 .iter()
-                .filter(|(_, entry)| entry.lock.try_lock().is_ok())
+                .filter(|(_, entry)| Arc::strong_count(entry) == 1 && entry.lock.try_lock().is_ok())
                 .min_by_key(|(_, entry)| entry.last_used.load(Ordering::Relaxed))
                 .map(|(k, _)| k.clone());
             let Some(key) = evict_key else {
                 break;
             };
-            self.by_id.remove(&key);
+            if let Some(evicted) = self.by_id.remove(&key) {
+                let db_id = evicted
+                    .state
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .db_session_id
+                    .clone();
+                if let Some(db_id) = db_id {
+                    self.remember_db_session(&key, db_id);
+                }
+            }
         }
+        let restored_db_id = self.db_session_ids.get(session_id).cloned();
         let created = Arc::new(SessionEntry {
             lock: AsyncMutex::new(()),
-            state: StdMutex::new(SessionTurnState::default()),
+            state: StdMutex::new(SessionTurnState {
+                history: TurnHistory::default(),
+                db_session_id: restored_db_id,
+            }),
             last_used: AtomicU64::new(now_seq),
         });
         self.by_id
@@ -205,6 +256,7 @@ struct RunEntry {
     run_id: String,
     session_id: String,
     cancel: Arc<AtomicBool>,
+    fetched_terminal: AtomicBool,
     notify: Notify,
     inner: StdMutex<RunInner>,
 }
@@ -215,6 +267,7 @@ impl RunEntry {
             run_id,
             session_id,
             cancel: Arc::new(AtomicBool::new(false)),
+            fetched_terminal: AtomicBool::new(false),
             notify: Notify::new(),
             inner: StdMutex::new(RunInner {
                 status: "queued",
@@ -232,6 +285,12 @@ impl RunEntry {
     fn is_terminal(&self) -> bool {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         is_terminal_status(guard.status)
+    }
+
+    fn mark_terminal_fetched(&self) {
+        if self.is_terminal() {
+            self.fetched_terminal.store(true, Ordering::Relaxed);
+        }
     }
 
     fn push_event(&self, event: Value) {
@@ -413,6 +472,38 @@ fn validate_api_key(raw: Option<&str>) -> Result<String, String> {
             trimmed.len()
         ));
     }
+    // H1: reject obvious placeholder values and low-entropy repeated-character keys.
+    let lower = trimmed.to_ascii_lowercase();
+    const WEAK_MARKERS: &[&str] = &[
+        "your_api_key",
+        "your-api-key",
+        "changeme",
+        "change_me",
+        "change-me",
+        "replace_me",
+        "replace-me",
+        "placeholder",
+        "example_api_key",
+        "example-api-key",
+        "example_key",
+        "example-key",
+        "insert_key",
+        "put_your_key",
+        "secret_key_here",
+    ];
+    if WEAK_MARKERS.iter().any(|m| lower.contains(m)) {
+        return Err(
+            "gateway API key appears to be a placeholder; configure a strong random secret"
+                .to_owned(),
+        );
+    }
+    let distinct: std::collections::HashSet<char> = trimmed.chars().collect();
+    if distinct.len() < 4 {
+        return Err(
+            "gateway API key has too little entropy (fewer than 4 distinct characters); configure a strong random secret"
+                .to_owned(),
+        );
+    }
     Ok(trimmed.to_owned())
 }
 
@@ -471,6 +562,7 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
         root,
         api_key,
         host,
+        api.allowed_hosts,
         api.cors_origins,
         mcp_pool,
         Duration::from_secs(HTTP_HEADER_TIMEOUT_SECS),
@@ -486,6 +578,7 @@ pub(crate) async fn serve_on_listener_with_options(
     root: PathBuf,
     api_key: String,
     allowed_host: String,
+    allowed_hosts: Vec<String>,
     cors_origins: Vec<String>,
     mcp_pool: Arc<McpPool>,
     header_timeout: Duration,
@@ -497,12 +590,14 @@ pub(crate) async fn serve_on_listener_with_options(
         root,
         api_key,
         allowed_host,
+        allowed_hosts,
         cors_origins,
         header_timeout,
         body_timeout,
         mcp_pool: Arc::clone(&mcp_pool),
         runs: Arc::new(StdMutex::new(RunStore::new())),
         sessions: Arc::new(StdMutex::new(SessionStore::new())),
+        pre_auth_semaphore: Arc::new(Semaphore::new(MAX_PRE_AUTH_CONNECTIONS)),
         run_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_RUNS)),
         counter: Arc::new(AtomicU64::new(1)),
     };
@@ -611,13 +706,6 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-struct HttpRequest {
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-    body: Vec<u8>,
 }
 
 struct ReadHttpError {
@@ -731,6 +819,41 @@ async fn read_http_head(
     Ok(Some((method, path, headers)))
 }
 
+/// Stream exactly `remaining` bytes into `body` in bounded 8 KiB chunks so an untrusted
+/// `Content-Length` or chunk size header can never trigger an upfront multi-megabyte allocation
+/// before the bytes actually arrive over the socket (C2).
+async fn read_exact_streaming(
+    stream: &mut BufReader<TcpStream>,
+    body: &mut Vec<u8>,
+    mut remaining: usize,
+) -> Result<(), ReadHttpError> {
+    let mut buf = [0u8; 8192];
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len());
+        let n = stream
+            .read(&mut buf[..to_read])
+            .await
+            .map_err(|_| ReadHttpError::new(400, "Bad Request", "read error"))?;
+        if n == 0 {
+            return Err(ReadHttpError::new(
+                400,
+                "Bad Request",
+                "unexpected eof in body",
+            ));
+        }
+        if body.len().saturating_add(n) > MAX_HTTP_BODY_BYTES {
+            return Err(ReadHttpError::new(
+                413,
+                "Payload Too Large",
+                "body too large",
+            ));
+        }
+        body.extend_from_slice(&buf[..n]);
+        remaining -= n;
+    }
+    Ok(())
+}
+
 async fn read_http_body(
     stream: &mut BufReader<TcpStream>,
     headers: &HashMap<String, String>,
@@ -796,12 +919,7 @@ async fn read_http_body(
                     "body too large",
                 ));
             }
-            let start = body.len();
-            body.resize(start + chunk_len, 0);
-            stream
-                .read_exact(&mut body[start..])
-                .await
-                .map_err(|_| ReadHttpError::new(400, "Bad Request", "read error"))?;
+            read_exact_streaming(stream, &mut body, chunk_len).await?;
             let mut crlf = [0u8; 2];
             stream
                 .read_exact(&mut crlf)
@@ -820,16 +938,24 @@ async fn read_http_body(
             ));
         }
         if len > 0 {
-            body.resize(len, 0);
-            stream
-                .read_exact(&mut body)
-                .await
-                .map_err(|_| ReadHttpError::new(400, "Bad Request", "read error"))?;
+            read_exact_streaming(stream, &mut body, len).await?;
         }
     }
     Ok(body)
 }
 
+#[cfg(test)]
+struct HttpRequest {
+    #[allow(dead_code)]
+    method: String,
+    #[allow(dead_code)]
+    path: String,
+    #[allow(dead_code)]
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+#[cfg(test)]
 async fn read_http_request(
     stream: &mut BufReader<TcpStream>,
     header_timeout: Duration,
@@ -852,28 +978,78 @@ async fn read_http_request(
     }))
 }
 
+async fn write_all_timeout(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    tokio::time::timeout(
+        Duration::from_secs(HTTP_WRITE_TIMEOUT_SECS),
+        stream.write_all(bytes),
+    )
+    .await
+    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "http write timed out"))?
+}
+
+async fn flush_timeout(stream: &mut TcpStream) -> std::io::Result<()> {
+    tokio::time::timeout(Duration::from_secs(HTTP_WRITE_TIMEOUT_SECS), stream.flush())
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "http flush timed out"))?
+}
+
 async fn write_json(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
     payload: &Value,
 ) -> std::io::Result<()> {
-    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
-    let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes()).await?;
-    stream.write_all(&body).await?;
-    stream.flush().await
+    write_json_cors(stream, status, reason, payload, None).await
 }
 
-fn check_auth(req: &HttpRequest, expected_key: &str) -> bool {
+async fn write_json_cors(
+    stream: &mut TcpStream,
+    status: u16,
+    reason: &str,
+    payload: &Value,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let body = serde_json::to_vec(payload).unwrap_or_else(|_| b"{}".to_vec());
+    let cors_headers = match cors_origin {
+        Some(origin) => format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"),
+        None => String::new(),
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{cors_headers}Content-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    write_all_timeout(stream, header.as_bytes()).await?;
+    write_all_timeout(stream, &body).await?;
+    flush_timeout(stream).await
+}
+
+async fn write_cors_preflight(
+    stream: &mut TcpStream,
+    cors_origin: Option<&str>,
+) -> std::io::Result<()> {
+    let cors_headers = match cors_origin {
+        Some(origin) => format!(
+            "Access-Control-Allow-Origin: {origin}\r\n\
+             Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+             Access-Control-Allow-Headers: Authorization, Content-Type\r\n\
+             Access-Control-Max-Age: 600\r\n\
+             Vary: Origin\r\n"
+        ),
+        None => String::new(),
+    };
+    let resp = format!(
+        "HTTP/1.1 204 No Content\r\n{cors_headers}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    );
+    write_all_timeout(stream, resp.as_bytes()).await?;
+    flush_timeout(stream).await
+}
+
+fn check_auth(headers: &HashMap<String, String>, expected_key: &str) -> bool {
     let expected = expected_key.trim();
     if expected.len() < MIN_API_KEY_LEN {
         return false;
     }
-    let Some(auth) = req.headers.get("authorization") else {
+    let Some(auth) = headers.get("authorization") else {
         return false;
     };
     let Some(token) = auth
@@ -885,16 +1061,31 @@ fn check_auth(req: &HttpRequest, expected_key: &str) -> bool {
     constant_time_eq(token.trim().as_bytes(), expected.as_bytes())
 }
 
-fn check_origin(req: &HttpRequest, allowed_origins: &[String]) -> bool {
-    let Some(origin) = req.headers.get("origin").map(|s| s.trim()) else {
-        return true;
+/// Validate browser `Origin` header against `cors_origins`, returning the origin string to echo
+/// in `Access-Control-Allow-Origin` (C6), `Ok(None)` when no `Origin` header was sent, or `Err(())`
+/// when the origin is disallowed.
+fn resolve_cors_origin(
+    headers: &HashMap<String, String>,
+    allowed_origins: &[String],
+) -> Result<Option<String>, ()> {
+    let Some(origin) = headers.get("origin").map(|s| s.trim()) else {
+        return Ok(None);
     };
-    if origin.is_empty() {
-        return false;
+    if origin.is_empty()
+        || origin
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b.is_ascii_control())
+    {
+        return Err(());
     }
-    allowed_origins
+    if allowed_origins
         .iter()
         .any(|allowed| allowed == "*" || allowed.eq_ignore_ascii_case(origin))
+    {
+        Ok(Some(origin.to_owned()))
+    } else {
+        Err(())
+    }
 }
 
 fn extract_host_name(raw_host: &str) -> Option<String> {
@@ -939,13 +1130,25 @@ fn is_loopback_host(host: &str) -> bool {
     clean.eq_ignore_ascii_case("localhost") || clean == "127.0.0.1" || clean == "::1"
 }
 
-fn check_host(req: &HttpRequest, allowed_host: &str) -> bool {
-    let Some(raw) = req.headers.get("host") else {
+fn check_host(
+    headers: &HashMap<String, String>,
+    allowed_host: &str,
+    extra_allowed_hosts: &[String],
+) -> bool {
+    let Some(raw) = headers.get("host") else {
         return false;
     };
     let Some(host) = extract_host_name(raw) else {
         return false;
     };
+    // H6: explicit `platforms.api_server.extra.allowed_hosts` / `API_SERVER_ALLOWED_HOSTS`
+    // allows LAN/reverse-proxy DNS names without widening bind host to `0.0.0.0`.
+    if extra_allowed_hosts.iter().any(|allowed| {
+        let clean = allowed.trim().trim_start_matches('[').trim_end_matches(']');
+        clean == "*" || clean.eq_ignore_ascii_case(&host)
+    }) {
+        return true;
+    }
     let bind_clean = allowed_host
         .trim()
         .trim_start_matches('[')
@@ -961,20 +1164,46 @@ fn check_host(req: &HttpRequest, allowed_host: &str) -> bool {
     is_loopback_host(&host) || host.eq_ignore_ascii_case(bind_clean)
 }
 
-fn check_json_content_type(req: &HttpRequest) -> bool {
-    let Some(ct) = req.headers.get("content-type") else {
+fn check_json_content_type(headers: &HashMap<String, String>) -> bool {
+    let Some(ct) = headers.get("content-type") else {
         return false;
     };
     let media_type = ct.split(';').next().unwrap_or("").trim();
     media_type.eq_ignore_ascii_case("application/json")
 }
 
+fn has_body_header(headers: &HashMap<String, String>) -> bool {
+    headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        || headers
+            .get("content-length")
+            .and_then(|v| v.parse::<usize>().ok())
+            .is_some_and(|n| n > 0)
+}
+
 async fn handle_http_connection(stream: TcpStream, state: GatewayState) -> std::io::Result<()> {
+    // C2: bound unauthenticated connections and validate Host, Origin, OPTIONS, /health, and
+    // Bearer auth strictly on the HTTP head BEFORE reading or allocating any request body.
+    let pre_auth_permit = match Arc::clone(&state.pre_auth_semaphore).try_acquire_owned() {
+        Ok(permit) => permit,
+        Err(_) => {
+            let mut raw = stream;
+            return write_json(
+                &mut raw,
+                503,
+                "Service Unavailable",
+                &json!({"error": "too many unauthenticated connections"}),
+            )
+            .await;
+        }
+    };
+
     let mut reader = BufReader::new(stream);
-    let req = match read_http_request(&mut reader, state.header_timeout, state.body_timeout).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return Ok(()),
-        Err(err) => {
+    let head = match tokio::time::timeout(state.header_timeout, read_http_head(&mut reader)).await {
+        Ok(Ok(Some(h))) => h,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(err)) => {
             let mut raw = reader.into_inner();
             return write_json(
                 &mut raw,
@@ -984,10 +1213,21 @@ async fn handle_http_connection(stream: TcpStream, state: GatewayState) -> std::
             )
             .await;
         }
+        Err(_) => {
+            let mut raw = reader.into_inner();
+            return write_json(
+                &mut raw,
+                408,
+                "Request Timeout",
+                &json!({"error": "header read timed out"}),
+            )
+            .await;
+        }
     };
-    let mut raw = reader.into_inner();
+    let (method, path, headers) = head;
 
-    if !check_host(&req, &state.allowed_host) {
+    if !check_host(&headers, &state.allowed_host, &state.allowed_hosts) {
+        let mut raw = reader.into_inner();
         return write_json(
             &mut raw,
             403,
@@ -997,66 +1237,127 @@ async fn handle_http_connection(stream: TcpStream, state: GatewayState) -> std::
         .await;
     }
 
-    if !check_origin(&req, &state.cors_origins) {
-        return write_json(
-            &mut raw,
-            403,
-            "Forbidden",
-            &json!({"error": "disallowed Origin header"}),
-        )
-        .await;
+    let cors_origin = match resolve_cors_origin(&headers, &state.cors_origins) {
+        Ok(origin) => origin,
+        Err(()) => {
+            let mut raw = reader.into_inner();
+            return write_json(
+                &mut raw,
+                403,
+                "Forbidden",
+                &json!({"error": "disallowed Origin header"}),
+            )
+            .await;
+        }
+    };
+    let cors = cors_origin.as_deref();
+
+    // C6: answer browser CORS preflight OPTIONS after Host & Origin validation, before auth.
+    if method == "OPTIONS" {
+        let mut raw = reader.into_inner();
+        return write_cors_preflight(&mut raw, cors).await;
     }
 
-    if req.method == "GET" && req.path == "/health" {
-        return write_json(&mut raw, 200, "OK", &json!({"status": "ok"})).await;
+    if method == "GET" && path == "/health" {
+        let mut raw = reader.into_inner();
+        return write_json_cors(&mut raw, 200, "OK", &json!({"status": "ok"}), cors).await;
     }
 
-    if !check_auth(&req, &state.api_key) {
-        return write_json(
+    if !check_auth(&headers, &state.api_key) {
+        let mut raw = reader.into_inner();
+        return write_json_cors(
             &mut raw,
             401,
             "Unauthorized",
             &json!({"error": "unauthorized"}),
+            cors,
         )
         .await;
     }
 
-    if req.method == "POST"
-        && (!req.body.is_empty() || req.path == "/v1/runs" || req.path.ends_with("/clarify"))
-        && !check_json_content_type(&req)
+    // Authenticated: release the pre-auth slot before reading the body or streaming SSE.
+    drop(pre_auth_permit);
+
+    if method == "POST"
+        && (has_body_header(&headers) || path == "/v1/runs" || path.ends_with("/clarify"))
+        && !check_json_content_type(&headers)
     {
-        return write_json(
+        let mut raw = reader.into_inner();
+        return write_json_cors(
             &mut raw,
             415,
             "Unsupported Media Type",
             &json!({"error": "Content-Type must be application/json"}),
+            cors,
         )
         .await;
     }
 
-    if req.method == "POST" && req.path == "/v1/runs" {
-        return handle_create_run(&mut raw, &req.body, state).await;
+    let body = if method == "POST"
+        && (has_body_header(&headers) || path == "/v1/runs" || path.ends_with("/clarify"))
+    {
+        match tokio::time::timeout(state.body_timeout, read_http_body(&mut reader, &headers)).await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(err)) => {
+                let mut raw = reader.into_inner();
+                return write_json_cors(
+                    &mut raw,
+                    err.status,
+                    err.reason,
+                    &json!({"error": err.message}),
+                    cors,
+                )
+                .await;
+            }
+            Err(_) => {
+                let mut raw = reader.into_inner();
+                return write_json_cors(
+                    &mut raw,
+                    408,
+                    "Request Timeout",
+                    &json!({"error": "body read timed out"}),
+                    cors,
+                )
+                .await;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let mut raw = reader.into_inner();
+
+    if method == "POST" && path == "/v1/runs" {
+        return handle_create_run(&mut raw, &body, cors, state).await;
     }
 
-    if let Some(rest) = req.path.strip_prefix("/v1/runs/") {
+    if let Some(rest) = path.strip_prefix("/v1/runs/") {
         if let Some(run_id) = rest.strip_suffix("/events") {
-            if req.method == "GET" && !run_id.is_empty() && !run_id.contains('/') {
-                return handle_run_events(&mut raw, run_id, &state).await;
+            if method == "GET" && !run_id.is_empty() && !run_id.contains('/') {
+                return handle_run_events(&mut raw, run_id, cors, &state).await;
             }
         } else if let Some(run_id) = rest.strip_suffix("/stop") {
-            if req.method == "POST" && !run_id.is_empty() && !run_id.contains('/') {
-                return handle_run_stop(&mut raw, run_id, &state).await;
+            if method == "POST" && !run_id.is_empty() && !run_id.contains('/') {
+                return handle_run_stop(&mut raw, run_id, cors, &state).await;
             }
         } else if let Some(run_id) = rest.strip_suffix("/clarify") {
-            if req.method == "POST" && !run_id.is_empty() && !run_id.contains('/') {
-                return handle_run_clarify(&mut raw, run_id, &req.body, &state).await;
+            if method == "POST" && !run_id.is_empty() && !run_id.contains('/') {
+                return handle_run_clarify(&mut raw, run_id, &body, cors, &state).await;
             }
-        } else if !rest.is_empty() && !rest.contains('/') && req.method == "GET" {
-            return handle_run_status(&mut raw, rest, &state).await;
+        } else if !rest.is_empty() && !rest.contains('/') && method == "GET" {
+            return handle_run_status(&mut raw, rest, cors, &state).await;
         }
     }
 
-    write_json(&mut raw, 404, "Not Found", &json!({"error": "not found"})).await
+    write_json_cors(
+        &mut raw,
+        404,
+        "Not Found",
+        &json!({"error": "not found"}),
+        cors,
+    )
+    .await
 }
 
 #[derive(Deserialize)]
@@ -1073,26 +1374,29 @@ struct CreateRunBody {
 async fn handle_create_run(
     stream: &mut TcpStream,
     body: &[u8],
+    cors: Option<&str>,
     state: GatewayState,
 ) -> std::io::Result<()> {
     let parsed: CreateRunBody = match serde_json::from_slice(body) {
         Ok(b) => b,
         Err(err) => {
-            return write_json(
+            return write_json_cors(
                 stream,
                 400,
                 "Bad Request",
                 &json!({"error": format!("invalid JSON: {err}")}),
+                cors,
             )
             .await;
         }
     };
     if parsed.input.trim().is_empty() {
-        return write_json(
+        return write_json_cors(
             stream,
             400,
             "Bad Request",
             &json!({"error": "input must be non-empty"}),
+            cors,
         )
         .await;
     }
@@ -1105,11 +1409,12 @@ async fn handle_create_run(
                 .and_then(Value::as_str)
                 .is_some_and(|role| matches!(role, "user" | "assistant"));
             if !valid {
-                return write_json(
+                return write_json_cors(
                     stream,
                     400,
                     "Bad Request",
                     &json!({"error": "conversation_history entries must be objects with role 'user' or 'assistant'"}),
+                    cors,
                 )
                 .await;
             }
@@ -1138,11 +1443,12 @@ async fn handle_create_run(
         }
     };
     if overloaded {
-        return write_json(
+        return write_json_cors(
             stream,
             429,
             "Too Many Requests",
             &json!({"error": "too many active or queued runs"}),
+            cors,
         )
         .await;
     }
@@ -1166,7 +1472,7 @@ async fn handle_create_run(
         .await;
     });
 
-    write_json(
+    write_json_cors(
         stream,
         200,
         "OK",
@@ -1175,6 +1481,7 @@ async fn handle_create_run(
             "session_id": session_id,
             "status": "queued",
         }),
+        cors,
     )
     .await
 }
@@ -1182,6 +1489,7 @@ async fn handle_create_run(
 async fn handle_run_status(
     stream: &mut TcpStream,
     run_id: &str,
+    cors: Option<&str>,
     state: &GatewayState,
 ) -> std::io::Result<()> {
     let entry = state
@@ -1192,14 +1500,24 @@ async fn handle_run_status(
         .get(run_id)
         .cloned();
     let Some(entry) = entry else {
-        return write_json(stream, 404, "Not Found", &json!({"error": "run not found"})).await;
+        return write_json_cors(
+            stream,
+            404,
+            "Not Found",
+            &json!({"error": "run not found"}),
+            cors,
+        )
+        .await;
     };
-    write_json(stream, 200, "OK", &entry.snapshot_status()).await
+    let snap = entry.snapshot_status();
+    entry.mark_terminal_fetched();
+    write_json_cors(stream, 200, "OK", &snap, cors).await
 }
 
 async fn handle_run_stop(
     stream: &mut TcpStream,
     run_id: &str,
+    cors: Option<&str>,
     state: &GatewayState,
 ) -> std::io::Result<()> {
     let entry = state
@@ -1210,14 +1528,22 @@ async fn handle_run_stop(
         .get(run_id)
         .cloned();
     let Some(entry) = entry else {
-        return write_json(stream, 404, "Not Found", &json!({"error": "run not found"})).await;
+        return write_json_cors(
+            stream,
+            404,
+            "Not Found",
+            &json!({"error": "run not found"}),
+            cors,
+        )
+        .await;
     };
     let status = entry.request_stop();
-    write_json(
+    write_json_cors(
         stream,
         200,
         "OK",
         &json!({"run_id": run_id, "status": status}),
+        cors,
     )
     .await
 }
@@ -1236,16 +1562,18 @@ async fn handle_run_clarify(
     stream: &mut TcpStream,
     run_id: &str,
     body: &[u8],
+    cors: Option<&str>,
     state: &GatewayState,
 ) -> std::io::Result<()> {
     let parsed: ClarifyBody = match serde_json::from_slice(body) {
         Ok(b) => b,
         Err(err) => {
-            return write_json(
+            return write_json_cors(
                 stream,
                 400,
                 "Bad Request",
                 &json!({"error": format!("invalid JSON: {err}")}),
+                cors,
             )
             .await;
         }
@@ -1255,11 +1583,12 @@ async fn handle_run_clarify(
         .or(parsed.prompt_id)
         .filter(|s| !s.is_empty())
     else {
-        return write_json(
+        return write_json_cors(
             stream,
             400,
             "Bad Request",
             &json!({"error": "request_id is required"}),
+            cors,
         )
         .await;
     };
@@ -1271,16 +1600,24 @@ async fn handle_run_clarify(
         .get(run_id)
         .cloned();
     let Some(entry) = entry else {
-        return write_json(stream, 404, "Not Found", &json!({"error": "run not found"})).await;
+        return write_json_cors(
+            stream,
+            404,
+            "Not Found",
+            &json!({"error": "run not found"}),
+            cors,
+        )
+        .await;
     };
     if entry.submit_clarify(&req_id, parsed.execution_generation, parsed.answer) {
-        write_json(stream, 200, "OK", &json!({"status": "answered"})).await
+        write_json_cors(stream, 200, "OK", &json!({"status": "answered"}), cors).await
     } else {
-        write_json(
+        write_json_cors(
             stream,
             409,
             "Conflict",
             &json!({"error": "clarify request already settled"}),
+            cors,
         )
         .await
     }
@@ -1289,6 +1626,7 @@ async fn handle_run_clarify(
 async fn handle_run_events(
     stream: &mut TcpStream,
     run_id: &str,
+    cors: Option<&str>,
     state: &GatewayState,
 ) -> std::io::Result<()> {
     let entry = state
@@ -1299,12 +1637,25 @@ async fn handle_run_events(
         .get(run_id)
         .cloned();
     let Some(entry) = entry else {
-        return write_json(stream, 404, "Not Found", &json!({"error": "run not found"})).await;
+        return write_json_cors(
+            stream,
+            404,
+            "Not Found",
+            &json!({"error": "run not found"}),
+            cors,
+        )
+        .await;
     };
 
-    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
-    stream.write_all(headers.as_bytes()).await?;
-    stream.flush().await?;
+    let cors_headers = match cors {
+        Some(origin) => format!("Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\n"),
+        None => String::new(),
+    };
+    let headers = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{cors_headers}Connection: close\r\n\r\n"
+    );
+    write_all_timeout(stream, headers.as_bytes()).await?;
+    flush_timeout(stream).await?;
 
     let mut cursor = 0usize;
     loop {
@@ -1332,21 +1683,22 @@ async fn handle_run_events(
                 saw_terminal = true;
             }
             let line = format!("data: {}\n\n", event);
-            if stream.write_all(line.as_bytes()).await.is_err() {
+            if write_all_timeout(stream, line.as_bytes()).await.is_err() {
                 return Ok(());
             }
         }
-        if stream.flush().await.is_err() {
+        if flush_timeout(stream).await.is_err() {
             return Ok(());
         }
         if saw_terminal || terminal {
+            entry.mark_terminal_fetched();
             return Ok(());
         }
         if tokio::time::timeout(Duration::from_secs(SSE_KEEPALIVE_SECS), notified)
             .await
             .is_err()
-            && (stream.write_all(b": keepalive\n\n").await.is_err()
-                || stream.flush().await.is_err())
+            && (write_all_timeout(stream, b": keepalive\n\n").await.is_err()
+                || flush_timeout(stream).await.is_err())
         {
             return Ok(());
         }
@@ -1482,6 +1834,10 @@ async fn execute_run(
     )
     .await;
 
+    if let Some(ref db_id) = db_session_id {
+        let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.remember_db_session(&entry.session_id, db_id.clone());
+    }
     {
         let mut guard = session.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.history = history;
@@ -1938,6 +2294,7 @@ mod tests {
                 "test-api-key-0123456789".to_owned(),
                 "127.0.0.1".to_owned(),
                 Vec::new(),
+                Vec::new(),
                 Arc::new(McpPool::new()),
                 Duration::from_secs(HTTP_HEADER_TIMEOUT_SECS),
                 Duration::from_secs(HTTP_BODY_TIMEOUT_SECS),
@@ -2242,11 +2599,15 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn gateway_security_rejects_missing_short_or_empty_key_disabled_config_and_csrf_headers()
     {
-        // 1. Key validation (B1): missing, empty, 1-char, 15-char all refused; 16-char accepted.
+        // 1. Key validation (B1 + H1): missing, empty, short, placeholders, and low-entropy refused.
         assert!(validate_api_key(None).is_err());
         assert!(validate_api_key(Some("")).is_err());
         assert!(validate_api_key(Some("x")).is_err());
         assert!(validate_api_key(Some("123456789012345")).is_err());
+        assert!(validate_api_key(Some("your_api_key_here")).is_err());
+        assert!(validate_api_key(Some("changeme-please-1234")).is_err());
+        assert!(validate_api_key(Some("aaaaaaaaaaaaaaaa")).is_err());
+        assert!(validate_api_key(Some("abababababababab")).is_err());
         assert!(validate_api_key(Some("1234567890123456")).is_ok());
 
         // 2. serve() refuses missing key, short key, `--key ""` overriding config key, and `enabled: false` (B1 + H1).
@@ -2333,6 +2694,7 @@ mod tests {
                 ws.path().to_path_buf(),
                 valid_key.to_owned(),
                 "127.0.0.1".to_owned(),
+                vec!["hermes.lan".to_owned()],
                 vec!["https://allowed.example".to_owned()],
                 Arc::new(McpPool::new()),
                 Duration::from_secs(5),
@@ -2340,6 +2702,78 @@ mod tests {
             )
             .await;
         });
+
+        // C2: unauthenticated POST with spoofed 8 MiB Content-Length and 0 body bytes must fail
+        // immediately with 401 on the head without waiting for body or allocating 8 MiB.
+        let mut spoof_stream = TcpStream::connect(addr).await.unwrap();
+        spoof_stream
+            .write_all(
+                b"POST /v1/runs HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 8388608\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        spoof_stream.flush().await.unwrap();
+        let mut spoof_resp = Vec::new();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            spoof_stream.read_to_end(&mut spoof_resp),
+        )
+        .await
+        .expect("unauthenticated spoofed Content-Length must reject immediately")
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&spoof_resp).starts_with("HTTP/1.1 401"),
+            "expected 401 before reading body, got: {}",
+            String::from_utf8_lossy(&spoof_resp)
+        );
+
+        // C6: OPTIONS preflight with allowed Origin returns 204 + ACAO/ACAM/ACAH without auth;
+        // disallowed Origin returns 403.
+        let mut preflight_ok = TcpStream::connect(addr).await.unwrap();
+        preflight_ok
+            .write_all(
+                b"OPTIONS /v1/runs HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://allowed.example\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut pf_raw = Vec::new();
+        preflight_ok.read_to_end(&mut pf_raw).await.unwrap();
+        let pf_text = String::from_utf8_lossy(&pf_raw);
+        assert!(pf_text.starts_with("HTTP/1.1 204"), "{pf_text}");
+        assert!(
+            pf_text.contains("Access-Control-Allow-Origin: https://allowed.example"),
+            "{pf_text}"
+        );
+        assert!(
+            pf_text.contains("Access-Control-Allow-Headers: Authorization, Content-Type"),
+            "{pf_text}"
+        );
+
+        let (st_pf_bad, _) = raw_http(
+            addr,
+            b"OPTIONS /v1/runs HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(st_pf_bad, 403);
+
+        // C6 + H6: GET /health with allowed LAN Host (`allowed_hosts`) and allowed Origin returns
+        // 200 with `Access-Control-Allow-Origin` and `Vary: Origin`.
+        let mut lan_req = TcpStream::connect(addr).await.unwrap();
+        lan_req
+            .write_all(
+                b"GET /health HTTP/1.1\r\nHost: hermes.lan:8642\r\nOrigin: https://allowed.example\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut lan_raw = Vec::new();
+        lan_req.read_to_end(&mut lan_raw).await.unwrap();
+        let lan_text = String::from_utf8_lossy(&lan_raw);
+        assert!(lan_text.starts_with("HTTP/1.1 200"), "{lan_text}");
+        assert!(
+            lan_text.contains("Access-Control-Allow-Origin: https://allowed.example"),
+            "{lan_text}"
+        );
+        assert!(lan_text.contains("Vary: Origin"), "{lan_text}");
 
         // Disallowed Origin -> 403
         let (st, _) = raw_http(
@@ -2405,6 +2839,7 @@ mod tests {
                 valid_key.to_owned(),
                 "127.0.0.1".to_owned(),
                 Vec::new(),
+                Vec::new(),
                 Arc::new(McpPool::new()),
                 Duration::from_millis(150),
                 Duration::from_millis(150),
@@ -2446,10 +2881,19 @@ mod tests {
 
         gw.abort();
 
-        // C2: RunStore evicts completed runs even when the head run is still active.
+        // C2 + H5: RunStore evicts already-fetched terminal runs before unfetched ones.
         let mut store = RunStore::new();
         let active_head = Arc::new(RunEntry::new("run_head".into(), "s0".into()));
         store.insert("run_head".into(), Arc::clone(&active_head));
+        let unfetched = Arc::new(RunEntry::new("run_unfetched".into(), "su".into()));
+        unfetched.finish(
+            "completed",
+            Some("keep".into()),
+            0,
+            0,
+            json!({"event": "run.completed"}),
+        );
+        store.insert("run_unfetched".into(), unfetched);
         for i in 0..(MAX_RETAINED_RUNS + 10) {
             let id = format!("run_done_{i}");
             let e = Arc::new(RunEntry::new(id.clone(), format!("s{i}")));
@@ -2460,17 +2904,38 @@ mod tests {
                 0,
                 json!({"event": "run.completed"}),
             );
+            e.mark_terminal_fetched();
             store.insert(id, e);
         }
         assert!(store.by_id.contains_key("run_head"));
+        assert!(
+            store.by_id.contains_key("run_unfetched"),
+            "fetched terminal runs should be evicted before unfetched ones"
+        );
         assert_eq!(store.by_id.len(), MAX_RETAINED_RUNS);
 
-        // C2: SessionStore caps idle sessions and RunEntry caps retained events.
+        // C2 + C3: SessionStore skips entries held by a spawned task (strong_count > 1), and
+        // preserves `db_session_id` across in-RAM eviction so SQLite history can be restored.
         let mut sessions = SessionStore::new();
+        let pinned = sessions.get_or_create("sess_pinned");
+        let saved = sessions.get_or_create("sess_saved");
+        saved.state.lock().unwrap().db_session_id = Some("db-sess-42".into());
+        drop(saved);
         for i in 0..(MAX_RETAINED_SESSIONS + 20) {
             let _ = sessions.get_or_create(&format!("sess_{i}"));
         }
         assert_eq!(sessions.by_id.len(), MAX_RETAINED_SESSIONS);
+        assert!(
+            sessions.by_id.contains_key("sess_pinned"),
+            "session held by a spawned run must not be evicted before acquiring lock"
+        );
+        drop(pinned);
+        let restored = sessions.get_or_create("sess_saved");
+        assert_eq!(
+            restored.state.lock().unwrap().db_session_id.as_deref(),
+            Some("db-sess-42"),
+            "evicted session must retain db_session_id for SQLite history restoration"
+        );
 
         let ev_entry = Arc::new(RunEntry::new("run_ev".into(), "s".into()));
         for i in 0..(MAX_EVENTS_PER_RUN + 50) {

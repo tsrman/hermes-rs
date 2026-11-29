@@ -860,19 +860,28 @@ async fn run_child_inner(spec: ChildRunSpec<'_>, family: &Family<'_>) -> ChildRu
                     history: Some(done.into_history()),
                 };
             }
-            Ok(TurnOutcome::IterationLimit) => {
+            Ok(TurnOutcome::IterationLimit(done)) => {
+                api_calls += done.assistant_messages();
+                let (i, o) = done.usage();
+                input_tokens += i;
+                output_tokens += o;
+                let summary = if limit_text.is_empty() {
+                    done.final_text()
+                } else {
+                    limit_text
+                };
                 return ChildRun {
                     subagent_id,
                     status: "completed",
                     exit_reason: "max_iterations",
-                    summary: limit_text,
+                    summary,
                     error: None,
-                    api_calls: api_calls + delegation.settings.max_iterations as usize,
+                    api_calls,
                     input_tokens,
                     output_tokens,
                     trace,
                     missed_steer: Vec::new(),
-                    history: None,
+                    history: Some(done.into_history()),
                 };
             }
             Err(error) => {

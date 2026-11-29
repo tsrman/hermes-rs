@@ -109,7 +109,7 @@ pub(crate) fn schema(tools: &[&str]) -> Value {
         }
         #[cfg(not(unix))]
         text.push_str(
-            "\n\nBuilt-in RustPython + Office/Document/HTTP helpers (no system Python or Office required): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, http_request`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; enforced by SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled).",
+            "\n\nBuilt-in RustPython + Office/Document/HTTP helpers (no system Python or Office required): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, http_request`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).",
         );
         function["description"] = Value::String(text);
     }
@@ -1068,6 +1068,50 @@ async fn dispatch_sandbox_tool(
             "pptx_write" => office_tools::pptx_write(workspace_root, cx.options.profile, raw_args),
             _ => excel_tools::xlsx_write(workspace_root, cx.options.profile, raw_args),
         });
+    }
+
+    if name == "terminal_argv" {
+        if !allowed_tools.contains(&"terminal") {
+            return Ok(json!({"error": "terminal is not available in execute_code"}));
+        }
+        let mut args = match raw_args {
+            Value::Object(map) => map.clone(),
+            _ => Map::new(),
+        };
+        args.retain(|_, value| !value.is_null());
+        let text = Value::Object(args).to_string();
+        let workspace = crate::file_tools::FileWorkspace::new(cx.options.root, cx.options.profile);
+        let default_settings = crate::terminal::TerminalSettings::default();
+        let settings = cx.options.terminal_env.unwrap_or(&default_settings);
+        let session = cx
+            .options
+            .state_scope
+            .or(cx.options.session_id)
+            .unwrap_or("default");
+        let approval_timeout = cx
+            .options
+            .terminal_approval_timeout_secs
+            .or(cx.options.approval_timeout_secs);
+        let live = cx.tool_output.clone();
+        let outcome = tokio::time::timeout_at(
+            deadline.into(),
+            crate::terminal::execute_argv(
+                &workspace,
+                &text,
+                approval_timeout,
+                settings,
+                session,
+                cx.options.approval_policy,
+                live,
+                cx.approve,
+            ),
+        )
+        .await;
+        *calls += 1;
+        return match outcome {
+            Ok(value) => Ok(value),
+            Err(_) => Err(()),
+        };
     }
 
     if !allowed_tools.contains(&name) {
@@ -2251,8 +2295,35 @@ mod tests {
     #[tokio::test]
     async fn sandbox_http_request_ignores_env_proxy_and_pins_dns() {
         use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::LazyLock;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
+
+        // H7: serialize process-wide proxy env mutations inside this test binary and restore on drop.
+        static PROXY_ENV_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+            LazyLock::new(|| tokio::sync::Mutex::new(()));
+        struct ProxyEnvGuard {
+            prev_http: Option<std::ffi::OsString>,
+            prev_lower: Option<std::ffi::OsString>,
+            prev_no: Option<std::ffi::OsString>,
+        }
+        impl Drop for ProxyEnvGuard {
+            fn drop(&mut self) {
+                match self.prev_http.take() {
+                    Some(v) => std::env::set_var("HTTP_PROXY", v),
+                    None => std::env::remove_var("HTTP_PROXY"),
+                }
+                match self.prev_lower.take() {
+                    Some(v) => std::env::set_var("http_proxy", v),
+                    None => std::env::remove_var("http_proxy"),
+                }
+                match self.prev_no.take() {
+                    Some(v) => std::env::set_var("NO_PROXY", v),
+                    None => std::env::remove_var("NO_PROXY"),
+                }
+            }
+        }
+        let _env_lock = PROXY_ENV_LOCK.lock().await;
 
         let target_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let target_addr = target_listener.local_addr().unwrap();
@@ -2286,9 +2357,11 @@ mod tests {
             }
         });
 
-        let prev_http = std::env::var_os("HTTP_PROXY");
-        let prev_lower = std::env::var_os("http_proxy");
-        let prev_no = std::env::var_os("NO_PROXY");
+        let _env_guard = ProxyEnvGuard {
+            prev_http: std::env::var_os("HTTP_PROXY"),
+            prev_lower: std::env::var_os("http_proxy"),
+            prev_no: std::env::var_os("NO_PROXY"),
+        };
         let proxy_url = format!("http://{proxy_addr}");
         std::env::set_var("HTTP_PROXY", &proxy_url);
         std::env::set_var("http_proxy", &proxy_url);
@@ -2309,18 +2382,7 @@ mod tests {
         .await
         .unwrap();
 
-        match prev_http {
-            Some(v) => std::env::set_var("HTTP_PROXY", v),
-            None => std::env::remove_var("HTTP_PROXY"),
-        }
-        match prev_lower {
-            Some(v) => std::env::set_var("http_proxy", v),
-            None => std::env::remove_var("http_proxy"),
-        }
-        match prev_no {
-            Some(v) => std::env::set_var("NO_PROXY", v),
-            None => std::env::remove_var("NO_PROXY"),
-        }
+        drop(_env_guard);
 
         assert_eq!(res["status"], 200, "{res}");
         assert_eq!(res["body_b64"], "ZGlyZWN0", "{res}");

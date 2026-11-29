@@ -612,10 +612,14 @@ where
     if !root.is_absolute() || request.max_turns == 0 {
         return Err("invalid gateway request".into());
     }
+    let mut resumed_from_db = false;
     let mut writer = if let Some(home) = home {
         if let Some(existing) = db_session_id.as_deref() {
             match block_in_place(|| SessionWriter::prepare_resume(home, existing)) {
-                Ok(w) => Some(w),
+                Ok(w) => {
+                    resumed_from_db = true;
+                    Some(w)
+                }
                 Err(_) => Some(
                     block_in_place(|| SessionWriter::prepare(home))
                         .map_err(|error| error.to_string())?,
@@ -630,6 +634,14 @@ where
     } else {
         None
     };
+
+    // C3: if the in-memory SessionEntry was evicted while its `db_session_id` was retained,
+    // restore conversation history from SQLite before running the next turn.
+    if resumed_from_db && history.is_empty() {
+        if let Some(w) = writer.as_mut() {
+            *history = w.take_history();
+        }
+    }
 
     if let Some(msgs) = seed_history {
         if !msgs.is_empty() {
@@ -873,17 +885,30 @@ where
                 output_tokens,
             })
         }
-        Ok(TurnOutcome::IterationLimit) => {
-            let output = if iteration_summary.trim().is_empty() {
-                "Iteration limit reached without a final response.".to_owned()
-            } else {
+        Ok(TurnOutcome::IterationLimit(turn)) => {
+            let (input_tokens, output_tokens) = turn.usage();
+            let final_resp = turn.final_response().to_owned();
+            if let Some(mut w) = writer.take() {
+                match block_in_place(|| w.save(&turn, root)) {
+                    Ok(saved_id) => *db_session_id = Some(saved_id),
+                    Err(err) => {
+                        eprintln!("gateway iteration-limit session save failed: {err}");
+                    }
+                }
+            }
+            *history = turn.into_history();
+            let output = if !final_resp.trim().is_empty() {
+                final_resp
+            } else if !iteration_summary.trim().is_empty() {
                 iteration_summary
+            } else {
+                "Iteration limit reached without a final response.".to_owned()
             };
             Ok(GatewayTurnResult {
                 status: GatewayTurnStatus::Failed(output.clone()),
                 output,
-                input_tokens: last_prompt_tokens,
-                output_tokens: 0,
+                input_tokens: input_tokens.max(last_prompt_tokens),
+                output_tokens,
             })
         }
         Err(TurnError::Provider(ProviderError::HttpStatus(code))) => {
@@ -1627,7 +1652,7 @@ where
             }
             Ok(130)
         }
-        TurnOutcome::IterationLimit => {
+        TurnOutcome::IterationLimit(_) => {
             if !shared_mcp {
                 mcp.shutdown().await;
             }

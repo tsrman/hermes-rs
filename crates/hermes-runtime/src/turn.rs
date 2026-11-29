@@ -40,7 +40,7 @@ pub enum TurnError {
 pub enum TurnOutcome {
     Completed(CompletedTurn),
     Interrupted(CompletedTurn),
-    IterationLimit,
+    IterationLimit(CompletedTurn),
 }
 
 pub struct CompletedTurn {
@@ -137,6 +137,10 @@ fn is_timeout_provider_error(error: &ProviderError) -> bool {
 }
 
 impl TurnHistory {
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
     pub fn is_compacted(&self) -> bool {
         self.compaction.is_some()
     }
@@ -1348,8 +1352,28 @@ where
     {
         return Err(TurnError::InvalidIterationSummary);
     }
+    if let Some(u) = summary.usage {
+        usage.0 = usage.0.saturating_add(u.input_tokens);
+        usage.1 = usage.1.saturating_add(u.output_tokens);
+        last_context = (u.input_tokens, false);
+    }
+    let scrubbed = redact_assistant_reply(&summary.content, options.keep_phone_numbers);
+    messages.push(json!({"role": "assistant", "content": scrubbed}));
     on_event(TurnEvent::Text(&summary.content));
-    Ok(TurnOutcome::IterationLimit)
+    let appended = messages.split_off(first_new_message);
+    messages.remove(0);
+    Ok(TurnOutcome::IterationLimit(CompletedTurn {
+        model: route.model.clone(),
+        final_response: summary.content,
+        system_prompt,
+        replayed_history: original.unwrap_or(messages),
+        messages: appended,
+        compaction: history.compaction,
+        input_tokens: usage.0,
+        output_tokens: usage.1,
+        context_tokens: last_context.0,
+        context_estimated: last_context.1,
+    }))
 }
 
 /// Replace the early part of `sent` with a summary, over the span the reference's compressor would
