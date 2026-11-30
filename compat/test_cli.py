@@ -50,6 +50,7 @@ class CliTest(unittest.TestCase):
             "test_max_attempts_is_capped_at_ten": "pressure_long",
             "test_mid_turn_summary_failure_arms_cooldown_and_keeps_history": "pressure_summary_fail",
             "test_ineffective_summary_growth_trips_two_strike_breaker": "pressure_summary_grow",
+            "test_mid_turn_answer_in_place_of_a_summary_is_rejected": "pressure_summary_answer",
             "test_incompressible_prefix_over_threshold_trips_two_strike_breaker": "pressure_long",
             "test_the_stored_reply_is_scrubbed_before_the_next_request": "reply_secrets",
             "test_the_phone_option_keeps_numbers_in_the_stored_reply_only": "reply_secrets",
@@ -655,6 +656,16 @@ class CliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         summaries = [r for r in recorded if r["messages"][0]["content"].startswith("Summarize completed")]
         self.assertEqual(len(summaries), 1, f"expected cooldown after first failure, got {len(summaries)} summaries")
+        self.assertNotIn("[CONTEXT SUMMARY]", json.dumps(recorded[-1]["messages"]))
+
+    def test_mid_turn_answer_in_place_of_a_summary_is_rejected(self):
+        # The summarizer answers an old request (`finish_reason: stop`, shorter than what it would replace).
+        config = "compression:\n  threshold_tokens: '50'\n  protect_first_n: 1\n  max_attempts: 10\n"
+        result, recorded = self.chat_with_profile(extra_config=config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        summaries = [r for r in recorded if r["messages"][0]["content"].startswith("Summarize completed")]
+        self.assertEqual(len(summaries), 1, f"expected cooldown after the rejected reply, got {len(summaries)}")
+        self.assertNotIn("RSL-8045", json.dumps(recorded))
         self.assertNotIn("[CONTEXT SUMMARY]", json.dumps(recorded[-1]["messages"]))
 
     def test_ineffective_summary_growth_trips_two_strike_breaker(self):
