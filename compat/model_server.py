@@ -9,6 +9,9 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # What the `reply_secrets` scenario says, with a made-up phone number and key.
+# The least the runtime accepts as a summary: most of the headings it asks for.
+SUMMARY = ("## Historical Task Snapshot\n## Goal\n## Completed Actions\n## Active State\n## Blocked\n"
+           "## Critical Context\nEarlier turns resolved the fixture checks.")
 REPLY_SECRETS = "Calling +15551234567 with key sk-abcdefghijklmnop1234567890 now."
 
 class Handler(BaseHTTPRequestHandler):
@@ -312,7 +315,7 @@ class Handler(BaseHTTPRequestHandler):
             if scenario in ("overflow_midturn", "pressure_midturn"):
                 wants_tool = not summarizing and raw_tools < 3 and "[CONTEXT SUMMARY]" not in json.dumps(messages)
                 call_id = f"midturn-call-{len(self.server.requests)}"
-            if scenario in ("pressure_long", "pressure_summary_fail", "pressure_summary_grow"):
+            if scenario in ("pressure_long", "pressure_summary_fail", "pressure_summary_grow", "pressure_summary_answer"):
                 # Tool calls until ten requests have been made, however much was compressed meanwhile.
                 wants_tool = not summarizing and len(self.server.requests) <= 10
                 call_id = f"long-call-{len(self.server.requests)}"
@@ -330,12 +333,14 @@ class Handler(BaseHTTPRequestHandler):
                 "[CRON_FAILURE]\nchild task failed" if scenario == "cron_failure" else (
                     REPLY_SECRETS if scenario == "reply_secrets" else (final_text or "Ответ модели")))}
             finish_reason = "stop"
-        if scenario in ("compact", "compact_failure", "overflow", "overflow_tools", "overflow_midturn", "pressure_midturn", "pressure_long", "pressure_summary_fail", "pressure_summary_grow") and messages[0]["content"].startswith("Summarize completed conversation history"):
-            message["content"] = "Earlier turns resolved the fixture checks."
+        if scenario in ("compact", "compact_failure", "overflow", "overflow_tools", "overflow_midturn", "pressure_midturn", "pressure_long", "pressure_summary_fail", "pressure_summary_grow", "pressure_summary_answer") and messages[0]["content"].startswith("Summarize completed conversation history"):
+            message["content"] = SUMMARY
             if scenario in ("compact_failure", "pressure_summary_fail"):
                 finish_reason = "length"
             elif scenario == "pressure_summary_grow":
-                message["content"] = "Oversized summary " + ("x" * 20000)
+                message["content"] = SUMMARY + ("x" * 20000)
+            elif scenario == "pressure_summary_answer":
+                message["content"] = "RSL-8045"  # the answer to an old request instead of a summary
         if not body.get("stream"):
             self.send_json(200, {
                 **common,
@@ -385,7 +390,7 @@ def main():
         "text", "tool", "partial_tool", "stall", "tool_retry", "tool_rate_limit",
         "fallback_after_tool", "fallback_auth", "partial_text", "disconnect_once",
         "iteration_limit", "iteration_summary_tool", "partial_after_tool", "stall_on_resume", "burst", "skill",
-        "compact", "compact_failure", "local_tools", "overflow", "overflow_tools", "overflow_midturn", "pressure_midturn", "mcp", "mcp_resources", "mcp_media_and_spillover", "mcp_sse_prompts", "mcp_old_name", "mcp_slow", "web", "web_extract", "memory", "cron_failure", "todo", "delegate", "code", "reply_secrets", "pressure_long", "pressure_summary_fail", "pressure_summary_grow", "stall_identical_calls", "stall_continue_intent", "stall_degenerate_final",
+        "compact", "compact_failure", "local_tools", "overflow", "overflow_tools", "overflow_midturn", "pressure_midturn", "mcp", "mcp_resources", "mcp_media_and_spillover", "mcp_sse_prompts", "mcp_old_name", "mcp_slow", "web", "web_extract", "memory", "cron_failure", "todo", "delegate", "code", "reply_secrets", "pressure_long", "pressure_summary_fail", "pressure_summary_grow", "pressure_summary_answer", "stall_identical_calls", "stall_continue_intent", "stall_degenerate_final",
     ), default="text")
     args = parser.parse_args()
     if bool(args.tls_cert) != bool(args.tls_key):

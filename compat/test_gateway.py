@@ -13,6 +13,8 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
+from model_server import SUMMARY
+
 
 ROOT = Path(__file__).resolve().parent.parent
 BINARY = ROOT / "target" / "debug" / ("hsr.exe" if os.name == "nt" else "hsr")
@@ -617,7 +619,7 @@ class GatewayCliTest(unittest.TestCase):
         def script(messages, chunk, event):
             if messages[0]["content"].startswith("Summarize completed conversation history"):
                 compactions.append(messages)
-                return self._done(chunk, event, "SUMMARY")
+                return self._done(chunk, event, SUMMARY)
             self._done(chunk, event, "ok")
 
         base, _, _ = self._streaming_gateway(script, {
@@ -635,6 +637,28 @@ class GatewayCliTest(unittest.TestCase):
         self.assertEqual([r for r in rows if r[0] == "user"],
                          [("user", t, 1) for t in ("one", "one more", "one again", "one again")])
         self.assertEqual(len(rows), 8)
+
+    def test_an_answer_in_place_of_a_summary_leaves_the_caller_history_whole(self):
+        compactions, answers = [], []
+
+        def script(messages, chunk, event):
+            if messages[0]["content"].startswith("Summarize completed conversation history"):
+                compactions.append(messages)
+                return self._done(chunk, event, "RSL-8045")
+            answers.append(messages)
+            self._done(chunk, event, "ok")
+
+        base, _, _ = self._streaming_gateway(script, {
+            "compression": {"enabled": True, "threshold_tokens": 8000, "protect_last_n": 2},
+            "model": {"provider": "custom", "base_url": "REPLACED", "default": "fixture",
+                      "api_key": "test-model-key", "context_length": 64000}})
+        history = self._talk(*(f"{n} " + "word " * 400 for n in range(40)))
+        self._ask(base, "last", "s", history)
+        self.assertEqual(len(compactions), 1)
+        user = compactions[0][1]["content"]
+        self.assertTrue(user.startswith("TRANSCRIPT TO SUMMARIZE"))
+        self.assertNotIn("word", user.split("</transcript>")[1])
+        self.assertEqual([m["content"] for m in answers[-1][1:]], [m["content"] for m in history] + ["last"])
 
     def test_a_session_in_use_elsewhere_is_continued_in_a_copy(self):
         base, requests, _ = self._streaming_gateway(self._echo)
