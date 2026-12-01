@@ -14,7 +14,7 @@ mod setup_state;
 mod state;
 mod workspace;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::mpsc::Receiver;
 use std::time::Duration;
@@ -32,8 +32,9 @@ use hermes_runtime::local_owner::ApprovalScope;
 
 use crate::editor::TextBuffer;
 use crate::feed_render::{
-    render_markdown_blocks, render_selectable_feed_text, FeedLayoutSnapshot, FeedTextKey,
-    FeedTextSelection,
+    clamp_point_inside_box, extract_selected_text_from_segments, render_markdown_blocks,
+    render_selectable_feed_text, resolve_drag_target_box, DragHitTarget, FeedCursor,
+    FeedLayoutSnapshot, FeedTextBox, FeedTextKey, FeedTextSelection,
 };
 use crate::input_helpers::{
     format_quote_insertion, format_running_elapsed, render_buffer_input, shortcut_letter,
@@ -59,7 +60,7 @@ pub(crate) struct HermesAppView {
     pub(crate) input_target: InputTarget,
     pub(crate) input_layouts: HashMap<InputTarget, InputLayoutSnapshot>,
     dragging_input: Option<InputTarget>,
-    pub(crate) feed_layouts: HashMap<FeedTextKey, FeedLayoutSnapshot>,
+    pub(crate) feed_layouts: BTreeMap<FeedTextKey, FeedLayoutSnapshot>,
     pub(crate) feed_selection: Option<FeedTextSelection>,
     feed_scroll: ScrollHandle,
     feed_follow_bottom: bool,
@@ -125,7 +126,7 @@ impl HermesAppView {
             input_target: initial_target,
             input_layouts: HashMap::new(),
             dragging_input: None,
-            feed_layouts: HashMap::new(),
+            feed_layouts: BTreeMap::new(),
             feed_selection: None,
             feed_scroll: ScrollHandle::new(),
             feed_follow_bottom: true,
@@ -401,14 +402,61 @@ impl HermesAppView {
 
     fn hit_test_feed(&self, key: FeedTextKey, position: Point<Pixels>) -> Option<(usize, usize)> {
         let snap = self.feed_layouts.get(&key)?;
-        let raw = match snap.layout.index_for_position(position) {
+        let bounds = snap.layout.bounds();
+        let (cx, cy) = clamp_point_inside_box(
+            f32::from(position.x),
+            f32::from(position.y),
+            f32::from(bounds.left()),
+            f32::from(bounds.top()),
+            f32::from(bounds.right()),
+            f32::from(bounds.bottom()),
+        );
+        let clamped = Point::new(px(cx), px(cy));
+        let mut raw = match snap.layout.index_for_position(clamped) {
             Ok(i) | Err(i) => i,
         };
+        // Guard against GPUI's exact-line-bottom `Err(0)` quirk on internal wrapped lines.
+        if raw == 0 && clamped.y > bounds.top() + px(2.0) && clamped.x > bounds.left() + px(2.0) {
+            let nudged = Point::new(clamped.x, (clamped.y - px(0.5)).max(bounds.top()));
+            raw = match snap.layout.index_for_position(nudged) {
+                Ok(i) | Err(i) => i,
+            };
+        }
         let mut idx = raw.min(snap.text.len());
         while idx > 0 && !snap.text.is_char_boundary(idx) {
             idx -= 1;
         }
         Some((idx, snap.text.len()))
+    }
+
+    fn hit_test_feed_drag(
+        &self,
+        anchor: FeedCursor,
+        position: Point<Pixels>,
+    ) -> Option<FeedCursor> {
+        let boxes: Vec<FeedTextBox> = self
+            .feed_layouts
+            .iter()
+            .map(|(&key, snap)| {
+                let b = snap.layout.bounds();
+                FeedTextBox {
+                    key,
+                    left: f32::from(b.left()),
+                    top: f32::from(b.top()),
+                    right: f32::from(b.right()),
+                    bottom: f32::from(b.bottom()),
+                    text_len: snap.text.len(),
+                }
+            })
+            .collect();
+        match resolve_drag_target_box(f32::from(position.x), f32::from(position.y), anchor, &boxes)?
+        {
+            DragHitTarget::Boundary(cursor) => Some(cursor),
+            DragHitTarget::Inside { key, x, y } => {
+                let (offset, _) = self.hit_test_feed(key, Point::new(px(x), px(y)))?;
+                Some(FeedCursor { key, offset })
+            }
+        }
     }
 
     pub(crate) fn handle_feed_mouse_down(
@@ -426,14 +474,14 @@ impl HermesAppView {
         let Some((idx, len)) = self.hit_test_feed(key, event.position) else {
             return;
         };
+        let clicked = FeedCursor { key, offset: idx };
         match event.click_count {
             0 | 1 => {
                 if event.modifiers.shift {
-                    if let Some(prev) = self.feed_selection.filter(|s| s.key == key) {
+                    if let Some(prev) = self.feed_selection {
                         self.feed_selection = Some(FeedTextSelection {
-                            key,
                             anchor: prev.anchor,
-                            focus: idx,
+                            focus: clicked,
                             dragging: true,
                         });
                         cx.notify();
@@ -441,9 +489,8 @@ impl HermesAppView {
                     }
                 }
                 self.feed_selection = Some(FeedTextSelection {
-                    key,
-                    anchor: idx,
-                    focus: idx,
+                    anchor: clicked,
+                    focus: clicked,
                     dragging: true,
                 });
             }
@@ -451,18 +498,16 @@ impl HermesAppView {
                 if let Some(snap) = self.feed_layouts.get(&key) {
                     let (start, end) = word_bounds_at(&snap.text, idx);
                     self.feed_selection = Some(FeedTextSelection {
-                        key,
-                        anchor: start,
-                        focus: end,
+                        anchor: FeedCursor { key, offset: start },
+                        focus: FeedCursor { key, offset: end },
                         dragging: false,
                     });
                 }
             }
             _ => {
                 self.feed_selection = Some(FeedTextSelection {
-                    key,
-                    anchor: 0,
-                    focus: len,
+                    anchor: FeedCursor { key, offset: 0 },
+                    focus: FeedCursor { key, offset: len },
                     dragging: false,
                 });
             }
@@ -472,9 +517,12 @@ impl HermesAppView {
 
     pub(crate) fn selected_feed_text(&self) -> Option<String> {
         let sel = self.feed_selection?;
-        let range = sel.range()?;
-        let snap = self.feed_layouts.get(&sel.key)?;
-        snap.text.get(range).map(str::to_owned)
+        extract_selected_text_from_segments(
+            sel,
+            self.feed_layouts
+                .iter()
+                .map(|(&key, snap)| (key, snap.text.as_str())),
+        )
     }
 
     pub(crate) fn quote_text_into_composer(
@@ -538,17 +586,13 @@ impl HermesAppView {
             }
             if event.pressed_button != Some(MouseButton::Left) {
                 sel.dragging = false;
-                self.feed_selection = if sel.anchor == sel.focus {
-                    None
-                } else {
-                    Some(sel)
-                };
+                self.feed_selection = if sel.is_empty() { None } else { Some(sel) };
                 cx.notify();
                 return;
             }
-            if let Some((idx, _)) = self.hit_test_feed(sel.key, event.position) {
-                if sel.focus != idx {
-                    sel.focus = idx;
+            if let Some(cursor) = self.hit_test_feed_drag(sel.anchor, event.position) {
+                if sel.focus != cursor {
+                    sel.focus = cursor;
                     self.feed_selection = Some(sel);
                     cx.notify();
                 }
@@ -1624,7 +1668,7 @@ impl Render for HermesAppView {
                 FeedRow::Assistant(text) => {
                     let copy_reply = text.clone();
                     let row_has_selection = active_feed_sel
-                        .is_some_and(|sel| sel.key.row_idx == row_idx && sel.range().is_some());
+                        .is_some_and(|sel| !sel.dragging && sel.touches_row(row_idx));
                     let blocks = render_markdown_blocks(
                         row_idx,
                         text,
@@ -1921,10 +1965,13 @@ impl Render for HermesAppView {
         };
 
         // Scrollable feed or Setup screen
-        if self.feed_follow_bottom {
+        if self.feed_follow_bottom && self.feed_selection.is_none() {
             self.feed_scroll.scroll_to_bottom();
         }
         let main_body = if let Some(setup_el) = setup_view {
+            // Setup screen replaces `feed_ui`, so clear un-mounted feed layouts to avoid hitting
+            // un-prepainted TextLayouts.
+            self.feed_layouts.clear();
             setup_el.into_any_element()
         } else {
             div()
@@ -1934,6 +1981,14 @@ impl Render for HermesAppView {
                 .min_h(px(0.0))
                 .overflow_y_scroll()
                 .track_scroll(&self.feed_scroll)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, _, cx| {
+                        if view.feed_selection.take().is_some() {
+                            cx.notify();
+                        }
+                    }),
+                )
                 .on_scroll_wheel(cx.listener(|view, ev: &ScrollWheelEvent, _, _| {
                     let dy = ev.delta.pixel_delta(px(20.0)).y;
                     if dy > px(0.0) {
@@ -1946,7 +2001,9 @@ impl Render for HermesAppView {
                         }
                     }
                 }))
-                .p_4()
+                .px_4()
+                .pt_4()
+                .pb(px(56.0))
                 .flex()
                 .flex_col()
                 .gap_2()
@@ -2337,13 +2394,23 @@ impl Render for HermesAppView {
                                     ),
                             ),
                     )
-                    // Scrollable feed or in-app Setup screen
-                    .child(main_body)
-                    // Pending approval, clarify modal, `@` / `/` completion popup, selection quote bar, or attached files bar
+                    // Scrollable feed or in-app Setup screen (selection action bar floats inside
+                    // this relative wrapper so appearing/disappearing never shifts feed layout).
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(main_body)
+                            .children(selection_action_panel),
+                    )
+                    // Pending approval, clarify modal, `@` / `/` completion popup, or attached files bar
                     .children(approval_panel)
                     .children(clarify_panel)
                     .children(completion_panel)
-                    .children(selection_action_panel)
                     .children(attachments_panel)
                     // Composer bar
                     .child(
@@ -2461,11 +2528,7 @@ impl Render for HermesAppView {
                     view.dragging_input = None;
                     if let Some(mut sel) = view.feed_selection {
                         sel.dragging = false;
-                        view.feed_selection = if sel.anchor == sel.focus {
-                            None
-                        } else {
-                            Some(sel)
-                        };
+                        view.feed_selection = if sel.is_empty() { None } else { Some(sel) };
                         cx.notify();
                     }
                 }),

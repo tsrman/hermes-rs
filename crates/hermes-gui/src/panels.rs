@@ -1178,6 +1178,12 @@ impl HermesAppView {
         let _ = (
             bg_sidebar, bg_card, bg_user, border, text_main, text_dim, accent, green, red, amber,
         );
+        if self
+            .feed_selection
+            .is_none_or(|sel| sel.dragging || sel.is_empty())
+        {
+            return None;
+        }
         (self.selected_feed_text().and_then(|sel_text| {
             if sel_text.trim().is_empty() {
                 return None;
@@ -1186,19 +1192,25 @@ impl HermesAppView {
             let copy_sel = sel_text.clone();
             Some(
                 div()
-                    .mx_4()
-                    .mb_2()
+                    .absolute()
+                    .bottom(px(8.0))
+                    .left_4()
+                    .right_4()
                     .px_3()
                     .py_2()
                     .rounded_md()
                     .bg(rgb(0x162233))
                     .border_1()
                     .border_color(accent)
+                    .shadow_md()
                     .flex()
                     .flex_row()
                     .items_center()
                     .justify_between()
                     .gap_2()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .child(
                         div()
                             .flex_1()

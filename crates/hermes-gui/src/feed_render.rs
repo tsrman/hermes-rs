@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use gpui::{
     div, prelude::*, px, rgb, ClipboardItem, Context, FontStyle, FontWeight, HighlightStyle,
@@ -12,7 +12,7 @@ use crate::markdown::{
 use crate::math_render::render_math_formula;
 use crate::HermesAppView;
 
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub(crate) struct FeedTextKey {
     pub(crate) row_idx: usize,
     pub(crate) block_idx: usize,
@@ -25,23 +25,232 @@ pub(crate) struct FeedLayoutSnapshot {
     pub(crate) layout: TextLayout,
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub(crate) struct FeedCursor {
+    pub(crate) key: FeedTextKey,
+    pub(crate) offset: usize,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FeedTextSelection {
-    pub(crate) key: FeedTextKey,
-    pub(crate) anchor: usize,
-    pub(crate) focus: usize,
+    pub(crate) anchor: FeedCursor,
+    pub(crate) focus: FeedCursor,
     pub(crate) dragging: bool,
 }
 
 impl FeedTextSelection {
-    pub(crate) fn range(&self) -> Option<std::ops::Range<usize>> {
-        let (start, end) = if self.anchor <= self.focus {
-            (self.anchor, self.focus)
-        } else {
-            (self.focus, self.anchor)
-        };
-        (start < end).then_some(start..end)
+    pub(crate) fn is_empty(&self) -> bool {
+        self.anchor == self.focus
     }
+
+    pub(crate) fn ordered(&self) -> Option<(FeedCursor, FeedCursor)> {
+        if self.anchor == self.focus {
+            return None;
+        }
+        if self.anchor <= self.focus {
+            Some((self.anchor, self.focus))
+        } else {
+            Some((self.focus, self.anchor))
+        }
+    }
+
+    /// Selected byte range within a single selectable segment `key` of byte length `text_len`.
+    pub(crate) fn range_for(
+        &self,
+        key: FeedTextKey,
+        text_len: usize,
+    ) -> Option<std::ops::Range<usize>> {
+        let (start, end) = self.ordered()?;
+        if key < start.key || key > end.key || text_len == 0 {
+            return None;
+        }
+        let from = if key == start.key {
+            start.offset.min(text_len)
+        } else {
+            0
+        };
+        let to = if key == end.key {
+            end.offset.min(text_len)
+        } else {
+            text_len
+        };
+        (from < to).then_some(from..to)
+    }
+
+    /// True if any non-empty part of this selection falls inside feed row `row_idx`.
+    pub(crate) fn touches_row(&self, row_idx: usize) -> bool {
+        self.ordered()
+            .is_some_and(|(start, end)| start.key.row_idx <= row_idx && row_idx <= end.key.row_idx)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FeedTextBox {
+    pub(crate) key: FeedTextKey,
+    pub(crate) left: f32,
+    pub(crate) top: f32,
+    pub(crate) right: f32,
+    pub(crate) bottom: f32,
+    pub(crate) text_len: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum DragHitTarget {
+    /// Hit-test inside the layout of `key` using coordinates clamped safely inside its bounds.
+    Inside { key: FeedTextKey, x: f32, y: f32 },
+    /// Cursor is in a gap or outside all layouts; snap directly to this document cursor.
+    Boundary(FeedCursor),
+}
+
+pub(crate) fn clamp_point_inside_box(
+    x: f32,
+    y: f32,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+) -> (f32, f32) {
+    let clamped_x = x.clamp(left, right);
+    // Stay strictly above `bottom` when possible: GPUI's `WrappedLine::_index_for_position`
+    // computes `(y / line_height) as usize`, which can overflow `wrap_boundaries` on the exact
+    // bottom pixel and erroneously return `Err(0)`.
+    let max_y = if bottom - top > 0.5 {
+        bottom - 0.5
+    } else {
+        top
+    };
+    let clamped_y = y.clamp(top, max_y);
+    (clamped_x, clamped_y)
+}
+
+/// Resolve a screen pointer position against all laid-out feed text boxes in document order so
+/// mouse drag selection smoothly crosses paragraphs, bullets, code blocks, table cells, and rows.
+pub(crate) fn resolve_drag_target_box(
+    position_x: f32,
+    position_y: f32,
+    anchor: FeedCursor,
+    boxes: &[FeedTextBox],
+) -> Option<DragHitTarget> {
+    if boxes.is_empty() {
+        return None;
+    }
+
+    // 1. Direct containment inside a text box.
+    if let Some(&b) = boxes.iter().find(|b| {
+        position_x >= b.left
+            && position_x <= b.right
+            && position_y >= b.top
+            && position_y <= b.bottom
+    }) {
+        let (x, y) =
+            clamp_point_inside_box(position_x, position_y, b.left, b.top, b.right, b.bottom);
+        return Some(DragHitTarget::Inside { key: b.key, x, y });
+    }
+
+    // 2. Horizontal band match (same vertical span as one or more blocks, e.g. margin or beside a
+    //    table cell): pick the horizontally closest block.
+    let mut best_band: Option<(f32, FeedTextBox)> = None;
+    for &b in boxes {
+        if position_y >= b.top && position_y <= b.bottom {
+            let dx = if position_x < b.left {
+                b.left - position_x
+            } else if position_x > b.right {
+                position_x - b.right
+            } else {
+                0.0
+            };
+            if best_band.is_none_or(|(best_dx, _)| dx < best_dx) {
+                best_band = Some((dx, b));
+            }
+        }
+    }
+    if let Some((_, b)) = best_band {
+        let (x, y) =
+            clamp_point_inside_box(position_x, position_y, b.left, b.top, b.right, b.bottom);
+        return Some(DragHitTarget::Inside { key: b.key, x, y });
+    }
+
+    // 3. Vertical gap between blocks or outside the top/bottom of the feed.
+    let last_above = boxes
+        .iter()
+        .copied()
+        .filter(|b| b.bottom < position_y)
+        .max_by_key(|b| b.key);
+    let first_below = boxes
+        .iter()
+        .copied()
+        .filter(|b| b.top > position_y)
+        .min_by_key(|b| b.key);
+
+    match (last_above, first_below) {
+        (None, Some(below)) => Some(DragHitTarget::Boundary(FeedCursor {
+            key: below.key,
+            offset: 0,
+        })),
+        (Some(above), None) => Some(DragHitTarget::Boundary(FeedCursor {
+            key: above.key,
+            offset: above.text_len,
+        })),
+        (Some(above), Some(below)) => {
+            if anchor.key >= below.key {
+                Some(DragHitTarget::Boundary(FeedCursor {
+                    key: below.key,
+                    offset: 0,
+                }))
+            } else {
+                Some(DragHitTarget::Boundary(FeedCursor {
+                    key: above.key,
+                    offset: above.text_len,
+                }))
+            }
+        }
+        (None, None) => None,
+    }
+}
+
+/// Concatenate the selected text across one or more ordered feed segments.
+pub(crate) fn extract_selected_text_from_segments<'a>(
+    selection: FeedTextSelection,
+    segments: impl Iterator<Item = (FeedTextKey, &'a str)>,
+) -> Option<String> {
+    let (start, end) = selection.ordered()?;
+    let mut out = String::new();
+    let mut prev_key: Option<FeedTextKey> = None;
+
+    for (key, text) in segments {
+        if key < start.key {
+            continue;
+        }
+        if key > end.key {
+            break;
+        }
+        let Some(mut range) = selection.range_for(key, text.len()) else {
+            continue;
+        };
+        while range.start > 0 && !text.is_char_boundary(range.start) {
+            range.start -= 1;
+        }
+        while range.end > range.start && !text.is_char_boundary(range.end) {
+            range.end -= 1;
+        }
+        let Some(slice) = text.get(range) else {
+            continue;
+        };
+        if slice.is_empty() {
+            continue;
+        }
+        if let Some(prev) = prev_key {
+            if prev.row_idx != key.row_idx {
+                out.push_str("\n\n");
+            } else {
+                out.push('\n');
+            }
+        }
+        out.push_str(slice);
+        prev_key = Some(key);
+    }
+
+    (!out.is_empty()).then_some(out)
 }
 
 fn inline_style_to_highlight(style: InlineStyle) -> HighlightStyle {
@@ -184,7 +393,7 @@ pub(crate) fn merge_highlights_with_selection(
 }
 
 pub(crate) fn render_selectable_feed_text_styled(
-    feed_layouts: &mut HashMap<FeedTextKey, FeedLayoutSnapshot>,
+    feed_layouts: &mut BTreeMap<FeedTextKey, FeedLayoutSnapshot>,
     active_selection: Option<FeedTextSelection>,
     key: FeedTextKey,
     text: String,
@@ -192,8 +401,7 @@ pub(crate) fn render_selectable_feed_text_styled(
     cx: &mut Context<HermesAppView>,
 ) -> gpui::AnyElement {
     let selection = active_selection
-        .filter(|sel| sel.key == key)
-        .and_then(|sel| sel.range())
+        .and_then(|sel| sel.range_for(key, text.len()))
         .filter(|r| {
             r.end <= text.len() && text.is_char_boundary(r.start) && text.is_char_boundary(r.end)
         });
@@ -226,7 +434,7 @@ pub(crate) fn render_selectable_feed_text_styled(
 }
 
 pub(crate) fn render_selectable_feed_text(
-    feed_layouts: &mut HashMap<FeedTextKey, FeedLayoutSnapshot>,
+    feed_layouts: &mut BTreeMap<FeedTextKey, FeedLayoutSnapshot>,
     active_selection: Option<FeedTextSelection>,
     key: FeedTextKey,
     text: String,
@@ -236,7 +444,7 @@ pub(crate) fn render_selectable_feed_text(
 }
 
 pub(crate) fn render_selectable_markdown_inline(
-    feed_layouts: &mut HashMap<FeedTextKey, FeedLayoutSnapshot>,
+    feed_layouts: &mut BTreeMap<FeedTextKey, FeedLayoutSnapshot>,
     active_selection: Option<FeedTextSelection>,
     key: FeedTextKey,
     raw: &str,
@@ -257,7 +465,7 @@ pub(crate) fn render_selectable_markdown_inline(
 pub(crate) fn render_markdown_blocks(
     row_idx: usize,
     text: &str,
-    feed_layouts: &mut HashMap<FeedTextKey, FeedLayoutSnapshot>,
+    feed_layouts: &mut BTreeMap<FeedTextKey, FeedLayoutSnapshot>,
     active_selection: Option<FeedTextSelection>,
     cx: &mut Context<HermesAppView>,
 ) -> Vec<gpui::AnyElement> {
@@ -1001,4 +1209,204 @@ pub(crate) fn render_markdown_blocks(
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn k(row_idx: usize, block_idx: usize, sub_idx: usize) -> FeedTextKey {
+        FeedTextKey {
+            row_idx,
+            block_idx,
+            sub_idx,
+        }
+    }
+
+    #[test]
+    fn cross_block_and_cross_row_selection_works_forward_and_backward_with_utf8() {
+        let mut segments = BTreeMap::new();
+        segments.insert(k(1, 0, 0), "Первое предложение ответа.");
+        segments.insert(k(1, 1, 0), "Второе предложение в следующем абзаце.");
+        segments.insert(k(1, 2, 0), "Третий пункт списка.");
+        segments.insert(k(2, 0, 0), "Следующее сообщение.");
+
+        let start_offset = "Первое ".len();
+        let end_offset = "Третий пункт".len();
+
+        let forward = FeedTextSelection {
+            anchor: FeedCursor {
+                key: k(1, 0, 0),
+                offset: start_offset,
+            },
+            focus: FeedCursor {
+                key: k(1, 2, 0),
+                offset: end_offset,
+            },
+            dragging: false,
+        };
+        assert_eq!(
+            forward.range_for(k(1, 0, 0), segments[&k(1, 0, 0)].len()),
+            Some(start_offset..segments[&k(1, 0, 0)].len())
+        );
+        assert_eq!(
+            forward.range_for(k(1, 1, 0), segments[&k(1, 1, 0)].len()),
+            Some(0..segments[&k(1, 1, 0)].len())
+        );
+        assert_eq!(
+            forward.range_for(k(1, 2, 0), segments[&k(1, 2, 0)].len()),
+            Some(0..end_offset)
+        );
+        assert_eq!(
+            forward.range_for(k(2, 0, 0), segments[&k(2, 0, 0)].len()),
+            None
+        );
+        assert!(forward.touches_row(1));
+        assert!(!forward.touches_row(2));
+
+        let extracted_fwd =
+            extract_selected_text_from_segments(forward, segments.iter().map(|(&k, &v)| (k, v)));
+        assert_eq!(
+            extracted_fwd.as_deref(),
+            Some("предложение ответа.\nВторое предложение в следующем абзаце.\nТретий пункт")
+        );
+
+        // Dragging upward (anchor > focus) yields the exact same extracted text.
+        let backward = FeedTextSelection {
+            anchor: forward.focus,
+            focus: forward.anchor,
+            dragging: false,
+        };
+        let extracted_bwd =
+            extract_selected_text_from_segments(backward, segments.iter().map(|(&k, &v)| (k, v)));
+        assert_eq!(extracted_bwd, extracted_fwd);
+
+        // Crossing into the next feed row separates messages with a blank line.
+        let cross_row = FeedTextSelection {
+            anchor: FeedCursor {
+                key: k(1, 2, 0),
+                offset: 0,
+            },
+            focus: FeedCursor {
+                key: k(2, 0, 0),
+                offset: "Следующее".len(),
+            },
+            dragging: false,
+        };
+        assert!(cross_row.touches_row(1) && cross_row.touches_row(2));
+        assert_eq!(
+            extract_selected_text_from_segments(cross_row, segments.iter().map(|(&k, &v)| (k, v)))
+                .as_deref(),
+            Some("Третий пункт списка.\n\nСледующее")
+        );
+    }
+
+    #[test]
+    fn resolve_drag_target_handles_gaps_margins_bottom_edge_and_direction() {
+        let boxes = vec![
+            FeedTextBox {
+                key: k(1, 0, 0),
+                left: 20.0,
+                top: 100.0,
+                right: 400.0,
+                bottom: 140.0,
+                text_len: 25,
+            },
+            FeedTextBox {
+                key: k(1, 1, 0),
+                left: 20.0,
+                top: 152.0,
+                right: 400.0,
+                bottom: 192.0,
+                text_len: 40,
+            },
+            FeedTextBox {
+                key: k(1, 2, 0),
+                left: 20.0,
+                top: 204.0,
+                right: 200.0,
+                bottom: 224.0,
+                text_len: 12,
+            },
+            FeedTextBox {
+                key: k(1, 2, 1),
+                left: 210.0,
+                top: 204.0,
+                right: 400.0,
+                bottom: 224.0,
+                text_len: 15,
+            },
+        ];
+
+        // Exact bottom pixel is clamped strictly above `bottom` to avoid GPUI `Err(0)` quirk.
+        let anchor_top = FeedCursor {
+            key: k(1, 0, 0),
+            offset: 4,
+        };
+        assert_eq!(
+            resolve_drag_target_box(120.0, 140.0, anchor_top, &boxes),
+            Some(DragHitTarget::Inside {
+                key: k(1, 0, 0),
+                x: 120.0,
+                y: 139.5,
+            })
+        );
+
+        // Pointer in the right margin of block 1 clamps x to its right edge.
+        assert_eq!(
+            resolve_drag_target_box(520.0, 170.0, anchor_top, &boxes),
+            Some(DragHitTarget::Inside {
+                key: k(1, 1, 0),
+                x: 400.0,
+                y: 170.0,
+            })
+        );
+
+        // Pointer between two table cells picks the closer cell horizontally.
+        assert_eq!(
+            resolve_drag_target_box(207.0, 214.0, anchor_top, &boxes),
+            Some(DragHitTarget::Inside {
+                key: k(1, 2, 1),
+                x: 210.0,
+                y: 214.0,
+            })
+        );
+
+        // Vertical gap between block 0 and block 1: downward drag snaps to end of block 0,
+        // upward drag from block 1 snaps to start of block 1 (no flicker).
+        assert_eq!(
+            resolve_drag_target_box(100.0, 146.0, anchor_top, &boxes),
+            Some(DragHitTarget::Boundary(FeedCursor {
+                key: k(1, 0, 0),
+                offset: 25,
+            }))
+        );
+        let anchor_mid = FeedCursor {
+            key: k(1, 1, 0),
+            offset: 10,
+        };
+        assert_eq!(
+            resolve_drag_target_box(100.0, 146.0, anchor_mid, &boxes),
+            Some(DragHitTarget::Boundary(FeedCursor {
+                key: k(1, 1, 0),
+                offset: 0,
+            }))
+        );
+
+        // Above first block and below last block snap cleanly to document bounds.
+        assert_eq!(
+            resolve_drag_target_box(100.0, 40.0, anchor_mid, &boxes),
+            Some(DragHitTarget::Boundary(FeedCursor {
+                key: k(1, 0, 0),
+                offset: 0,
+            }))
+        );
+        assert_eq!(
+            resolve_drag_target_box(100.0, 300.0, anchor_top, &boxes),
+            Some(DragHitTarget::Boundary(FeedCursor {
+                key: k(1, 2, 1),
+                offset: 15,
+            }))
+        );
+    }
 }
