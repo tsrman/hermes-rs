@@ -421,9 +421,13 @@ class CliTest(unittest.TestCase):
         messages = answer["messages"]
         self.assertIn("Refreshed memory", messages[0]["content"])
         self.assertNotIn("Old memory", messages[0]["content"])
-        self.assertNotIn("Archiveword", str(messages))
+        self.assertNotIn("details " * 100, str(messages))
+        self.assertNotIn("Old response", str(messages))
         self.assertEqual(messages[1]["content"], "Keep this first exchange")
         self.assertIn("[CONTEXT SUMMARY]:", messages[3]["content"])
+        self.assertIn("## User Messages (verbatim, newest first)", messages[3]["content"])
+        self.assertIn("> Archiveword ", messages[3]["content"])
+        self.assertIn("> Keep this recent exchange", messages[3]["content"])
         # The tail is the reference's: with so short a history the whole conversation fits the token
         # budget, so `_find_tail_cut_by_tokens` forces a cut that keeps the last `max(3, min(protect_last_n, 8))`
         # rows (here the tool exchange, the reply and the new query), and the request "Keep this recent
@@ -448,7 +452,7 @@ class CliTest(unittest.TestCase):
                                         "(_compressed_summary = 1 OR content = 'Retainedword') ORDER BY display_order")
                              .fetchall(), [(messages[3]["content"],), ("Retainedword",)])
             self.assertEqual(db.execute("SELECT count(*) FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid "
-                                        "WHERE messages_fts MATCH 'archiveword' AND (m.active OR m.compacted)")
+                                        "WHERE messages_fts MATCH 'archiveword' AND m.compacted = 1")
                              .fetchone(), (1,))
         resumed, all_requests = self.chat_with_profile(args=("--resume", session), query="Second task")
         self.assertEqual(resumed.returncode, 0, resumed.stderr)
@@ -497,8 +501,9 @@ class CliTest(unittest.TestCase):
         rejected, summary, answer = recorded[len(original):]
         self.assertIn("Archiveword", str(rejected["messages"]))
         self.assertNotIn("tools", summary)
-        self.assertNotIn("Archiveword", str(answer["messages"]))
+        self.assertNotIn("details " * 100, str(answer["messages"]))
         self.assertIn("[CONTEXT SUMMARY]:", str(answer["messages"]))
+        self.assertIn("## User Messages (verbatim, newest first)", str(answer["messages"]))
         with sqlite3.connect(database) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM messages WHERE active = 1 AND _compressed_summary = 1")
                              .fetchone(), (1,))

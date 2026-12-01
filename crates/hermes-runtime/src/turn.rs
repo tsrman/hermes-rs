@@ -8,8 +8,8 @@ use serde_json::{json, Value};
 
 use crate::browser_cdp::BrowserSettings;
 use crate::compaction::{
-    merge_summary_into_tail_row, messages_bytes, plan_summary_placement, CompactedHistory,
-    CompactionSettings, PersistedSummaryPlacement,
+    build_verbatim_user_section, merge_summary_into_tail_row, messages_bytes,
+    plan_summary_placement, CompactedHistory, CompactionSettings, PersistedSummaryPlacement,
 };
 pub use crate::compaction::{CompactionBlockReason, CompactionGuard};
 use crate::file_tools::FileWorkspace;
@@ -330,15 +330,29 @@ impl TurnHistory {
                 role: placement_plan.summary_role,
             }
         };
-        let Some(compaction) = CompactedHistory::new(range, &result.content, placement) else {
+        let Some(base_compaction) =
+            CompactedHistory::new(range.clone(), &result.content, placement)
+        else {
             if let Some(guard) = guard {
                 lock_unpoisoned(guard).record_summary_failure(false);
             }
             return CompactionOutcome::Skipped;
         };
+        let verbatim = build_verbatim_user_section(&self.messages[range], None);
         let old_history_bytes = messages_bytes(&self.messages);
-        let replayed = compaction.replay(&self.messages);
-        let new_history_bytes = messages_bytes(&replayed);
+        let (compaction, new_history_bytes) = if verbatim.is_empty() {
+            let bytes = messages_bytes(&base_compaction.replay(&self.messages));
+            (base_compaction, bytes)
+        } else {
+            let with_verbatim = base_compaction.clone().with_verbatim_section(&verbatim);
+            let bytes = messages_bytes(&with_verbatim.replay(&self.messages));
+            if bytes < old_history_bytes {
+                (with_verbatim, bytes)
+            } else {
+                let bytes = messages_bytes(&base_compaction.replay(&self.messages));
+                (base_compaction, bytes)
+            }
+        };
         if new_history_bytes >= old_history_bytes {
             if let Some(guard) = guard {
                 lock_unpoisoned(guard).record_ineffective();
@@ -1598,31 +1612,53 @@ async fn squeeze_turn(
             role: placement.summary_role,
         }
     };
-    let Some(compaction) = CompactedHistory::new(range.clone(), &reply.content, persisted) else {
+    let Some(base_compaction) = CompactedHistory::new(range.clone(), &reply.content, persisted)
+    else {
         lock_unpoisoned(guard).record_summary_failure(false);
         return false;
     };
-    let mut text = compaction.summary;
-    if range.contains(&query_index) {
-        if let Some(query) = sent[query_index]["content"].as_str() {
-            text.push_str("\n\n[ACTIVE REQUEST, VERBATIM]\n");
-            text.push_str(query);
-        }
-    }
-    let old_bytes = messages_bytes(sent);
-    let mut candidate = sent[..range.start].to_vec();
-    let mut tail_copy = sent[range.end..].to_vec();
-    if placement.merge_into_tail && placement.merge_target_idx() < tail_copy.len() {
-        merge_summary_into_tail_row(
-            &mut tail_copy[placement.merge_target_idx()],
-            &text,
-            &placement,
-        );
+    let exclude_active = range
+        .contains(&query_index)
+        .then(|| query_index - range.start);
+    let verbatim = build_verbatim_user_section(&sent[range.clone()], exclude_active);
+    let active_request_suffix = if range.contains(&query_index) {
+        sent[query_index]["content"]
+            .as_str()
+            .map(|query| format!("\n\n[ACTIVE REQUEST, VERBATIM]\n{query}"))
     } else {
-        candidate.push(json!({"role": placement.summary_role, "content": text}));
+        None
+    };
+    let build_candidate = |summary_text: &str| {
+        let mut candidate = sent[..range.start].to_vec();
+        let mut tail_copy = sent[range.end..].to_vec();
+        if placement.merge_into_tail && placement.merge_target_idx() < tail_copy.len() {
+            merge_summary_into_tail_row(
+                &mut tail_copy[placement.merge_target_idx()],
+                summary_text,
+                &placement,
+            );
+        } else {
+            candidate.push(json!({"role": placement.summary_role, "content": summary_text}));
+        }
+        candidate.extend(tail_copy);
+        candidate
+    };
+    let old_bytes = messages_bytes(sent);
+    let mut full_text = base_compaction.summary.clone();
+    full_text.push_str(&verbatim);
+    if let Some(suffix) = &active_request_suffix {
+        full_text.push_str(suffix);
     }
-    candidate.extend(tail_copy);
-    let new_bytes = messages_bytes(&candidate);
+    let mut candidate = build_candidate(&full_text);
+    let mut new_bytes = messages_bytes(&candidate);
+    if new_bytes >= old_bytes && !verbatim.is_empty() {
+        let mut plain_text = base_compaction.summary;
+        if let Some(suffix) = &active_request_suffix {
+            plain_text.push_str(suffix);
+        }
+        candidate = build_candidate(&plain_text);
+        new_bytes = messages_bytes(&candidate);
+    }
     if new_bytes >= old_bytes {
         lock_unpoisoned(guard).record_ineffective();
         return false;
