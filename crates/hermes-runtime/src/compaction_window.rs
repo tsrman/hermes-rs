@@ -146,7 +146,7 @@ fn python_str(text: &str) -> String {
     out
 }
 
-fn content_text(content: &Value) -> String {
+pub(crate) fn content_text(content: &Value) -> String {
     match content {
         Value::Null => String::new(),
         Value::String(text) => text.clone(),
@@ -305,6 +305,13 @@ fn is_blank_user(message: &Value) -> bool {
     }
 }
 
+pub(crate) fn is_synthetic_text(text: &str) -> bool {
+    let text = text.trim();
+    SYNTHETIC_TEXTS.contains(&text)
+        || SYNTHETIC_PREFIXES.iter().any(|p| text.starts_with(p))
+        || starts_with_prefix(text)
+}
+
 fn is_synthetic_user(message: &Value) -> bool {
     if message["role"] != "user" {
         return false;
@@ -318,7 +325,7 @@ fn is_synthetic_user(message: &Value) -> bool {
 }
 
 /// An actionable user turn that is not scaffolding (`_is_real_user_turn`).
-fn is_real_user(message: &Value) -> bool {
+pub(crate) fn is_real_user(message: &Value) -> bool {
     if message["role"] != "user" {
         return false;
     }
@@ -635,23 +642,41 @@ impl Planner<'_> {
     }
 
     /// The prior content a merged handoff carried, as `_strip_context_summary_handoff_message`
-    /// unwraps it; `None` for a standalone handoff or a handoff row without live content.
+    /// unwraps it; `false` for a standalone handoff or a handoff row without live content.
     fn unwrapped_prior(message: &Value) -> bool {
-        let Value::String(content) = &message["content"] else {
-            return false;
-        };
-        let prior = if let Some((before, _)) = content.split_once(MERGED_DELIMITER) {
-            let before = before.trim();
-            before
-                .strip_prefix(PRIOR_HEADER)
-                .map_or(before, str::trim_start)
-                .to_owned()
-        } else if let Some((_, after)) = content.split_once(END_MARKER) {
-            after.trim_start().to_owned()
-        } else {
-            String::new()
-        };
-        !prior.is_empty()
+        unwrap_merged_prior_text(message).is_some()
+    }
+}
+
+/// Extract the live message text carried by a merged handoff row, or `None` for a standalone
+/// handoff or one with no live content.
+pub(crate) fn unwrap_merged_prior_text(message: &Value) -> Option<String> {
+    let Value::String(content) = &message["content"] else {
+        return None;
+    };
+    let prior = if let Some((before, _)) = content.split_once(MERGED_DELIMITER) {
+        let before = before.trim();
+        before
+            .strip_prefix(PRIOR_HEADER)
+            .map_or(before, str::trim_start)
+            .trim()
+            .to_owned()
+    } else if let Some((_, after)) = content.split_once(END_MARKER) {
+        after.trim().to_owned()
+    } else {
+        return None;
+    };
+    (!prior.is_empty()).then_some(prior)
+}
+
+/// Isolate the compaction summary body inside a standalone or merged handoff message.
+pub(crate) fn summary_body_slice(content: &str) -> &str {
+    if let Some((_, after)) = content.split_once(MERGED_DELIMITER) {
+        after.split_once(END_MARKER).map_or(after, |(body, _)| body)
+    } else if let Some((before, _)) = content.split_once(END_MARKER) {
+        before
+    } else {
+        content
     }
 }
 

@@ -122,6 +122,7 @@ class Handler(BaseHTTPRequestHandler):
         if (
             scenario in ("overflow", "overflow_tools")
             and not messages[0]["content"].startswith("Summarize completed conversation history")
+            and "[CONTEXT SUMMARY]" not in json.dumps(messages)
             and "Archiveword" in json.dumps(messages)
             and (scenario == "overflow" or any(m.get("role") == "tool" and m.get("tool_call_id") != "preserved" for m in messages))
         ):
