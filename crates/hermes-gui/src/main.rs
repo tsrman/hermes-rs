@@ -2629,9 +2629,35 @@ impl Render for HermesAppView {
     }
 }
 
+/// Return the first unexpected CLI argument passed to `hsr-gui` (after `argv[0]`).
+/// Internal subcommands (`owner`, `__embedded-python`) are handled before this check; any other
+/// arguments (e.g. a stray `subprocess.run([sys.executable, "-c", ...])`) must fail fast instead
+/// of opening a spurious second desktop window.
+fn unexpected_cli_arg<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    args.into_iter().skip(1).find_map(|arg| {
+        let s = arg.as_ref().to_string_lossy();
+        // macOS LaunchServices passes `-psn_<serial>` when launching a `.app` bundle.
+        if s.starts_with("-psn_") {
+            None
+        } else {
+            Some(s.into_owned())
+        }
+    })
+}
+
 fn main() -> std::process::ExitCode {
     if let Some(code) = hermes_cli::try_run_embedded_subcommand() {
         return code;
+    }
+    if let Some(arg) = unexpected_cli_arg(std::env::args_os()) {
+        eprintln!(
+            "hsr-gui: unexpected argument '{arg}'. Launch `hsr-gui` with no arguments for the desktop app, or use `hsr` for CLI commands."
+        );
+        return std::process::ExitCode::FAILURE;
     }
 
     Application::new().run(|cx: &mut App| {
@@ -2676,6 +2702,21 @@ mod tests {
         format_quote_insertion, format_selection_preview, shortcut_letter, text_from_keystroke,
     };
     use crate::markdown::InlineStyle;
+    use crate::unexpected_cli_arg;
+
+    #[test]
+    fn unexpected_cli_arg_allows_bare_launch_and_macos_psn_but_rejects_flags_or_scripts() {
+        assert_eq!(unexpected_cli_arg(["hsr-gui.exe"]), None);
+        assert_eq!(unexpected_cli_arg(["hsr-gui", "-psn_0_123456"]), None);
+        assert_eq!(
+            unexpected_cli_arg(["hsr-gui.exe", "-c", "print(1)"]).as_deref(),
+            Some("-c")
+        );
+        assert_eq!(
+            unexpected_cli_arg(["hsr-gui.exe", "script.py"]).as_deref(),
+            Some("script.py")
+        );
+    }
 
     #[test]
     fn space_key_inserts_space_even_without_key_char() {

@@ -1770,7 +1770,91 @@ mod _hermes_bridge {
     }
 }
 
-fn bootstrap_source(tools: &[&str]) -> String {
+fn is_same_executable(candidate: &Path, host_exe: &Path) -> bool {
+    if candidate == host_exe {
+        return true;
+    }
+    match (candidate.canonicalize(), host_exe.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn is_windows_store_python_stub(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\microsoft\\windowsapps\\") || lower.contains("/microsoft/windowsapps/")
+}
+
+fn is_runnable_python(candidate: &Path, host_exe: Option<&Path>) -> bool {
+    if !candidate.is_file() || is_windows_store_python_stub(candidate) {
+        return false;
+    }
+    if host_exe.is_some_and(|host| is_same_executable(candidate, host)) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(candidate) {
+            if meta.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Locate a real system Python interpreter for `sys.executable` inside the embedded RustPython
+/// kernel. Never returns the host `hsr` / `hsr-gui` executable (which would otherwise cause
+/// `subprocess.run([sys.executable, ...])` to recursively launch a second `hsr-gui` window or fail
+/// with CLI argument errors). Returns `None` when no real Python is available, in which case
+/// `sys.executable` is set to `""` per Python's `sys.executable` specification.
+fn resolve_system_python_executable(
+    env: &[(String, String)],
+    host_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    let lookup = |name: &str| -> Option<&str> {
+        env.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    let venv_rel_candidates: &[&str] = if cfg!(windows) {
+        &["Scripts\\python.exe", "python.exe"]
+    } else {
+        &["bin/python3", "bin/python"]
+    };
+    for var_name in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Some(prefix) = lookup(var_name) {
+            let root = Path::new(prefix);
+            for rel in venv_rel_candidates {
+                let candidate = root.join(rel);
+                if is_runnable_python(&candidate, host_exe) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let path_names: &[&str] = if cfg!(windows) {
+        &["python.exe", "python3.exe"]
+    } else {
+        &["python3", "python"]
+    };
+    let path_var = lookup("PATH")?;
+    for dir in std::env::split_paths(path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in path_names {
+            let candidate = dir.join(name);
+            if is_runnable_python(&candidate, host_exe) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
     const STUBS: [(&str, &str); 15] = [
         ("web_search", "def web_search(query, limit=5):\n    return _call('web_search', {'query': query, 'limit': limit})\n"),
         ("web_extract", "def web_extract(urls, char_limit=None):\n    return _call('web_extract', {'urls': urls, 'char_limit': char_limit})\n"),
@@ -1828,6 +1912,12 @@ fn bootstrap_source(tools: &[&str]) -> String {
         .map(|name| format!("{name:?}"))
         .collect::<Vec<_>>()
         .join(", ");
+    let sys_executable =
+        resolve_system_python_executable(env, std::env::current_exe().ok().as_deref())
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+    let sys_executable_json =
+        serde_json::to_string(&sys_executable).unwrap_or_else(|_| "\"\"".to_owned());
     let terminal_enabled = if tools.contains(&"terminal") {
         "True"
     } else {
@@ -2271,6 +2361,9 @@ def retry(fn, max_attempts=3, delay=2):
 {stubs}
 _EXPORTS = [{exports}]
 _TERMINAL_ENABLED = {terminal_enabled}
+# Never leave `sys.executable` pointing at the host `hsr` / `hsr-gui` binary: code doing
+# `subprocess.run([sys.executable, ...])` would otherwise spawn a second `hsr-gui` window.
+sys.executable = {sys_executable_json}
 _module = types.ModuleType("hermes_tools")
 for _name in _EXPORTS:
     setattr(_module, _name, globals()[_name])
@@ -3072,6 +3165,11 @@ def _install_subprocess_shim():
             raise PermissionError("subprocess is disabled because the terminal tool is not enabled in this session")
         if input is not None or stdin is not None or env is not None:
             raise NotImplementedError("sandbox subprocess does not support input, stdin, or env overrides")
+        if isinstance(args, (list, tuple)) and (not args or not str(os.fspath(args[0])).strip()):
+            raise FileNotFoundError(
+                "Empty executable in subprocess command (if you used sys.executable, no system Python "
+                "was found on PATH — run Python directly inside execute_code instead)"
+            )
         # B1 / C6 / C7: On Windows with shell=False, invoke internal `terminal_argv` directly via
         # CreateProcessW (bypassing cmd.exe and never exposing `argv` on the public `terminal` tool).
         if os.name == "nt" and not shell:
@@ -3082,6 +3180,11 @@ def _install_subprocess_shim():
                 argv = [os.fspath(args)]
             else:
                 argv = [os.fspath(a) for a in args]
+            if not argv or not str(argv[0]).strip():
+                raise FileNotFoundError(
+                    "Empty executable in subprocess command (if you used sys.executable, no system Python "
+                    "was found on PATH — run Python directly inside execute_code instead)"
+                )
             payload = {"argv": argv}
             if timeout is not None:
                 payload["timeout"] = timeout
@@ -3238,7 +3341,7 @@ impl EmbeddedKernel {
         let (ready_tx, ready_rx) = std_mpsc::channel::<Result<(), String>>();
         let abort = Arc::new(AbortState::new());
         let abort_worker = Arc::clone(&abort);
-        let boot_src = bootstrap_source(tools);
+        let boot_src = bootstrap_source(tools, &env);
         let tools_owned = tools.to_vec();
 
         std::thread::Builder::new()
@@ -3506,7 +3609,7 @@ fn run_stdio_worker_inner() -> Result<u8, String> {
     let init: InitFrame = serde_json::from_str(&init_line)
         .map_err(|e| format!("invalid embedded worker init frame: {e}"))?;
     let tool_refs: Vec<&str> = init.tools.iter().map(String::as_str).collect();
-    let boot_src = bootstrap_source(&tool_refs);
+    let boot_src = bootstrap_source(&tool_refs, &init.env);
     let abort = Arc::new(AbortState::new());
     let _exit_guard = ExitGuard(Arc::clone(&abort));
 
@@ -4719,5 +4822,115 @@ print("CHMOD_BLOCKED_OK")
         );
         assert!(root.join(".config/gh/hosts.yml").exists());
         assert!(!root.join("config_moved").exists());
+    }
+
+    #[test]
+    fn resolve_system_python_skips_host_exe_and_windows_store_stubs() {
+        assert!(is_windows_store_python_stub(Path::new(
+            r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\python.exe"
+        )));
+        assert!(!is_windows_store_python_stub(Path::new(
+            r"C:\Python312\python.exe"
+        )));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let py_name = if cfg!(windows) {
+            "python.exe"
+        } else {
+            "python3"
+        };
+        let fake_py = bin_dir.join(py_name);
+        std::fs::write(&fake_py, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let env = vec![("PATH".into(), bin_dir.to_string_lossy().into_owned())];
+        // Normal lookup finds the interpreter on PATH.
+        assert_eq!(
+            resolve_system_python_executable(&env, None).as_deref(),
+            Some(fake_py.as_path())
+        );
+        // If the candidate IS the host binary itself, it must never be returned.
+        assert_eq!(resolve_system_python_executable(&env, Some(&fake_py)), None);
+        // Empty PATH yields None.
+        assert_eq!(resolve_system_python_executable(&[], None), None);
+    }
+
+    #[tokio::test]
+    async fn embedded_sys_executable_never_points_to_host_binary_and_rejects_empty_subprocess() {
+        let tmp = tempfile::tempdir().unwrap();
+        let host_exe = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+
+        // With empty PATH: sys.executable must be "" (not the host binary) and subprocess.run([sys.executable, ...])
+        // must fail cleanly with FileNotFoundError instead of spawning the host binary.
+        let mut kernel_no_py =
+            EmbeddedKernel::spawn(&["terminal"], Vec::new(), None).expect("spawn kernel");
+        let script_no_py = format!(
+            r#"
+import subprocess, sys
+assert sys.executable == "", f"expected empty sys.executable, got {{sys.executable!r}}"
+assert sys.executable != {host_exe:?}
+raised = False
+try:
+    subprocess.run([sys.executable, "-c", "print(1)"])
+except FileNotFoundError as exc:
+    raised = "sys.executable" in str(exc)
+assert raised, "subprocess.run with empty sys.executable must raise FileNotFoundError"
+print("EMPTY_EXE_OK")
+"#
+        );
+        let out = run_test_cell(
+            &mut kernel_no_py,
+            &script_no_py,
+            tmp.path(),
+            Instant::now() + Duration::from_secs(15),
+        )
+        .await;
+        kernel_no_py.shutdown();
+        assert_eq!(out["status"], "ok", "{out}");
+        assert!(
+            out["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("EMPTY_EXE_OK"),
+            "{out}"
+        );
+
+        // With real PATH: sys.executable must never equal host_exe (and if python3 is present, resolves to it).
+        let env: Vec<(String, String)> = std::env::vars().collect();
+        let mut kernel_with_path =
+            EmbeddedKernel::spawn(&[], env, None).expect("spawn kernel with PATH");
+        let script_with_path = format!(
+            r#"
+import os, sys
+assert sys.executable != {host_exe:?}, f"sys.executable leaked host binary: {{sys.executable!r}}"
+if sys.executable:
+    assert os.path.isfile(sys.executable), f"resolved sys.executable does not exist: {{sys.executable!r}}"
+print("PATH_EXE_OK", repr(sys.executable))
+"#
+        );
+        let out2 = run_test_cell(
+            &mut kernel_with_path,
+            &script_with_path,
+            tmp.path(),
+            Instant::now() + Duration::from_secs(15),
+        )
+        .await;
+        kernel_with_path.shutdown();
+        assert_eq!(out2["status"], "ok", "{out2}");
+        assert!(
+            out2["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("PATH_EXE_OK"),
+            "{out2}"
+        );
     }
 }
