@@ -163,12 +163,24 @@ pub(super) enum ActiveModal {
     },
 }
 
+#[derive(Clone)]
 pub(super) struct PaletteEntry {
     pub(super) replacement: String,
     pub(super) usage: String,
     pub(super) description: String,
     pub(super) at_start: Option<usize>,
 }
+
+pub(super) struct AtCompletionCache {
+    root: PathBuf,
+    token: String,
+    fetched_at: Instant,
+    items: Vec<PaletteEntry>,
+}
+
+const AT_COMPLETION_CACHE_TTL: Duration = Duration::from_secs(2);
+const MAX_EVENTS_PER_FRAME: usize = 64;
+const MAX_TURN_EVENTS_PER_FRAME: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
 pub(super) struct FeedPos {
@@ -203,11 +215,49 @@ pub(super) struct WrappedFeedLine {
     pub(super) soft_wrapped: bool,
 }
 
+#[derive(Clone, Default)]
+pub(super) struct FeedLines {
+    pub(super) static_lines: Arc<Vec<WrappedFeedLine>>,
+    pub(super) tail_lines: Vec<WrappedFeedLine>,
+}
+
+impl FeedLines {
+    pub(super) fn len(&self) -> usize {
+        self.static_lines.len() + self.tail_lines.len()
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.static_lines.is_empty() && self.tail_lines.is_empty()
+    }
+
+    pub(super) fn get(&self, idx: usize) -> Option<&WrappedFeedLine> {
+        let split = self.static_lines.len();
+        if idx < split {
+            self.static_lines.get(idx)
+        } else {
+            self.tail_lines.get(idx - split)
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn iter(&self) -> impl Iterator<Item = &WrappedFeedLine> {
+        self.static_lines.iter().chain(self.tail_lines.iter())
+    }
+}
+
+impl std::ops::Index<usize> for FeedLines {
+    type Output = WrappedFeedLine;
+
+    fn index(&self, idx: usize) -> &Self::Output {
+        self.get(idx).expect("feed line index out of bounds")
+    }
+}
+
 #[derive(Default)]
 pub(super) struct FeedSnapshot {
     pub(super) inner_area: Rect,
     pub(super) scroll_y: usize,
-    pub(super) lines: Vec<WrappedFeedLine>,
+    pub(super) lines: FeedLines,
 }
 
 pub(super) const COPY_STATUS_TTL: Duration = Duration::from_secs(4);
@@ -229,8 +279,14 @@ pub struct TuiApp {
     /// Last rendered maximum scroll offset (updated in `render_feed`) so scrolling up clamps
     /// cleanly at the top and never builds up dead scroll debt when scrolling back down.
     pub(super) last_max_scroll: Cell<usize>,
+    /// Incremental cache of rendered & wrapped static `FeedEntry` rows so typing in the composer
+    /// never re-parses Markdown or re-wraps conversation history.
+    feed_cache: RefCell<render::FeedRenderCache>,
     /// Last rendered wrapped feed geometry and text for exact mouse selection & copying.
     pub(super) feed_snapshot: RefCell<FeedSnapshot>,
+    /// Short-lived cache for `@` filesystem completion so navigating or redrawing avoids repeated
+    /// synchronous workspace walks for the same token.
+    pub(super) at_completion_cache: RefCell<Option<AtCompletionCache>>,
     pub(super) selection: Option<FeedSelection>,
     pub(super) last_click: Option<(Instant, FeedPos, u8)>,
     /// Transient footer notification `(created_at, is_error, message)` for copy/mouse actions.
@@ -265,7 +321,9 @@ impl TuiApp {
             palette_index: 0,
             scroll_from_bottom: 0,
             last_max_scroll: Cell::new(0),
+            feed_cache: RefCell::new(render::FeedRenderCache::default()),
             feed_snapshot: RefCell::new(FeedSnapshot::default()),
+            at_completion_cache: RefCell::new(None),
             selection: None,
             last_click: None,
             copy_status: None,
@@ -602,16 +660,46 @@ impl TuiApp {
             return None;
         }
         if let Some((at_start, token)) = active_at_token(&self.input, self.cursor) {
-            let items: Vec<PaletteEntry> =
-                hermes_runtime::context_refs::complete_at_references(&self.root, token, 8)
-                    .into_iter()
-                    .map(|c| PaletteEntry {
-                        replacement: c.replacement,
-                        usage: c.display,
-                        description: c.detail,
-                        at_start: Some(at_start),
-                    })
-                    .collect();
+            let items = {
+                let mut cache = self.at_completion_cache.borrow_mut();
+                let cached = cache.as_ref().and_then(|c| {
+                    (c.root == self.root
+                        && c.token == token
+                        && c.fetched_at.elapsed() < AT_COMPLETION_CACHE_TTL)
+                        .then(|| {
+                            c.items
+                                .iter()
+                                .map(|p| PaletteEntry {
+                                    replacement: p.replacement.clone(),
+                                    usage: p.usage.clone(),
+                                    description: p.description.clone(),
+                                    at_start: Some(at_start),
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                });
+                if let Some(items) = cached {
+                    items
+                } else {
+                    let fresh: Vec<PaletteEntry> =
+                        hermes_runtime::context_refs::complete_at_references(&self.root, token, 8)
+                            .into_iter()
+                            .map(|c| PaletteEntry {
+                                replacement: c.replacement,
+                                usage: c.display,
+                                description: c.detail,
+                                at_start: Some(at_start),
+                            })
+                            .collect();
+                    *cache = Some(AtCompletionCache {
+                        root: self.root.clone(),
+                        token: token.to_owned(),
+                        fetched_at: Instant::now(),
+                        items: fresh.clone(),
+                    });
+                    fresh
+                }
+            };
             if !items.is_empty() {
                 return Some((" Context (@file / @folder / @diff) — Tab to insert ", items));
             }
@@ -754,88 +842,136 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
                 }
             } => {
                 dirty = true;
-                match maybe_msg {
-                    Some(TurnMsg::Event(ev)) => {
-                        handle_turn_event(&mut app, state, ev);
-                    }
-                    Some(TurnMsg::Approval { request, reply }) => {
-                        open_modal(&mut app, request, reply);
-                    }
-                    Some(TurnMsg::Finished(res)) => {
-                        active_handle = None;
-                        turn_rx = None;
-                        finish_turn(&mut app, state, res);
-                    }
-                    Some(TurnMsg::BackgroundDone(outcome)) => {
-                        active_handle = None;
-                        turn_rx = None;
-                        finish_background(&mut app, state, home, outcome);
-                    }
-                    None => {
-                        active_handle = None;
-                        turn_rx = None;
-                        app.background_status = None;
+                let mut msg_opt = maybe_msg;
+                let mut drained = 0usize;
+                loop {
+                    match msg_opt {
+                        Some(TurnMsg::Event(ev)) => {
+                            handle_turn_event(&mut app, state, ev);
+                            drained += 1;
+                            if drained >= MAX_TURN_EVENTS_PER_FRAME {
+                                break;
+                            }
+                            if let Some(rx) = turn_rx.as_mut() {
+                                match rx.try_recv() {
+                                    Ok(next) => {
+                                        msg_opt = Some(next);
+                                        continue;
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            break;
+                        }
+                        Some(TurnMsg::Approval { request, reply }) => {
+                            open_modal(&mut app, request, reply);
+                            break;
+                        }
+                        Some(TurnMsg::Finished(res)) => {
+                            active_handle = None;
+                            turn_rx = None;
+                            finish_turn(&mut app, state, res);
+                            break;
+                        }
+                        Some(TurnMsg::BackgroundDone(outcome)) => {
+                            active_handle = None;
+                            turn_rx = None;
+                            finish_background(&mut app, state, home, outcome);
+                            break;
+                        }
+                        None => {
+                            active_handle = None;
+                            turn_rx = None;
+                            app.background_status = None;
+                            break;
+                        }
                     }
                 }
             }
             maybe_ev = ev_rx.recv() => {
-                match maybe_ev {
-                    Some(TermEvent::Key(key)) => {
-                        dirty = true;
-                        if let Some(action) = handle_key_event(
-                            &mut app,
-                            state,
-                            home,
-                            key,
-                            &mut active_handle,
-                            &mut turn_rx,
-                        ).await {
-                            match action {
-                                TuiAction::Turn(query) => {
-                                    start_turn(
-                                        home,
-                                        &mut app,
-                                        state,
-                                        query,
-                                        &mut active_handle,
-                                        &mut turn_rx,
-                                    );
+                let Some(first_ev) = maybe_ev else {
+                    break UiOutcome::Exit;
+                };
+                let mut ev_opt = Some(first_ev);
+                let mut processed = 0usize;
+                let modal_before = app.modal.is_some();
+                while let Some(ev) = ev_opt {
+                    let mut stop_batch = false;
+                    match ev {
+                        TermEvent::Key(key) => {
+                            dirty = true;
+                            if let Some(action) = handle_key_event(
+                                &mut app,
+                                state,
+                                home,
+                                key,
+                                &mut active_handle,
+                                &mut turn_rx,
+                            ).await {
+                                match action {
+                                    TuiAction::Turn(query) => {
+                                        start_turn(
+                                            home,
+                                            &mut app,
+                                            state,
+                                            query,
+                                            &mut active_handle,
+                                            &mut turn_rx,
+                                        );
+                                    }
+                                    other => {
+                                        start_background_action(
+                                            home,
+                                            &mut app,
+                                            state,
+                                            other,
+                                            &mut active_handle,
+                                            &mut turn_rx,
+                                        );
+                                    }
                                 }
-                                other => {
-                                    start_background_action(
-                                        home,
-                                        &mut app,
-                                        state,
-                                        other,
-                                        &mut active_handle,
-                                        &mut turn_rx,
-                                    );
-                                }
+                                stop_batch = true;
                             }
                         }
-                    }
-                    Some(TermEvent::Mouse(mouse)) if handle_mouse_event(&mut app, mouse) => {
-                        dirty = true;
-                    }
-                    Some(TermEvent::Paste(pasted)) if !app.is_busy() && app.modal.is_none() => {
-                        app.insert_pasted(&pasted);
-                        dirty = true;
-                    }
-                    Some(TermEvent::Paste(pasted)) => {
-                        if let Some(ActiveModal::Clarify { custom, .. }) = &mut app.modal {
-                            let inline = pasted
-                                .replace("\r\n", " ")
-                                .replace(['\r', '\n'], " ");
-                            custom.push_str(&inline);
+                        TermEvent::Mouse(mouse) if handle_mouse_event(&mut app, mouse) => {
                             dirty = true;
                         }
+                        TermEvent::Paste(pasted) if !app.is_busy() && app.modal.is_none() => {
+                            app.insert_pasted(&pasted);
+                            dirty = true;
+                        }
+                        TermEvent::Paste(pasted) => {
+                            if let Some(ActiveModal::Clarify { custom, .. }) = &mut app.modal {
+                                let inline = pasted
+                                    .replace("\r\n", " ")
+                                    .replace(['\r', '\n'], " ");
+                                custom.push_str(&inline);
+                                dirty = true;
+                            }
+                        }
+                        TermEvent::Resize(_, _) => {
+                            app.clear_selection();
+                            dirty = true;
+                        }
+                        _ => {}
                     }
-                    Some(TermEvent::Resize(_, _)) => {
-                        app.clear_selection();
-                        dirty = true;
+                    processed += 1;
+                    if stop_batch
+                        || processed >= MAX_EVENTS_PER_FRAME
+                        || app.should_exit.is_some()
+                        || app.mouse_capture != applied_mouse_capture
+                        || app.modal.is_some() != modal_before
+                    {
+                        break;
                     }
-                    None => break UiOutcome::Exit,
-                    _ => {}
+                    ev_opt = match ev_rx.try_recv() {
+                        Ok(next) => Some(next),
+                        Err(mpsc::error::TryRecvError::Empty) => None,
+                        Err(mpsc::error::TryRecvError::Disconnected) => {
+                            app.should_exit = Some(UiOutcome::Exit);
+                            None
+                        }
+                    };
                 }
             }
         }
@@ -1485,80 +1621,88 @@ async fn handle_key_event(
         return None;
     }
 
-    // Slash & `@` context palette navigation
-    if let Some((_title, palette)) = app.completion_palette() {
-        match key.code {
-            KeyCode::Tab => {
-                let idx = app.palette_index.min(palette.len() - 1);
-                let item = &palette[idx];
-                if let Some(at_start) = item.at_start {
-                    let suffix_space = !item.replacement.ends_with(':');
-                    let mut replacement = item.replacement.clone();
-                    if suffix_space {
-                        replacement.push(' ');
+    // Slash & `@` context palette navigation — only query `completion_palette()` on keys that
+    // actually interact with the palette, avoiding redundant work (and `@` workspace scans) on
+    // every plain character keystroke.
+    let palette_nav_key = matches!(
+        key.code,
+        KeyCode::Tab | KeyCode::Up | KeyCode::Down | KeyCode::Enter
+    );
+    if palette_nav_key {
+        if let Some((_title, palette)) = app.completion_palette() {
+            match key.code {
+                KeyCode::Tab => {
+                    let idx = app.palette_index.min(palette.len() - 1);
+                    let item = &palette[idx];
+                    if let Some(at_start) = item.at_start {
+                        let suffix_space = !item.replacement.ends_with(':');
+                        let mut replacement = item.replacement.clone();
+                        if suffix_space {
+                            replacement.push(' ');
+                        }
+                        app.input.replace_range(at_start..app.cursor, &replacement);
+                        app.cursor = at_start + replacement.len();
+                        app.clear_input_selection();
+                    } else {
+                        app.input = item.replacement.clone();
+                        if matches!(
+                            app.input.as_str(),
+                            "/resume" | "/model" | "/ui" | "/compress" | "/skills"
+                        ) {
+                            app.input.push(' ');
+                        }
+                        app.cursor = app.input.len();
+                        app.clear_input_selection();
                     }
-                    app.input.replace_range(at_start..app.cursor, &replacement);
-                    app.cursor = at_start + replacement.len();
-                    app.clear_input_selection();
-                } else {
-                    app.input = item.replacement.clone();
-                    if matches!(
-                        app.input.as_str(),
-                        "/resume" | "/model" | "/ui" | "/compress" | "/skills"
-                    ) {
-                        app.input.push(' ');
-                    }
-                    app.cursor = app.input.len();
-                    app.clear_input_selection();
-                }
-                app.palette_index = 0;
-                return None;
-            }
-            KeyCode::Up => {
-                app.palette_index = app.palette_index.saturating_sub(1);
-                return None;
-            }
-            KeyCode::Down => {
-                if app.palette_index + 1 < palette.len() {
-                    app.palette_index += 1;
-                }
-                return None;
-            }
-            KeyCode::Enter
-                if !key.modifiers.contains(KeyModifiers::ALT)
-                    && !key.modifiers.contains(KeyModifiers::SHIFT)
-                    && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                let idx = app.palette_index.min(palette.len() - 1);
-                let item = &palette[idx];
-                if let Some(at_start) = item.at_start {
-                    let suffix_space = !item.replacement.ends_with(':');
-                    let mut replacement = item.replacement.clone();
-                    if suffix_space {
-                        replacement.push(' ');
-                    }
-                    app.input.replace_range(at_start..app.cursor, &replacement);
-                    app.cursor = at_start + replacement.len();
-                    app.clear_input_selection();
                     app.palette_index = 0;
                     return None;
                 }
-                let chosen = item.replacement.clone();
-                app.input.clear();
-                app.cursor = 0;
-                app.clear_input_selection();
-                app.history_pos = None;
-                app.draft_before_history.clear();
-                app.palette_index = 0;
-                if !matches!(chosen.as_str(), "/exit" | "/quit") {
-                    record_prompt_history(home, &mut state.prompt_history, &chosen);
+                KeyCode::Up => {
+                    app.palette_index = app.palette_index.saturating_sub(1);
+                    return None;
                 }
-                if let Some(cmd) = chosen.strip_prefix('/') {
-                    return handle_slash_command(app, state, home, cmd).await;
+                KeyCode::Down => {
+                    if app.palette_index + 1 < palette.len() {
+                        app.palette_index += 1;
+                    }
+                    return None;
                 }
-                return None;
+                KeyCode::Enter
+                    if !key.modifiers.contains(KeyModifiers::ALT)
+                        && !key.modifiers.contains(KeyModifiers::SHIFT)
+                        && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                {
+                    let idx = app.palette_index.min(palette.len() - 1);
+                    let item = &palette[idx];
+                    if let Some(at_start) = item.at_start {
+                        let suffix_space = !item.replacement.ends_with(':');
+                        let mut replacement = item.replacement.clone();
+                        if suffix_space {
+                            replacement.push(' ');
+                        }
+                        app.input.replace_range(at_start..app.cursor, &replacement);
+                        app.cursor = at_start + replacement.len();
+                        app.clear_input_selection();
+                        app.palette_index = 0;
+                        return None;
+                    }
+                    let chosen = item.replacement.clone();
+                    app.input.clear();
+                    app.cursor = 0;
+                    app.clear_input_selection();
+                    app.history_pos = None;
+                    app.draft_before_history.clear();
+                    app.palette_index = 0;
+                    if !matches!(chosen.as_str(), "/exit" | "/quit") {
+                        record_prompt_history(home, &mut state.prompt_history, &chosen);
+                    }
+                    if let Some(cmd) = chosen.strip_prefix('/') {
+                        return handle_slash_command(app, state, home, cmd).await;
+                    }
+                    return None;
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 

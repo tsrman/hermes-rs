@@ -1292,3 +1292,145 @@ async fn ctrl_a_selects_highlights_and_supports_editor_shortcuts_including_russi
     .await;
     assert_eq!(app.input, "one ");
 }
+
+#[test]
+fn typing_and_streaming_on_large_history_reuse_cached_feed_entries() {
+    let mut state = sample_state();
+    state.feed_entries.clear();
+    for i in 0..100 {
+        state.feed_entries.push(FeedEntry::User(format!(
+            "Turn {i}: explain module_{i} behavior in detail"
+        )));
+        state.feed_entries.push(FeedEntry::Assistant(format!(
+            "## Heading {i}\n\nSummary for **module_{i}** with `inline_code`.\n\n```rust\nfn run_{i}(x: usize) -> usize {{\n    x + {i}\n}}\n```\n"
+        )));
+    }
+    let initial_entries = state.feed_entries.len();
+    let mut app = TuiApp::new();
+    let backend = TestBackend::new(96, 28);
+    let mut terminal = Terminal::new(backend).unwrap();
+
+    // First draw populates the incremental cache once for all 200 entries.
+    terminal.draw(|f| render_frame(f, &app, &state)).unwrap();
+    assert_eq!(app.feed_cache.borrow().entry_renders, initial_entries);
+
+    // Typing 40 characters into the composer must NOT re-render any history entries.
+    for ch in "Hello, please check the logs for errors!".chars() {
+        app.insert_char(ch);
+        terminal.draw(|f| render_frame(f, &app, &state)).unwrap();
+    }
+    assert_eq!(
+        app.feed_cache.borrow().entry_renders,
+        initial_entries,
+        "typing in the composer must not re-parse or re-wrap cached history"
+    );
+
+    // Streaming tokens & spinner ticks must NOT re-render past completed history either.
+    app.turn_started = Some(Instant::now());
+    for chunk in ["Working ", "on ", "your ", "request..."] {
+        app.streaming_assistant.push_str(chunk);
+        app.spinner_tick = app.spinner_tick.wrapping_add(1);
+        terminal.draw(|f| render_frame(f, &app, &state)).unwrap();
+    }
+    assert_eq!(app.feed_cache.borrow().entry_renders, initial_entries);
+
+    // Appending a new completed turn renders ONLY the newly added entries.
+    app.turn_started = None;
+    app.streaming_assistant.clear();
+    state.feed_entries.push(FeedEntry::User("Follow-up".into()));
+    state
+        .feed_entries
+        .push(FeedEntry::Assistant("Done.".into()));
+    terminal.draw(|f| render_frame(f, &app, &state)).unwrap();
+    assert_eq!(app.feed_cache.borrow().entry_renders, initial_entries + 2);
+
+    // Resizing width invalidates and re-wraps once; subsequent typing reuses cache again.
+    let mut wide_terminal = Terminal::new(TestBackend::new(120, 28)).unwrap();
+    wide_terminal
+        .draw(|f| render_frame(f, &app, &state))
+        .unwrap();
+    let after_resize = app.feed_cache.borrow().entry_renders;
+    assert_eq!(after_resize, (initial_entries + 2) * 2);
+    app.insert_char('!');
+    wide_terminal
+        .draw(|f| render_frame(f, &app, &state))
+        .unwrap();
+    assert_eq!(app.feed_cache.borrow().entry_renders, after_resize);
+}
+
+#[test]
+fn incremental_feed_cache_matches_cold_render_across_tools_notices_and_streaming() {
+    let mut state = sample_state();
+    state.feed_entries.clear();
+    state
+        .feed_entries
+        .push(FeedEntry::User("Check status".into()));
+    state.feed_entries.push(FeedEntry::Tool {
+        name: "terminal".into(),
+        detail: Some("git status".into()),
+        status: ToolStatus::Running,
+        summary: None,
+        elapsed_ms: None,
+    });
+
+    let mut incremental_app = TuiApp::new();
+    incremental_app
+        .active_tools
+        .insert("terminal".into(), Instant::now());
+    let mut term_inc = Terminal::new(TestBackend::new(84, 24)).unwrap();
+    term_inc
+        .draw(|f| render_frame(f, &incremental_app, &state))
+        .unwrap();
+
+    // Transition the running tool to succeeded and append notice + assistant reply + live stream.
+    if let Some(FeedEntry::Tool {
+        status,
+        summary,
+        elapsed_ms,
+        ..
+    }) = state.feed_entries.last_mut()
+    {
+        *status = ToolStatus::Succeeded;
+        *summary = Some("exit 0".into());
+        *elapsed_ms = Some(420);
+    }
+    incremental_app.active_tools.clear();
+    state.feed_entries.push(FeedEntry::Notice {
+        kind: NoticeKind::Info,
+        text: "Note line".into(),
+    });
+    state.feed_entries.push(FeedEntry::Assistant(
+        "All clean.\n\n- item 1\n- item 2".into(),
+    ));
+    incremental_app.turn_started = Some(Instant::now());
+    incremental_app.streaming_assistant = "Next answer".into();
+
+    term_inc
+        .draw(|f| render_frame(f, &incremental_app, &state))
+        .unwrap();
+
+    let mut cold_app = TuiApp::new();
+    cold_app.turn_started = incremental_app.turn_started;
+    cold_app.streaming_assistant = incremental_app.streaming_assistant.clone();
+    let mut term_cold = Terminal::new(TestBackend::new(84, 24)).unwrap();
+    term_cold
+        .draw(|f| render_frame(f, &cold_app, &state))
+        .unwrap();
+
+    let inc_plain: Vec<String> = incremental_app
+        .feed_snapshot
+        .borrow()
+        .lines
+        .iter()
+        .map(|l| l.plain.clone())
+        .collect();
+    let cold_plain: Vec<String> = cold_app
+        .feed_snapshot
+        .borrow()
+        .lines
+        .iter()
+        .map(|l| l.plain.clone())
+        .collect();
+    assert_eq!(inc_plain, cold_plain);
+    assert_eq!(buffer_text(&term_inc), buffer_text(&term_cold));
+}

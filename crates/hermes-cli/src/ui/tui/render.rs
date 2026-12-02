@@ -1,3 +1,7 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -14,9 +18,199 @@ use crate::ui::{
 };
 
 use super::{
-    ActiveModal, FeedSnapshot, PaletteEntry, TuiApp, WrappedFeedLine, COPY_STATUS_TTL,
+    ActiveModal, FeedLines, FeedSnapshot, PaletteEntry, TuiApp, WrappedFeedLine, COPY_STATUS_TTL,
     SPINNER_FRAMES,
 };
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EntryFingerprint {
+    kind: u8,
+    ptr_a: usize,
+    len_a: usize,
+    ptr_b: usize,
+    len_b: usize,
+    extra: u64,
+    edge_hash: u64,
+}
+
+fn str_edge_hash(s: &str) -> u64 {
+    let bytes = s.as_bytes();
+    let mut h = DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    if bytes.len() <= 64 {
+        bytes.hash(&mut h);
+    } else {
+        bytes[..32].hash(&mut h);
+        bytes[bytes.len() - 32..].hash(&mut h);
+    }
+    h.finish()
+}
+
+fn entry_fingerprint(entry: &FeedEntry) -> EntryFingerprint {
+    match entry {
+        FeedEntry::User(text) => EntryFingerprint {
+            kind: 0,
+            ptr_a: text.as_ptr() as usize,
+            len_a: text.len(),
+            ptr_b: 0,
+            len_b: 0,
+            extra: 0,
+            edge_hash: str_edge_hash(text),
+        },
+        FeedEntry::Assistant(text) => EntryFingerprint {
+            kind: 1,
+            ptr_a: text.as_ptr() as usize,
+            len_a: text.len(),
+            ptr_b: 0,
+            len_b: 0,
+            extra: 0,
+            edge_hash: str_edge_hash(text),
+        },
+        FeedEntry::Tool {
+            name,
+            detail,
+            status,
+            summary,
+            elapsed_ms,
+        } => {
+            let status_bits = match status {
+                ToolStatus::Running => 0u64,
+                ToolStatus::Succeeded => 1u64,
+                ToolStatus::Failed => 2u64,
+            };
+            let mut h = DefaultHasher::new();
+            str_edge_hash(name).hash(&mut h);
+            detail.as_deref().map(str_edge_hash).hash(&mut h);
+            summary.as_deref().map(str_edge_hash).hash(&mut h);
+            EntryFingerprint {
+                kind: 2,
+                ptr_a: name.as_ptr() as usize,
+                len_a: name.len(),
+                ptr_b: summary.as_deref().map_or(0, |s| s.as_ptr() as usize),
+                len_b: summary.as_deref().map_or(0, str::len),
+                extra: (status_bits << 56) | elapsed_ms.unwrap_or(u64::MAX >> 8),
+                edge_hash: h.finish(),
+            }
+        }
+        FeedEntry::Notice { kind, text } => {
+            let kind_bits = match kind {
+                NoticeKind::Info => 0u64,
+                NoticeKind::Warn => 1u64,
+                NoticeKind::Error => 2u64,
+            };
+            EntryFingerprint {
+                kind: 3,
+                ptr_a: text.as_ptr() as usize,
+                len_a: text.len(),
+                ptr_b: 0,
+                len_b: 0,
+                extra: kind_bits,
+                edge_hash: str_edge_hash(text),
+            }
+        }
+    }
+}
+
+struct CachedEntryMeta {
+    fingerprint: EntryFingerprint,
+    prev_ended_non_empty: bool,
+    ends_non_empty: bool,
+    line_end: usize,
+}
+
+#[derive(Default)]
+pub(super) struct FeedRenderCache {
+    width: usize,
+    color: bool,
+    meta: Vec<CachedEntryMeta>,
+    static_lines: Arc<Vec<WrappedFeedLine>>,
+    #[cfg(test)]
+    pub(super) entry_renders: usize,
+}
+
+impl FeedRenderCache {
+    fn first_dirty_index(&self, entries: &[FeedEntry], width: usize, color: bool) -> Option<usize> {
+        if self.width != width || self.color != color {
+            return Some(0);
+        }
+        let common = self.meta.len().min(entries.len());
+        for (i, entry) in entries.iter().enumerate().take(common) {
+            let expected_prev = i > 0 && self.meta[i - 1].ends_non_empty;
+            if self.meta[i].fingerprint != entry_fingerprint(entry)
+                || self.meta[i].prev_ended_non_empty != expected_prev
+            {
+                return Some(i);
+            }
+        }
+        if entries.len() != self.meta.len() {
+            return Some(common);
+        }
+        None
+    }
+
+    fn sync_static(
+        &mut self,
+        entries: &[FeedEntry],
+        width: usize,
+        color: bool,
+        spinner_glyph: &'static str,
+        app: &TuiApp,
+    ) -> (Arc<Vec<WrappedFeedLine>>, bool) {
+        let Some(first_dirty) = self.first_dirty_index(entries, width, color) else {
+            let ends_non_empty = self.meta.last().is_some_and(|m| m.ends_non_empty);
+            return (Arc::clone(&self.static_lines), ends_non_empty);
+        };
+
+        // Release `feed_snapshot`'s shared handle before `Arc::make_mut` so incremental appends
+        // mutate the buffer in place with zero full-history clones.
+        app.feed_snapshot.borrow_mut().lines.static_lines = Arc::new(Vec::new());
+
+        if self.width != width || self.color != color {
+            self.width = width;
+            self.color = color;
+            self.meta.clear();
+            Arc::make_mut(&mut self.static_lines).clear();
+        } else {
+            let keep = first_dirty.min(entries.len());
+            self.meta.truncate(keep);
+            let keep_lines = self.meta.last().map_or(0, |m| m.line_end);
+            Arc::make_mut(&mut self.static_lines).truncate(keep_lines);
+        }
+
+        let static_buf = Arc::make_mut(&mut self.static_lines);
+        for entry in &entries[self.meta.len()..] {
+            let prev_ended_non_empty = self.meta.last().is_some_and(|m| m.ends_non_empty);
+            let mut entry_lines = Vec::new();
+            render_feed_entry(
+                entry,
+                prev_ended_non_empty,
+                color,
+                spinner_glyph,
+                app,
+                &mut entry_lines,
+            );
+            let ends_non_empty = match entry_lines.last() {
+                Some(last) => !last.spans.is_empty(),
+                None => prev_ended_non_empty,
+            };
+            let wrapped = wrap_styled_lines(&entry_lines, width);
+            static_buf.extend(wrapped);
+            self.meta.push(CachedEntryMeta {
+                fingerprint: entry_fingerprint(entry),
+                prev_ended_non_empty,
+                ends_non_empty,
+                line_end: static_buf.len(),
+            });
+            #[cfg(test)]
+            {
+                self.entry_renders += 1;
+            }
+        }
+
+        let ends_non_empty = self.meta.last().is_some_and(|m| m.ends_non_empty);
+        (Arc::clone(&self.static_lines), ends_non_empty)
+    }
+}
 
 // ── Pure Ratatui Frame Renderer (directly unit-testable with TestBackend) ───────────
 
@@ -269,209 +463,158 @@ pub(super) fn render_header(frame: &mut Frame<'_>, area: Rect, state: &ReplState
     frame.render_widget(header, area);
 }
 
-pub(super) fn render_feed(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, state: &ReplState) {
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let spinner_glyph = SPINNER_FRAMES[app.spinner_tick % SPINNER_FRAMES.len()];
-
-    for entry in &state.feed_entries {
-        match entry {
-            FeedEntry::User(text) => {
+fn render_feed_entry(
+    entry: &FeedEntry,
+    prev_ended_non_empty: bool,
+    color: bool,
+    spinner_glyph: &'static str,
+    app: &TuiApp,
+    lines: &mut Vec<Line<'static>>,
+) {
+    match entry {
+        FeedEntry::User(text) => {
+            lines.push(Line::from(vec![
+                Span::styled("│ ", Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    "You",
+                    Style::default()
+                        .fg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ]));
+            for l in text.lines() {
                 lines.push(Line::from(vec![
                     Span::styled("│ ", Style::default().fg(Color::Cyan)),
-                    Span::styled(
-                        "You",
-                        Style::default()
-                            .fg(Color::Cyan)
-                            .add_modifier(Modifier::BOLD),
-                    ),
+                    Span::raw(l.to_owned()),
                 ]));
-                for l in text.lines() {
-                    lines.push(Line::from(vec![
-                        Span::styled("│ ", Style::default().fg(Color::Cyan)),
-                        Span::raw(l.to_owned()),
-                    ]));
-                }
-                lines.push(Line::from(""));
             }
-            FeedEntry::Assistant(text) => {
-                if lines.last().is_some_and(|l| !l.spans.is_empty()) {
-                    lines.push(Line::from(""));
-                }
-                lines.push(Line::from(Span::styled(
-                    "Hermes",
-                    Style::default()
-                        .fg(Color::LightMagenta)
-                        .add_modifier(Modifier::BOLD),
-                )));
-                let cleaned = text.trim_start_matches(['\r', '\n']);
-                lines.extend(render_markdown_lines(cleaned, state.color));
-                lines.push(Line::from(""));
-            }
-            FeedEntry::Tool {
-                name,
-                detail,
-                status,
-                summary,
-                elapsed_ms,
-            } => {
-                let (icon, icon_color) = match status {
-                    ToolStatus::Running => (spinner_glyph, Color::Cyan),
-                    ToolStatus::Succeeded => ("✓", Color::Green),
-                    ToolStatus::Failed => ("✗", Color::Red),
-                };
-                let clean_detail = detail
-                    .as_deref()
-                    .map(approval::sanitize_terminal_text)
-                    .filter(|s| !s.is_empty());
-                let clean_summary = summary
-                    .as_deref()
-                    .map(approval::sanitize_terminal_text)
-                    .filter(|s| !s.is_empty());
-                // Split `exit <code> · <err>` so the header stays compact and any error message
-                // sits cleanly on a secondary indented line underneath the card.
-                let (inline_status, sub_note) = match (status, clean_summary) {
-                    (ToolStatus::Running, _) => (Some("running…".to_owned()), None),
-                    (ToolStatus::Failed, Some(s)) => {
-                        if let Some((head, tail)) = s.split_once(" · ") {
-                            (Some(head.to_owned()), Some(tail.to_owned()))
-                        } else if s.starts_with("exit ") {
-                            (Some(s), None)
-                        } else {
-                            (Some("failed".to_owned()), Some(s))
-                        }
-                    }
-                    (ToolStatus::Failed, None) => (Some("failed".to_owned()), None),
-                    (ToolStatus::Succeeded, Some(s)) => (Some(s), None),
-                    (ToolStatus::Succeeded, None) => (None, None),
-                };
-                let dur = match status {
-                    ToolStatus::Running => app
-                        .active_tools
-                        .get(name)
-                        .map(|started| format_running_elapsed(started.elapsed())),
-                    _ => elapsed_ms.map(format_duration_ms),
-                };
-                let meta = match (inline_status, dur) {
-                    (Some(st), Some(d)) => format!("{st} · {d}"),
-                    (Some(st), None) => st,
-                    (None, Some(d)) => d,
-                    (None, None) => "ok".to_owned(),
-                };
-                let mut card_spans = vec![
-                    Span::styled("  │ ", Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        icon,
-                        Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" "),
-                    Span::styled(
-                        name.clone(),
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ];
-                if let Some(d) = clean_detail {
-                    card_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
-                    card_spans.push(Span::styled(d, Style::default().fg(Color::Gray)));
-                }
-                card_spans.push(Span::styled(
-                    format!(" ({meta})"),
-                    Style::default().fg(if matches!(status, ToolStatus::Failed) {
-                        Color::LightRed
-                    } else {
-                        Color::DarkGray
-                    }),
-                ));
-                lines.push(Line::from(card_spans));
-                if let Some(note) = sub_note {
-                    lines.push(Line::from(vec![
-                        Span::styled("  │   ↳ ", Style::default().fg(Color::DarkGray)),
-                        Span::styled(note, Style::default().fg(Color::Red)),
-                    ]));
-                }
-                if matches!(status, ToolStatus::Running) {
-                    if let Some((buf_lines, partial)) = app.active_tool_output.get(name) {
-                        for preview_line in crate::ui::preview_tail_lines(buf_lines, partial, 3) {
-                            lines.push(Line::from(vec![
-                                Span::styled("  │   ┆ ", Style::default().fg(Color::DarkGray)),
-                                Span::styled(preview_line, Style::default().fg(Color::Gray)),
-                            ]));
-                        }
-                    }
-                }
-            }
-            FeedEntry::Notice { kind, text } => {
-                let (prefix, style) = match kind {
-                    NoticeKind::Info => ("· ", Style::default().fg(Color::DarkGray)),
-                    NoticeKind::Warn => ("⚠ ", Style::default().fg(Color::Yellow)),
-                    NoticeKind::Error => ("✗ ", Style::default().fg(Color::Red)),
-                };
-                for (i, l) in text.lines().enumerate() {
-                    lines.push(Line::from(Span::styled(
-                        format!("{}{l}", if i == 0 { prefix } else { "  " }),
-                        style,
-                    )));
-                }
-            }
-        }
-    }
-
-    let (inline_think_lines, visible_stream) = if !app.streaming_assistant.is_empty() {
-        crate::ui::split_streaming_think(&app.streaming_assistant, 3)
-    } else {
-        (Vec::new(), "")
-    };
-    let reasoning_preview = if !inline_think_lines.is_empty() {
-        inline_think_lines
-    } else {
-        crate::ui::preview_tail_lines(
-            &app.streaming_reasoning_lines,
-            &app.streaming_reasoning_partial,
-            3,
-        )
-    };
-
-    if !visible_stream.is_empty() {
-        if lines.last().is_some_and(|l| !l.spans.is_empty()) {
             lines.push(Line::from(""));
         }
-        lines.push(Line::from(vec![
-            Span::styled(
-                "Hermes ",
+        FeedEntry::Assistant(text) => {
+            if prev_ended_non_empty {
+                lines.push(Line::from(""));
+            }
+            lines.push(Line::from(Span::styled(
+                "Hermes",
                 Style::default()
                     .fg(Color::LightMagenta)
                     .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(spinner_glyph, Style::default().fg(Color::Cyan)),
-        ]));
-        let cleaned = visible_stream.trim_start_matches(['\r', '\n']);
-        lines.extend(render_markdown_lines(cleaned, state.color));
-    } else if app.is_busy() && app.active_tools.is_empty() {
-        if lines.last().is_some_and(|l| !l.spans.is_empty()) {
+            )));
+            let cleaned = text.trim_start_matches(['\r', '\n']);
+            lines.extend(render_markdown_lines(cleaned, color));
             lines.push(Line::from(""));
         }
-        let busy_label = app.background_status.as_deref().unwrap_or("Thinking…");
-        lines.push(Line::from(vec![
-            Span::styled(spinner_glyph, Style::default().fg(Color::Cyan)),
-            Span::styled(
-                format!(" {busy_label}"),
-                Style::default().fg(Color::DarkGray),
-            ),
-        ]));
-        for thought_line in reasoning_preview {
-            lines.push(Line::from(vec![
-                Span::styled("  ┆ ", Style::default().fg(Color::DarkGray)),
+        FeedEntry::Tool {
+            name,
+            detail,
+            status,
+            summary,
+            elapsed_ms,
+        } => {
+            let (icon, icon_color) = match status {
+                ToolStatus::Running => (spinner_glyph, Color::Cyan),
+                ToolStatus::Succeeded => ("✓", Color::Green),
+                ToolStatus::Failed => ("✗", Color::Red),
+            };
+            let clean_detail = detail
+                .as_deref()
+                .map(approval::sanitize_terminal_text)
+                .filter(|s| !s.is_empty());
+            let clean_summary = summary
+                .as_deref()
+                .map(approval::sanitize_terminal_text)
+                .filter(|s| !s.is_empty());
+            // Split `exit <code> · <err>` so the header stays compact and any error message
+            // sits cleanly on a secondary indented line underneath the card.
+            let (inline_status, sub_note) = match (status, clean_summary) {
+                (ToolStatus::Running, _) => (Some("running…".to_owned()), None),
+                (ToolStatus::Failed, Some(s)) => {
+                    if let Some((head, tail)) = s.split_once(" · ") {
+                        (Some(head.to_owned()), Some(tail.to_owned()))
+                    } else if s.starts_with("exit ") {
+                        (Some(s), None)
+                    } else {
+                        (Some("failed".to_owned()), Some(s))
+                    }
+                }
+                (ToolStatus::Failed, None) => (Some("failed".to_owned()), None),
+                (ToolStatus::Succeeded, Some(s)) => (Some(s), None),
+                (ToolStatus::Succeeded, None) => (None, None),
+            };
+            let dur = match status {
+                ToolStatus::Running => app
+                    .active_tools
+                    .get(name)
+                    .map(|started| format_running_elapsed(started.elapsed())),
+                _ => elapsed_ms.map(format_duration_ms),
+            };
+            let meta = match (inline_status, dur) {
+                (Some(st), Some(d)) => format!("{st} · {d}"),
+                (Some(st), None) => st,
+                (None, Some(d)) => d,
+                (None, None) => "ok".to_owned(),
+            };
+            let mut card_spans = vec![
+                Span::styled("  │ ", Style::default().fg(Color::DarkGray)),
                 Span::styled(
-                    thought_line,
-                    Style::default()
-                        .fg(Color::Gray)
-                        .add_modifier(Modifier::ITALIC),
+                    icon,
+                    Style::default().fg(icon_color).add_modifier(Modifier::BOLD),
                 ),
-            ]));
+                Span::raw(" "),
+                Span::styled(
+                    name.clone(),
+                    Style::default()
+                        .fg(Color::White)
+                        .add_modifier(Modifier::BOLD),
+                ),
+            ];
+            if let Some(d) = clean_detail {
+                card_spans.push(Span::styled(" · ", Style::default().fg(Color::DarkGray)));
+                card_spans.push(Span::styled(d, Style::default().fg(Color::Gray)));
+            }
+            card_spans.push(Span::styled(
+                format!(" ({meta})"),
+                Style::default().fg(if matches!(status, ToolStatus::Failed) {
+                    Color::LightRed
+                } else {
+                    Color::DarkGray
+                }),
+            ));
+            lines.push(Line::from(card_spans));
+            if let Some(note) = sub_note {
+                lines.push(Line::from(vec![
+                    Span::styled("  │   ↳ ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(note, Style::default().fg(Color::Red)),
+                ]));
+            }
+            if matches!(status, ToolStatus::Running) {
+                if let Some((buf_lines, partial)) = app.active_tool_output.get(name) {
+                    for preview_line in crate::ui::preview_tail_lines(buf_lines, partial, 3) {
+                        lines.push(Line::from(vec![
+                            Span::styled("  │   ┆ ", Style::default().fg(Color::DarkGray)),
+                            Span::styled(preview_line, Style::default().fg(Color::Gray)),
+                        ]));
+                    }
+                }
+            }
+        }
+        FeedEntry::Notice { kind, text } => {
+            let (prefix, style) = match kind {
+                NoticeKind::Info => ("· ", Style::default().fg(Color::DarkGray)),
+                NoticeKind::Warn => ("⚠ ", Style::default().fg(Color::Yellow)),
+                NoticeKind::Error => ("✗ ", Style::default().fg(Color::Red)),
+            };
+            for (i, l) in text.lines().enumerate() {
+                lines.push(Line::from(Span::styled(
+                    format!("{}{l}", if i == 0 { prefix } else { "  " }),
+                    style,
+                )));
+            }
         }
     }
+}
 
+pub(super) fn render_feed(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, state: &ReplState) {
     let inner = Rect {
         x: area.x.saturating_add(1),
         y: area.y.saturating_add(1),
@@ -480,7 +623,116 @@ pub(super) fn render_feed(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, state
     };
     let inner_height = inner.height as usize;
     let inner_width = inner.width.max(1) as usize;
-    let wrapped = wrap_styled_lines(&lines, inner_width);
+    let spinner_glyph = SPINNER_FRAMES[app.spinner_tick % SPINNER_FRAMES.len()];
+
+    // All completed entries before the first live Running tool card are incrementally cached per
+    // entry so typing in the composer (and streaming ticks) never re-parses or re-wraps past turns.
+    let stable_prefix_len = state
+        .feed_entries
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                FeedEntry::Tool {
+                    status: ToolStatus::Running,
+                    ..
+                }
+            )
+        })
+        .unwrap_or(state.feed_entries.len());
+
+    let (static_lines, mut prev_ended_non_empty) = app.feed_cache.borrow_mut().sync_static(
+        &state.feed_entries[..stable_prefix_len],
+        inner_width,
+        state.color,
+        spinner_glyph,
+        app,
+    );
+
+    let has_dynamic_entries = stable_prefix_len < state.feed_entries.len();
+    let has_streaming = !app.streaming_assistant.is_empty();
+    let has_thinking = app.is_busy() && app.active_tools.is_empty();
+
+    let tail_lines = if has_dynamic_entries || has_streaming || has_thinking {
+        let mut dynamic_lines: Vec<Line<'static>> = Vec::new();
+        for entry in &state.feed_entries[stable_prefix_len..] {
+            render_feed_entry(
+                entry,
+                prev_ended_non_empty,
+                state.color,
+                spinner_glyph,
+                app,
+                &mut dynamic_lines,
+            );
+            if let Some(last) = dynamic_lines.last() {
+                prev_ended_non_empty = !last.spans.is_empty();
+            }
+        }
+
+        let (inline_think_lines, visible_stream) = if has_streaming {
+            crate::ui::split_streaming_think(&app.streaming_assistant, 3)
+        } else {
+            (Vec::new(), "")
+        };
+        let reasoning_preview = if !inline_think_lines.is_empty() {
+            inline_think_lines
+        } else {
+            crate::ui::preview_tail_lines(
+                &app.streaming_reasoning_lines,
+                &app.streaming_reasoning_partial,
+                3,
+            )
+        };
+
+        if !visible_stream.is_empty() {
+            if prev_ended_non_empty {
+                dynamic_lines.push(Line::from(""));
+            }
+            dynamic_lines.push(Line::from(vec![
+                Span::styled(
+                    "Hermes ",
+                    Style::default()
+                        .fg(Color::LightMagenta)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(spinner_glyph, Style::default().fg(Color::Cyan)),
+            ]));
+            let cleaned = visible_stream.trim_start_matches(['\r', '\n']);
+            dynamic_lines.extend(render_markdown_lines(cleaned, state.color));
+        } else if has_thinking {
+            if prev_ended_non_empty {
+                dynamic_lines.push(Line::from(""));
+            }
+            let busy_label = app.background_status.as_deref().unwrap_or("Thinking…");
+            dynamic_lines.push(Line::from(vec![
+                Span::styled(spinner_glyph, Style::default().fg(Color::Cyan)),
+                Span::styled(
+                    format!(" {busy_label}"),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ]));
+            for thought_line in reasoning_preview {
+                dynamic_lines.push(Line::from(vec![
+                    Span::styled("  ┆ ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        thought_line,
+                        Style::default()
+                            .fg(Color::Gray)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ]));
+            }
+        }
+
+        wrap_styled_lines(&dynamic_lines, inner_width)
+    } else {
+        Vec::new()
+    };
+
+    let wrapped = FeedLines {
+        static_lines,
+        tail_lines,
+    };
     let total_visual_lines = wrapped.len();
     let max_scroll = total_visual_lines.saturating_sub(inner_height);
     app.last_max_scroll.set(max_scroll);
@@ -493,10 +745,9 @@ pub(super) fn render_feed(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, state
         " Conversation "
     };
 
-    let visible_end = (scroll_y + inner_height).min(wrapped.len());
-    let visible_lines: Vec<Line<'static>> = wrapped[scroll_y..visible_end]
-        .iter()
-        .map(|row| row.line.clone())
+    let visible_end = (scroll_y + inner_height).min(total_visual_lines);
+    let visible_lines: Vec<Line<'static>> = (scroll_y..visible_end)
+        .filter_map(|idx| wrapped.get(idx).map(|row| row.line.clone()))
         .collect();
 
     let feed = Paragraph::new(visible_lines).block(
@@ -518,7 +769,7 @@ pub(super) fn render_feed(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, state
             };
             for vis_row in 0..inner.height as usize {
                 let abs_line = scroll_y + vis_row;
-                if abs_line < start.line || abs_line > end.line || abs_line >= wrapped.len() {
+                if abs_line < start.line || abs_line > end.line || abs_line >= total_visual_lines {
                     continue;
                 }
                 let line_len = wrapped[abs_line].plain.chars().count();
