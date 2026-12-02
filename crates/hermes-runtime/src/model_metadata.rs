@@ -186,7 +186,7 @@ pub fn estimate_active_messages_tokens(messages: &[Message]) -> u64 {
         if !msg.active {
             continue;
         }
-        bytes += msg.content.to_string().len();
+        bytes += crate::compaction::content_budget_bytes(&msg.content);
         if let Some(calls) = &msg.tool_calls {
             bytes += calls.to_string().len();
         }
@@ -232,6 +232,34 @@ mod tests {
         assert_eq!(
             resolve_display_context_length(None, Some("my-custom-llm")),
             (128_000, true)
+        );
+    }
+
+    #[test]
+    fn estimate_active_messages_tokens_caps_inline_base64_images() {
+        let huge_b64 = "B".repeat(2_000_000);
+        let msg = Message {
+            id: 1,
+            role: "user".into(),
+            content: serde_json::json!([
+                {"type": "text", "text": "Inspect this screenshot"},
+                {"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{huge_b64}")}}
+            ]),
+            tool_call_id: None,
+            tool_calls: None,
+            tool_name: None,
+            timestamp: 0.0,
+            finish_reason: None,
+            active: true,
+            compacted: false,
+            display_kind: None,
+            display_metadata: None,
+            compressed_summary: false,
+        };
+        let est = estimate_active_messages_tokens(&[msg]);
+        assert!(
+            est > 1_000 && est < 3_000,
+            "unexpected image estimate: {est}"
         );
     }
 }

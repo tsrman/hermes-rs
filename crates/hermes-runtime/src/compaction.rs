@@ -21,6 +21,10 @@ const LEAN_TAIL_FLOOR: usize = 10_000;
 const LEAN_TAIL_CAP: usize = 25_000;
 const MIN_SUMMARY_TOKENS: usize = 2_000;
 const DEFAULT_TARGET_RATIO: f64 = 0.20;
+/// Budget-byte equivalent charged per inline base64 image (~1,500 tokens at 4 bytes/token).
+/// Multimodal models tokenize images by visual tiles rather than raw base64 text bytes.
+const INLINE_IMAGE_BUDGET_BYTES: usize = 6_000;
+const INLINE_IMAGE_PLACEHOLDER: &str = "[inline image omitted]";
 const SUMMARY_PREFIX: &str = "[CONTEXT SUMMARY]:";
 /// Per-message character cap for quoted verbatim user messages in a compaction summary.
 /// Kept tight so long pasted documents cannot exhaust the total budget and evict older short
@@ -598,7 +602,14 @@ impl CompactionSettings {
         messages: &[Value],
         focus: Option<&str>,
     ) -> Option<Value> {
-        let transcript = serde_json::to_string(messages).ok()?;
+        let sanitized: Vec<std::borrow::Cow<'_, Value>> = messages
+            .iter()
+            .map(|message| match strip_inline_images_from_message(message) {
+                Some((stripped, _)) => std::borrow::Cow::Owned(stripped),
+                None => std::borrow::Cow::Borrowed(message),
+            })
+            .collect();
+        let transcript = serde_json::to_string(&sanitized).ok()?;
         // `\/` is the same JSON string, and the transcript cannot close its own delimiter.
         let transcript = transcript.replace("</transcript", "<\\/transcript");
         let user = format!("{TRANSCRIPT_OPEN}{transcript}{TRANSCRIPT_CLOSE}");
@@ -720,10 +731,115 @@ impl CompactedHistory {
     }
 }
 
+fn is_inline_image_data_url(url: &str) -> bool {
+    url.starts_with("data:image/") && url.contains(";base64,")
+}
+
+fn strip_inline_image_part(part: &Value) -> Option<Value> {
+    let obj = part.as_object()?;
+    match obj.get("type").and_then(Value::as_str) {
+        Some("image_url") => match obj.get("image_url") {
+            Some(Value::Object(img))
+                if img
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .is_some_and(is_inline_image_data_url) =>
+            {
+                let mut cloned_obj = obj.clone();
+                let mut cloned_img = img.clone();
+                cloned_img.insert("url".into(), Value::String(INLINE_IMAGE_PLACEHOLDER.into()));
+                cloned_obj.insert("image_url".into(), Value::Object(cloned_img));
+                Some(Value::Object(cloned_obj))
+            }
+            Some(Value::String(url)) if is_inline_image_data_url(url) => {
+                let mut cloned_obj = obj.clone();
+                cloned_obj.insert(
+                    "image_url".into(),
+                    Value::String(INLINE_IMAGE_PLACEHOLDER.into()),
+                );
+                Some(Value::Object(cloned_obj))
+            }
+            _ => None,
+        },
+        Some("input_image")
+            if obj
+                .get("image_url")
+                .and_then(Value::as_str)
+                .is_some_and(is_inline_image_data_url) =>
+        {
+            let mut cloned_obj = obj.clone();
+            cloned_obj.insert(
+                "image_url".into(),
+                Value::String(INLINE_IMAGE_PLACEHOLDER.into()),
+            );
+            Some(Value::Object(cloned_obj))
+        }
+        Some("image") => {
+            let src = obj.get("source")?.as_object()?;
+            if src.get("type").and_then(Value::as_str) == Some("base64")
+                && src
+                    .get("data")
+                    .and_then(Value::as_str)
+                    .is_some_and(|data| !data.is_empty())
+            {
+                let mut cloned_obj = obj.clone();
+                let mut cloned_src = src.clone();
+                cloned_src.insert(
+                    "data".into(),
+                    Value::String(INLINE_IMAGE_PLACEHOLDER.into()),
+                );
+                cloned_obj.insert("source".into(), Value::Object(cloned_src));
+                Some(Value::Object(cloned_obj))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn strip_inline_images_from_content(content: &Value) -> Option<(Value, usize)> {
+    let parts = content.as_array()?;
+    let mut image_count = 0usize;
+    let mut stripped_parts: Option<Vec<Value>> = None;
+    for (idx, part) in parts.iter().enumerate() {
+        if let Some(redacted) = strip_inline_image_part(part) {
+            image_count += 1;
+            let vec = stripped_parts.get_or_insert_with(|| parts[..idx].to_vec());
+            vec.push(redacted);
+        } else if let Some(vec) = stripped_parts.as_mut() {
+            vec.push(part.clone());
+        }
+    }
+    stripped_parts.map(|vec| (Value::Array(vec), image_count))
+}
+
+fn strip_inline_images_from_message(message: &Value) -> Option<(Value, usize)> {
+    let obj = message.as_object()?;
+    let (stripped_content, image_count) = strip_inline_images_from_content(obj.get("content")?)?;
+    let mut cloned = obj.clone();
+    cloned.insert("content".into(), stripped_content);
+    Some((Value::Object(cloned), image_count))
+}
+
+pub(crate) fn content_budget_bytes(content: &Value) -> usize {
+    match strip_inline_images_from_content(content) {
+        Some((stripped, image_count)) => {
+            stripped.to_string().len() + image_count * INLINE_IMAGE_BUDGET_BYTES
+        }
+        None => content.to_string().len(),
+    }
+}
+
 pub(crate) fn messages_bytes(messages: &[Value]) -> usize {
     messages
         .iter()
-        .map(|message| message.to_string().len() + 1)
+        .map(|message| match strip_inline_images_from_message(message) {
+            Some((stripped, image_count)) => {
+                stripped.to_string().len() + image_count * INLINE_IMAGE_BUDGET_BYTES + 1
+            }
+            None => message.to_string().len() + 1,
+        })
         .sum()
 }
 
@@ -1113,5 +1229,48 @@ mod summary_tests {
         assert!(section.contains("> Turn 39:"));
         assert!(!section.contains("> Turn 00:"));
         assert!(section.chars().count() < VERBATIM_USER_MESSAGES_BUDGET_CHARS + 1_000);
+    }
+
+    #[test]
+    fn inline_base64_images_do_not_inflate_compaction_budget_or_summary_transcript() {
+        let huge_b64 = "A".repeat(3_000_000);
+        let data_url = format!("data:image/png;base64,{huge_b64}");
+        let messages = vec![
+            json!({"role": "system", "content": "You are helpful."}),
+            json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Attached image(s) from the tool call above:"},
+                    {"type": "image_url", "image_url": {"url": data_url}},
+                    {"type": "input_image", "image_url": format!("data:image/jpeg;base64,{huge_b64}")},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/webp", "data": huge_b64}},
+                ]
+            }),
+        ];
+
+        let budget_bytes = messages_bytes(&messages);
+        // Three images should charge ~3 * INLINE_IMAGE_BUDGET_BYTES (~18 KB), nowhere near 9 MB.
+        assert!(
+            budget_bytes < 25_000,
+            "expected ~18 KB budget for 3 inline images, got {budget_bytes} bytes"
+        );
+        assert!(
+            budget_bytes >= 3 * INLINE_IMAGE_BUDGET_BYTES,
+            "expected at least 3 * INLINE_IMAGE_BUDGET_BYTES, got {budget_bytes}"
+        );
+
+        let config = serde_yaml::from_str("model: {context_length: 1000000}").unwrap();
+        let settings = CompactionSettings::from_config(&config);
+        assert!(
+            !settings.over_threshold(budget_bytes),
+            "inline base64 images must not falsely trip the 1M compaction threshold"
+        );
+
+        let summary_req = settings.request("qwenflash", &messages, None).expect(
+            "summarizer transcript must strip inline base64 images instead of tripping 85% guard",
+        );
+        let user_prompt = summary_req["messages"][1]["content"].as_str().unwrap();
+        assert!(!user_prompt.contains(&huge_b64[..128]));
+        assert!(user_prompt.contains(INLINE_IMAGE_PLACEHOLDER));
     }
 }
