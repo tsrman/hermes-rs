@@ -34,6 +34,7 @@ pub mod memory_tool;
 pub mod model_metadata;
 mod office_tools;
 pub mod paths;
+mod pdf_extract;
 #[cfg(unix)]
 pub mod process;
 #[cfg(not(unix))]
