@@ -1672,292 +1672,9 @@ ocr-and-documents skill (marker-pdf) for bulk OCR of large ranges.]\n",
     )
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
-    haystack
-        .get(from..)?
-        .windows(needle.len())
-        .position(|w| w == needle)
-        .map(|rel| from + rel)
-}
-
-fn decode_pdf_bytes_text(raw: &[u8]) -> String {
-    if raw.len() >= 2 && raw[0] == 0xfe && raw[1] == 0xff {
-        let utf16: Vec<u16> = raw[2..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| u16::from_be_bytes(c))
-            .collect();
-        return String::from_utf16_lossy(&utf16);
-    }
-    raw.iter()
-        .map(|&b| match b {
-            0x20..=0x7e | b'\n' | b'\r' | b'\t' => b as char,
-            0xa0..=0xff => b as char,
-            _ => ' ',
-        })
-        .collect()
-}
-
-fn parse_pdf_literal_string(data: &[u8], start_paren: usize) -> Option<(String, usize)> {
-    let mut idx = start_paren + 1;
-    let mut depth = 1usize;
-    let mut bytes = Vec::new();
-    while idx < data.len() {
-        let b = data[idx];
-        idx += 1;
-        match b {
-            b'(' => {
-                depth += 1;
-                bytes.push(b);
-            }
-            b')' => {
-                depth -= 1;
-                if depth == 0 {
-                    return Some((decode_pdf_bytes_text(&bytes), idx));
-                }
-                bytes.push(b);
-            }
-            b'\\' => {
-                let &esc = data.get(idx)?;
-                idx += 1;
-                match esc {
-                    b'n' => bytes.push(b'\n'),
-                    b'r' => bytes.push(b'\r'),
-                    b't' => bytes.push(b'\t'),
-                    b'b' => bytes.push(0x08),
-                    b'f' => bytes.push(0x0c),
-                    b'(' | b')' | b'\\' => bytes.push(esc),
-                    b'\r' => {
-                        if data.get(idx) == Some(&b'\n') {
-                            idx += 1;
-                        }
-                    }
-                    b'\n' => {}
-                    b'0'..=b'7' => {
-                        let mut val = u32::from(esc - b'0');
-                        for _ in 0..2 {
-                            if let Some(&d) = data.get(idx).filter(|&&b| (b'0'..=b'7').contains(&b))
-                            {
-                                val = val * 8 + u32::from(d - b'0');
-                                idx += 1;
-                            } else {
-                                break;
-                            }
-                        }
-                        bytes.push((val & 0xff) as u8);
-                    }
-                    other => bytes.push(other),
-                }
-            }
-            other => bytes.push(other),
-        }
-    }
-    None
-}
-
-fn parse_pdf_hex_string(data: &[u8], start_lt: usize) -> Option<(String, usize)> {
-    let mut idx = start_lt + 1;
-    let mut nibbles: Vec<u8> = Vec::new();
-    while idx < data.len() {
-        let b = data[idx];
-        idx += 1;
-        if b == b'>' {
-            if nibbles.len() % 2 == 1 {
-                nibbles.push(0);
-            }
-            let raw: Vec<u8> = nibbles
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&c| (c[0] << 4) | c[1])
-                .collect();
-            return Some((decode_pdf_bytes_text(&raw), idx));
-        }
-        let nib = match b {
-            b'0'..=b'9' => b - b'0',
-            b'a'..=b'f' => b - b'a' + 10,
-            b'A'..=b'F' => b - b'A' + 10,
-            b' ' | b'\t' | b'\r' | b'\n' => continue,
-            _ => return None,
-        };
-        nibbles.push(nib);
-    }
-    None
-}
-
-fn extract_pdf_text_operators(stream: &[u8], out: &mut String) {
-    let mut idx = 0usize;
-    let mut in_text = false;
-    let mut pending_str: Option<String> = None;
-    let mut pending_array: Vec<(bool, String, f64)> = Vec::new();
-
-    while idx < stream.len() {
-        let b = stream[idx];
-        if b.is_ascii_whitespace() {
-            idx += 1;
-            continue;
-        }
-        if b == b'%' {
-            while idx < stream.len() && stream[idx] != b'\n' && stream[idx] != b'\r' {
-                idx += 1;
-            }
-            continue;
-        }
-        if in_text && b == b'(' {
-            if let Some((text, next)) = parse_pdf_literal_string(stream, idx) {
-                pending_str = Some(text);
-                idx = next;
-                continue;
-            }
-        }
-        if in_text && b == b'<' && stream.get(idx + 1) != Some(&b'<') {
-            if let Some((text, next)) = parse_pdf_hex_string(stream, idx) {
-                pending_str = Some(text);
-                idx = next;
-                continue;
-            }
-        }
-        if in_text && b == b'[' {
-            pending_array.clear();
-            idx += 1;
-            while idx < stream.len() && stream[idx] != b']' {
-                let c = stream[idx];
-                if c.is_ascii_whitespace() {
-                    idx += 1;
-                } else if c == b'(' {
-                    if let Some((text, next)) = parse_pdf_literal_string(stream, idx) {
-                        pending_array.push((true, text, 0.0));
-                        idx = next;
-                    } else {
-                        break;
-                    }
-                } else if c == b'<' && stream.get(idx + 1) != Some(&b'<') {
-                    if let Some((text, next)) = parse_pdf_hex_string(stream, idx) {
-                        pending_array.push((true, text, 0.0));
-                        idx = next;
-                    } else {
-                        break;
-                    }
-                } else if c.is_ascii_digit() || matches!(c, b'-' | b'+' | b'.') {
-                    let start = idx;
-                    idx += 1;
-                    while idx < stream.len()
-                        && (stream[idx].is_ascii_digit() || stream[idx] == b'.')
-                    {
-                        idx += 1;
-                    }
-                    if let Ok(num) = std::str::from_utf8(&stream[start..idx])
-                        .unwrap_or("")
-                        .parse::<f64>()
-                    {
-                        pending_array.push((false, String::new(), num));
-                    }
-                } else {
-                    idx += 1;
-                }
-            }
-            if idx < stream.len() && stream[idx] == b']' {
-                idx += 1;
-            }
-            continue;
-        }
-
-        // Token / operator
-        let start = idx;
-        while idx < stream.len()
-            && !stream[idx].is_ascii_whitespace()
-            && !matches!(stream[idx], b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'/')
-        {
-            idx += 1;
-        }
-        if idx == start {
-            idx += 1;
-            continue;
-        }
-        let op = &stream[start..idx];
-        match op {
-            b"BT" => {
-                in_text = true;
-                pending_str = None;
-                pending_array.clear();
-            }
-            b"ET" => {
-                if in_text && !out.ends_with('\n') && !out.is_empty() {
-                    out.push('\n');
-                }
-                in_text = false;
-            }
-            b"Tj" if in_text => {
-                if let Some(s) = pending_str.take() {
-                    out.push_str(&s);
-                }
-            }
-            b"TJ" if in_text => {
-                for (is_str, text, adjust) in pending_array.drain(..) {
-                    if is_str {
-                        out.push_str(&text);
-                    } else if adjust <= -120.0 && !out.ends_with([' ', '\n']) {
-                        out.push(' ');
-                    }
-                }
-            }
-            b"'" | b"\"" if in_text => {
-                if !out.ends_with('\n') && !out.is_empty() {
-                    out.push('\n');
-                }
-                if let Some(s) = pending_str.take() {
-                    out.push_str(&s);
-                }
-            }
-            b"Td" | b"TD" | b"T*" if in_text && !out.ends_with('\n') && !out.is_empty() => {
-                out.push('\n');
-            }
-            _ => {}
-        }
-    }
-}
-
+#[cfg(test)]
 fn extract_pdf_pure_rust(data: &[u8]) -> String {
-    let mut collected = String::new();
-    let mut cursor = 0usize;
-    while let Some(stream_pos) = find_subslice(data, b"stream", cursor) {
-        let after_kw = stream_pos + 6;
-        let payload_start = if data.get(after_kw..after_kw + 2) == Some(b"\r\n") {
-            after_kw + 2
-        } else if data.get(after_kw) == Some(&b'\n') {
-            after_kw + 1
-        } else {
-            cursor = after_kw;
-            continue;
-        };
-        let Some(end_pos) = find_subslice(data, b"endstream", payload_start) else {
-            break;
-        };
-        let mut raw_stream = &data[payload_start..end_pos];
-        if raw_stream.ends_with(b"\r\n") {
-            raw_stream = &raw_stream[..raw_stream.len() - 2];
-        } else if raw_stream.ends_with(b"\n") || raw_stream.ends_with(b"\r") {
-            raw_stream = &raw_stream[..raw_stream.len() - 1];
-        }
-        let dict_start = stream_pos.saturating_sub(512);
-        let dict_slice = &data[dict_start..stream_pos];
-        let is_flate = find_subslice(dict_slice, b"/FlateDecode", 0).is_some();
-        let is_image = find_subslice(dict_slice, b"/Subtype /Image", 0).is_some()
-            || find_subslice(dict_slice, b"/Subtype/Image", 0).is_some();
-
-        if !is_image {
-            if is_flate {
-                if let Ok(decompressed) = inflate_zlib(raw_stream, MAX_DOCUMENT_BYTES as usize) {
-                    extract_pdf_text_operators(&decompressed, &mut collected);
-                }
-            } else {
-                extract_pdf_text_operators(raw_stream, &mut collected);
-            }
-        }
-        cursor = end_pos + 9;
-    }
-    collected
+    crate::pdf_extract::extract_pdf_pages_pure_rust(data).join("\n\n")
 }
 
 fn extract_pdf(data: &[u8], display_path: &str) -> Result<String, String> {
@@ -1989,11 +1706,22 @@ and inspect via vision_analyze, or check whether an OCR skill is available (skil
         }
     }
 
-    let fallback = extract_pdf_pure_rust(data);
-    if !fallback.trim().is_empty() {
-        return Ok(format!("{}\n", fallback.trim_end()));
+    let pages = crate::pdf_extract::extract_pdf_pages_pure_rust(data);
+    let page_refs: Vec<&str> = pages.iter().map(String::as_str).collect();
+    let combined = pages.join("\n\n");
+    if !combined.trim().is_empty() {
+        let note = pdf_coverage_note(&page_refs, display_path);
+        return Ok(format!("{note}{}\n", combined.trim_end()));
     }
     let quoted = shell_single_quote(display_path);
+    if !pages.is_empty() {
+        return Ok(format!(
+            "[NEEDS OCR: all {} pages of this PDF are scanned images with no text layer — their content is MISSING below. \
+If the missing pages matter: render just those pages with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
+and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n",
+            pages.len()
+        ));
+    }
     Ok(format!(
         "[NEEDS OCR: pages unknown of this PDF are scanned images with no text layer (or `pdftotext` is not installed) — their content is MISSING below. \
 If the missing pages matter: render just those pages with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
