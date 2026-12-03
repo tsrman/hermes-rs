@@ -52,6 +52,8 @@ pub(crate) struct ToolEnv {
     pub write_files: bool,
     pub terminal: bool,
     pub code_execution: bool,
+    /// Whether `execute_code` runs on the embedded sandboxed RustPython kernel instead of CPython.
+    pub embedded_python: bool,
     /// Nobody can approve a run of code (`execute_code` asks every time), so it is not offered.
     pub no_code_approval: bool,
     /// The most subagents one call may start, when this turn may delegate.
@@ -75,10 +77,14 @@ pub(crate) struct ToolEnv {
 
 impl ToolEnv {
     pub(crate) fn from_options(options: &TurnOptions<'_>) -> Self {
+        let terminal_env = options
+            .terminal_env
+            .map(crate::terminal::TerminalSettings::environment);
         Self {
             write_files: options.can_write_files(),
             terminal: options.can_run_terminal(),
             code_execution: options.can_execute_code(),
+            embedded_python: crate::execute_code::uses_embedded_python(terminal_env.as_deref()),
             no_code_approval: options.approval_timeout_secs.is_none(),
             delegation: options
                 .delegation
@@ -551,8 +557,9 @@ static TOOLS: &[ToolDef] = &[
     ToolDef {
         name: EXECUTE_CODE,
         offered: |env| {
-            ((env.terminal || env.code_execution) && !env.no_code_approval)
-                .then(|| execute_code::schema(&execute_code::sandbox_tools(env)))
+            ((env.terminal || env.code_execution) && !env.no_code_approval).then(|| {
+                execute_code::schema(&execute_code::sandbox_tools(env), env.embedded_python)
+            })
         },
         call: execute_code::call,
     },
@@ -758,6 +765,7 @@ mod tests {
             write_files: true,
             terminal: true,
             code_execution: true,
+            embedded_python: cfg!(not(unix)),
             no_code_approval: false,
             delegation: Some(10),
             has_profile: true,
@@ -810,7 +818,7 @@ mod tests {
                 // Outside Unix the execute_code description ends with the RustPython/Excel helper
                 // paragraph, which the reference (recorded on Linux) does not have.
                 let mut ours = ours;
-                if cfg!(not(unix)) && name == "execute_code" {
+                if env.embedded_python && name == "execute_code" {
                     let recorded_text = recorded
                         .iter()
                         .find(|tool| tool["function"]["name"] == "execute_code")

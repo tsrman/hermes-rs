@@ -496,10 +496,15 @@ fn normalize(args: &Value, max_children: usize) -> Result<Vec<Task>, String> {
     Ok(out)
 }
 
-fn child_system_prompt(workspace: &str) -> String {
-    format!(
+fn child_system_prompt(workspace: &str, embedded_python: bool) -> String {
+    let mut prompt = format!(
         "You are a focused subagent working on a specific delegated task.\n\nWORKSPACE PATH:\n{workspace}\nUse this exact path for local repository/workdir operations unless the task explicitly says otherwise.\n{COMPLETION_INSTRUCTIONS}"
-    )
+    );
+    if embedded_python {
+        prompt.push_str("\n\n");
+        prompt.push_str(crate::system_prompt::RUSTPYTHON_RUNTIME_HINT);
+    }
+    prompt
 }
 
 fn child_task_message(task: &Task) -> String {
@@ -783,7 +788,17 @@ async fn run_child_inner(spec: ChildRunSpec<'_>, family: &Family<'_>) -> ChildRu
     } else {
         parent.tools.without_tools(&ALWAYS_BLOCKED_FOR_CHILDREN)
     };
-    let prompt = child_system_prompt(workspace);
+    let child_offers_execute_code = (parent.can_run_terminal() || parent.can_execute_code())
+        && parent.approval_timeout_secs.is_some()
+        && policy.allows("execute_code");
+    let child_embedded_python = child_offers_execute_code
+        && crate::execute_code::uses_embedded_python(
+            parent
+                .terminal_env
+                .map(crate::terminal::TerminalSettings::environment)
+                .as_deref(),
+        );
+    let prompt = child_system_prompt(workspace, child_embedded_python);
     let options = TurnOptions {
         single_query: false,
         session_id: Some(&session),
@@ -1410,5 +1425,13 @@ mod tests {
         let text =
             schema(4)["function"]["parameters"]["properties"]["tasks"]["description"].to_string();
         assert!(text.contains("up to 4 for this user"), "{text}");
+    }
+
+    #[test]
+    fn child_system_prompt_includes_rustpython_hint_when_enabled() {
+        let with_rp = child_system_prompt("/tmp/ws", true);
+        assert!(with_rp.contains(crate::system_prompt::RUSTPYTHON_RUNTIME_HINT));
+        let without_rp = child_system_prompt("/tmp/ws", false);
+        assert!(!without_rp.contains(crate::system_prompt::RUSTPYTHON_RUNTIME_HINT));
     }
 }

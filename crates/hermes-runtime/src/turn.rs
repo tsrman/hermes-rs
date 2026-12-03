@@ -198,6 +198,7 @@ impl TurnHistory {
                 &offered_names(&self.env),
                 &route.model,
                 route.provider_name,
+                self.env.embedded_python,
             ));
         }
     }
@@ -367,6 +368,7 @@ impl TurnHistory {
         let provider = route.provider_name;
         let skills_allowed = self.policy.allows_skills();
         let tools_offered = offered_names(&self.env);
+        let embedded_python = self.env.embedded_python;
         let pinned = self.pinned.clone();
         let single_query = self.single_query;
         let refreshed = tokio::task::spawn_blocking(move || {
@@ -390,6 +392,7 @@ impl TurnHistory {
                 &tools_offered,
                 &model,
                 provider,
+                embedded_python,
             );
             (prompt, skills)
         })

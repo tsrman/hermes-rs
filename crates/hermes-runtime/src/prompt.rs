@@ -243,6 +243,7 @@ pub(crate) fn load_cli_context(
     tools: &BTreeSet<String>,
     model: &str,
     provider: &str,
+    embedded_python: bool,
 ) -> String {
     let canonical = profile.and_then(|path| path.canonical().ok());
     let cap = settings.context_file_max_chars;
@@ -299,6 +300,7 @@ pub(crate) fn load_cli_context(
         skills_prompt,
         pinned_skills: pinned_skills.filter(|text| !text.is_empty()),
         memory_blocks,
+        embedded_python,
     })
 }
 
