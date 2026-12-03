@@ -32,7 +32,7 @@ const PDF_EMPTY_PAGE_CHARS: usize = 20;
 const PDF_COVERAGE_MIN_EMPTY: usize = 2;
 const PDF_COVERAGE_MIN_RATIO: f64 = 0.2;
 const PDF_COVERAGE_ABSOLUTE_EMPTY: usize = 10;
-const PDF_PAGE_SCAN_TIMEOUT: Duration = Duration::from_secs(20);
+pub(crate) const PDF_EXTRACT_TIMEOUT: Duration = Duration::from_secs(20);
 const PDF_GAP_MAP_MAX_ENTRIES: usize = 20;
 const GAP_CONTEXT_CHARS: usize = 60;
 
@@ -1579,7 +1579,7 @@ fn run_pdftotext(path: &Path) -> Option<String> {
         let _ = std::io::Read::read_to_end(&mut std::io::BufReader::new(stdout), &mut buf);
         buf
     });
-    let deadline = Instant::now() + PDF_PAGE_SCAN_TIMEOUT;
+    let deadline = Instant::now() + PDF_EXTRACT_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break Some(st),
@@ -1706,12 +1706,23 @@ and inspect via vision_analyze, or check whether an OCR skill is available (skil
         }
     }
 
-    let pages = crate::pdf_extract::extract_pdf_pages_pure_rust(data);
+    let result = crate::pdf_extract::extract_pdf_pure_rust_full(data);
+    let pages = result.pages;
+    let truncated_note = if result.truncated {
+        "[Note: PDF text extraction stopped early after reaching resource safety limits; output below is truncated.]\n"
+    } else {
+        ""
+    };
     let page_refs: Vec<&str> = pages.iter().map(String::as_str).collect();
     let combined = pages.join("\n\n");
     if !combined.trim().is_empty() {
         let note = pdf_coverage_note(&page_refs, display_path);
-        return Ok(format!("{note}{}\n", combined.trim_end()));
+        return Ok(format!("{truncated_note}{note}{}\n", combined.trim_end()));
+    }
+    if result.truncated {
+        return Ok(format!(
+            "{truncated_note}[No text extracted before safety limits were reached.]\n"
+        ));
     }
     let quoted = shell_single_quote(display_path);
     if !pages.is_empty() {

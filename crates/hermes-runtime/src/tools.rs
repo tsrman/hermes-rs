@@ -156,7 +156,7 @@ fn skill_schema(name: &str) -> Option<Value> {
 }
 
 fn read_file_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFuture<'a, Value> {
-    Box::pin(async move { cx.files.read(args) })
+    Box::pin(async move { cx.files.read_async(args).await })
 }
 
 fn search_files_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFuture<'a, Value> {
