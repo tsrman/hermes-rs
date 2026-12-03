@@ -1021,7 +1021,7 @@ fn timestamp_lines(inputs: &Inputs<'_>) -> String {
 }
 
 /// Runtime environment note injected when `execute_code` runs on the embedded RustPython kernel
-/// (Windows, Unix hosts without `python3`, or `HERMES_PYTHON_ENGINE=embedded|rustpython`).
+/// (hosts without a runnable system Python, or when `HERMES_PYTHON_ENGINE=embedded|rustpython`).
 pub(crate) const RUSTPYTHON_RUNTIME_HINT: &str = "\
 Python execution (`execute_code`): embedded sandboxed RustPython 3 interpreter (frozen stdlib, not CPython).\n\
 - Available built-ins: Python stdlib (`json`, `csv`, `re`, `math`, `statistics`, `decimal`, `datetime`, `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `xml.etree.ElementTree`, `sqlite3`, `yaml`, `unittest`), policy-gated `urllib.request`/`requests`, and native Rust helpers via `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, http_request`.\n\
