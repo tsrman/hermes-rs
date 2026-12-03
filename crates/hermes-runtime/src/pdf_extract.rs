@@ -6,50 +6,243 @@
 //! subsetted TrueType/Type0 CID fonts, shifted glyph encodings, or Cyrillic/Unicode mappings
 //! extract cleanly without third-party dependencies.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
+use std::rc::Rc;
+use std::time::Instant;
 
-use crate::doc_extract::{inflate_raw, inflate_zlib};
+use crate::doc_extract::{inflate_raw, inflate_zlib, PDF_EXTRACT_TIMEOUT};
 
 const MAX_SINGLE_STREAM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+const MAX_COMBINED_PAGE_STREAM_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_INTERPRETED_STREAM_BYTES: usize = 64 * 1024 * 1024;
+const MAX_TOTAL_DO_CALLS: usize = 10_000;
+const MAX_TOTAL_TEXT_BYTES: usize = 10 * 1024 * 1024;
+const MAX_TOTAL_CMAP_ENTRIES: usize = 250_000;
+const MAX_CMAP_VALUE_BYTES: usize = 512;
+const MAX_TOTAL_OBJSTM_OBJECTS: usize = 200_000;
+const MAX_PAGES: usize = 20_000;
 const MAX_PAGE_TREE_DEPTH: usize = 32;
 const MAX_XOBJECT_DEPTH: usize = 8;
 const MAX_BFRANGE_SPAN: u32 = 65_536;
 const MAX_PARSE_DEPTH: usize = 64;
 
+/// Result of pure-Rust PDF text extraction, including whether resource safety limits caused
+/// extraction to stop early.
+pub(crate) struct PureRustPdfResult {
+    pub pages: Vec<String>,
+    pub truncated: bool,
+}
+
+struct PdfBudget {
+    decompressed_bytes: usize,
+    interpreted_bytes: usize,
+    text_bytes: usize,
+    do_calls: usize,
+    cmap_entries: usize,
+    deadline: Instant,
+    truncated: bool,
+    stream_cache: HashMap<u32, Option<Rc<Vec<u8>>>>,
+}
+
+impl PdfBudget {
+    fn new() -> Self {
+        Self {
+            decompressed_bytes: 0,
+            interpreted_bytes: 0,
+            text_bytes: 0,
+            do_calls: 0,
+            cmap_entries: 0,
+            deadline: Instant::now() + PDF_EXTRACT_TIMEOUT,
+            truncated: false,
+            stream_cache: HashMap::new(),
+        }
+    }
+
+    fn check_deadline(&mut self) -> bool {
+        if Instant::now() >= self.deadline {
+            self.truncated = true;
+            return false;
+        }
+        true
+    }
+
+    fn remaining_decompressed_bytes(&self) -> usize {
+        MAX_TOTAL_DECOMPRESSED_BYTES.saturating_sub(self.decompressed_bytes)
+    }
+
+    fn charge_decompressed(&mut self, bytes: usize) -> bool {
+        if self.decompressed_bytes.saturating_add(bytes) > MAX_TOTAL_DECOMPRESSED_BYTES {
+            self.truncated = true;
+            return false;
+        }
+        self.decompressed_bytes += bytes;
+        true
+    }
+
+    fn charge_interpreted(&mut self, bytes: usize) -> bool {
+        if !self.check_deadline() {
+            return false;
+        }
+        if self.interpreted_bytes.saturating_add(bytes) > MAX_TOTAL_INTERPRETED_STREAM_BYTES {
+            self.truncated = true;
+            return false;
+        }
+        self.interpreted_bytes += bytes;
+        true
+    }
+
+    fn charge_do_call(&mut self) -> bool {
+        if !self.check_deadline() {
+            return false;
+        }
+        if self.do_calls >= MAX_TOTAL_DO_CALLS {
+            self.truncated = true;
+            return false;
+        }
+        self.do_calls += 1;
+        true
+    }
+
+    fn charge_cmap_entry(&mut self) -> bool {
+        if self.cmap_entries >= MAX_TOTAL_CMAP_ENTRIES {
+            self.truncated = true;
+            return false;
+        }
+        self.cmap_entries += 1;
+        true
+    }
+
+    fn text_exhausted(&self) -> bool {
+        self.text_bytes >= MAX_TOTAL_TEXT_BYTES
+    }
+
+    fn is_exhausted(&mut self) -> bool {
+        if self.text_exhausted() {
+            self.truncated = true;
+            return true;
+        }
+        !self.check_deadline()
+    }
+
+    fn push_text(&mut self, out: &mut String, s: &str) -> bool {
+        if s.is_empty() {
+            return true;
+        }
+        let avail = MAX_TOTAL_TEXT_BYTES.saturating_sub(self.text_bytes);
+        if avail == 0 {
+            self.truncated = true;
+            return false;
+        }
+        if s.len() <= avail {
+            out.push_str(s);
+            self.text_bytes += s.len();
+            true
+        } else {
+            let mut cut = avail;
+            while cut > 0 && !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if cut > 0 {
+                out.push_str(&s[..cut]);
+                self.text_bytes += cut;
+            }
+            self.truncated = true;
+            false
+        }
+    }
+
+    fn push_char(&mut self, out: &mut String, c: char) -> bool {
+        let len = c.len_utf8();
+        if self.text_bytes.saturating_add(len) > MAX_TOTAL_TEXT_BYTES {
+            self.truncated = true;
+            return false;
+        }
+        out.push(c);
+        self.text_bytes += len;
+        true
+    }
+}
+
 /// Extract text per page from raw PDF bytes in pure Rust.
 /// Returns one entry per page when a `/Pages` tree is present, or a single entry for minimal
 /// header-only/stream-only PDFs.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn extract_pdf_pages_pure_rust(data: &[u8]) -> Vec<String> {
-    let doc = PdfDoc::parse(data);
-    let pages = doc.collect_pages();
+    extract_pdf_pure_rust_full(data).pages
+}
+
+/// Extract text per page from raw PDF bytes in pure Rust, reporting whether resource budgets
+/// truncated extraction.
+pub(crate) fn extract_pdf_pure_rust_full(data: &[u8]) -> PureRustPdfResult {
+    let mut budget = PdfBudget::new();
+    let doc = PdfDoc::parse(data, &mut budget);
+    let pages = doc.collect_pages(&mut budget);
     if !pages.is_empty() {
         let mut font_cache: HashMap<u32, FontDecoder> = HashMap::new();
         let mut out_pages = Vec::with_capacity(pages.len());
         for page in pages {
-            let mut page_text = String::new();
-            let font_map = doc.resolve_font_map(&page.resources, &mut font_cache);
-            let xobjects = doc.resolve_xobjects(&page.resources);
-            let mut combined_stream = Vec::new();
-            for content_ref in &page.content_streams {
-                if let Some(bytes) = doc.decode_object_stream(content_ref) {
-                    if !combined_stream.is_empty() {
-                        combined_stream.push(b'\n');
-                    }
-                    combined_stream.extend_from_slice(&bytes);
-                }
+            if budget.is_exhausted() {
+                break;
             }
-            if !combined_stream.is_empty() {
-                let mut ctx = StreamExtractCtx {
-                    doc: &doc,
-                    font_cache: &mut font_cache,
-                    depth: 0,
-                };
-                ctx.extract_stream(&combined_stream, &font_map, &xobjects, &mut page_text);
+            let mut page_text = String::new();
+            let font_map = doc.resolve_font_map(&page.resources, &mut font_cache, &mut budget);
+            let xobjects = doc.resolve_xobjects(&page.resources);
+            if page.content_streams.len() == 1 {
+                if let Some(bytes) = doc.decode_object_stream(&page.content_streams[0], &mut budget)
+                {
+                    if budget.charge_interpreted(bytes.len()) {
+                        let mut ctx = StreamExtractCtx {
+                            doc: &doc,
+                            font_cache: &mut font_cache,
+                            budget: &mut budget,
+                            xobject_stack: Vec::new(),
+                            depth: 0,
+                        };
+                        ctx.extract_stream(&bytes, &font_map, &xobjects, &mut page_text);
+                    }
+                }
+            } else if !page.content_streams.is_empty() {
+                let mut combined_stream = Vec::new();
+                for content_ref in &page.content_streams {
+                    if budget.is_exhausted() {
+                        break;
+                    }
+                    if let Some(bytes) = doc.decode_object_stream(content_ref, &mut budget) {
+                        let sep = usize::from(!combined_stream.is_empty());
+                        if combined_stream
+                            .len()
+                            .saturating_add(sep)
+                            .saturating_add(bytes.len())
+                            > MAX_COMBINED_PAGE_STREAM_BYTES
+                        {
+                            budget.truncated = true;
+                            break;
+                        }
+                        if sep == 1 {
+                            combined_stream.push(b'\n');
+                        }
+                        combined_stream.extend_from_slice(&bytes);
+                    }
+                }
+                if !combined_stream.is_empty() && budget.charge_interpreted(combined_stream.len()) {
+                    let mut ctx = StreamExtractCtx {
+                        doc: &doc,
+                        font_cache: &mut font_cache,
+                        budget: &mut budget,
+                        xobject_stack: Vec::new(),
+                        depth: 0,
+                    };
+                    ctx.extract_stream(&combined_stream, &font_map, &xobjects, &mut page_text);
+                }
             }
             out_pages.push(page_text.trim().to_owned());
         }
-        return out_pages;
+        return PureRustPdfResult {
+            pages: out_pages,
+            truncated: budget.truncated,
+        };
     }
 
     // Fallback for minimal synthetic PDF fragments that have streams without a `/Catalog` / `/Pages` tree.
@@ -60,25 +253,37 @@ pub(crate) fn extract_pdf_pages_pure_rust(data: &[u8]) -> Vec<String> {
     let mut obj_ids: Vec<u32> = doc.objects.keys().copied().collect();
     obj_ids.sort_unstable();
     for id in obj_ids {
+        if budget.is_exhausted() {
+            break;
+        }
         let Some(PdfObj::Stream { dict, .. }) = doc.objects.get(&id) else {
             continue;
         };
         if is_non_content_stream(dict) {
             continue;
         }
-        if let Some(bytes) = doc.decode_stream_by_id(id) {
+        if let Some(bytes) = doc.decode_stream_by_id(id, &mut budget) {
+            if !budget.charge_interpreted(bytes.len()) {
+                break;
+            }
             let mut ctx = StreamExtractCtx {
                 doc: &doc,
                 font_cache: &mut font_cache,
+                budget: &mut budget,
+                xobject_stack: Vec::new(),
                 depth: 0,
             };
             ctx.extract_stream(&bytes, &empty_fonts, &empty_xobjs, &mut fallback);
         }
     }
-    if fallback.trim().is_empty() {
+    let pages = if fallback.trim().is_empty() {
         Vec::new()
     } else {
         vec![fallback.trim().to_owned()]
+    };
+    PureRustPdfResult {
+        pages,
+        truncated: budget.truncated,
     }
 }
 
@@ -411,13 +616,18 @@ struct PdfDoc<'a> {
 }
 
 impl<'a> PdfDoc<'a> {
-    fn parse(data: &'a [u8]) -> Self {
+    fn parse(data: &'a [u8], budget: &mut PdfBudget) -> Self {
         let mut objects: HashMap<u32, PdfObj> = HashMap::new();
         let mut root_ref: Option<u32> = None;
         let mut objstm_ids: Vec<u32> = Vec::new();
 
         let mut pos = 0usize;
+        let mut scan_steps = 0usize;
         while pos < data.len() {
+            scan_steps += 1;
+            if scan_steps.is_multiple_of(8192) && !budget.check_deadline() {
+                break;
+            }
             // Scan for indirect object headers `<num> <gen> obj` or `trailer`.
             let b = data[pos];
             if b == b't' && data.get(pos..pos + 7) == Some(b"trailer") {
@@ -508,6 +718,12 @@ impl<'a> PdfDoc<'a> {
         objstm_ids.dedup();
         let mut unpacked: Vec<(u32, PdfObj)> = Vec::new();
         for stm_id in objstm_ids {
+            if !budget.check_deadline() || unpacked.len() >= MAX_TOTAL_OBJSTM_OBJECTS {
+                if unpacked.len() >= MAX_TOTAL_OBJSTM_OBJECTS {
+                    budget.truncated = true;
+                }
+                break;
+            }
             if let Some(PdfObj::Stream { dict, .. }) = doc.objects.get(&stm_id) {
                 let n = dict.get("N").and_then(PdfObj::as_int).unwrap_or(0).max(0) as usize;
                 let first = dict
@@ -516,11 +732,14 @@ impl<'a> PdfDoc<'a> {
                     .unwrap_or(0)
                     .max(0) as usize;
                 if n > 0 && n <= 100_000 {
-                    if let Some(decoded) = doc.decode_stream_by_id(stm_id) {
+                    if let Some(decoded) = doc.decode_stream_by_id(stm_id, budget) {
                         if first <= decoded.len() {
                             let mut hpos = 0usize;
-                            let mut pairs = Vec::with_capacity(n);
-                            for _ in 0..n {
+                            let remaining_objs =
+                                MAX_TOTAL_OBJSTM_OBJECTS.saturating_sub(unpacked.len());
+                            let cap = n.min(remaining_objs);
+                            let mut pairs = Vec::with_capacity(cap);
+                            for _ in 0..cap {
                                 let Some((PdfObj::Int(num), p1)) =
                                     parse_obj(&decoded[..first], hpos, 0)
                                 else {
@@ -542,6 +761,9 @@ impl<'a> PdfDoc<'a> {
                                         unpacked.push((num, obj));
                                     }
                                 }
+                            }
+                            if n > cap {
+                                budget.truncated = true;
                             }
                         }
                     }
@@ -574,15 +796,23 @@ impl<'a> PdfDoc<'a> {
         doc
     }
 
-    fn resolve<'b>(&'b self, obj: &'b PdfObj) -> Option<&'b PdfObj> {
+    fn resolve_with_id<'b>(&'b self, obj: &'b PdfObj) -> Option<(Option<u32>, &'b PdfObj)> {
         let mut cur = obj;
+        let mut last_id = None;
         for _ in 0..16 {
             match cur {
-                PdfObj::Ref(id) => cur = self.objects.get(id)?,
-                other => return Some(other),
+                PdfObj::Ref(id) => {
+                    last_id = Some(*id);
+                    cur = self.objects.get(id)?;
+                }
+                other => return Some((last_id, other)),
             }
         }
         None
+    }
+
+    fn resolve<'b>(&'b self, obj: &'b PdfObj) -> Option<&'b PdfObj> {
+        self.resolve_with_id(obj).map(|(_, o)| o)
     }
 
     fn resolve_id(&self, id: u32) -> Option<&PdfObj> {
@@ -590,30 +820,79 @@ impl<'a> PdfDoc<'a> {
         self.resolve(obj)
     }
 
-    fn decode_stream_by_id(&self, id: u32) -> Option<Vec<u8>> {
-        let obj = self.resolve_id(id)?;
-        self.decode_stream_obj(obj)
+    fn decode_stream_by_id(&self, id: u32, budget: &mut PdfBudget) -> Option<Rc<Vec<u8>>> {
+        if let Some(cached) = budget.stream_cache.get(&id) {
+            return cached.clone();
+        }
+        let obj = self.objects.get(&id)?;
+        let (target_id, resolved) = self.resolve_with_id(obj)?;
+        let cache_key = target_id.unwrap_or(id);
+        if let Some(cached) = budget.stream_cache.get(&cache_key) {
+            return cached.clone();
+        }
+        let decoded = self.decode_stream_obj(resolved, budget).map(Rc::new);
+        budget.stream_cache.insert(cache_key, decoded.clone());
+        if cache_key != id {
+            budget.stream_cache.insert(id, decoded.clone());
+        }
+        decoded
     }
 
-    fn decode_object_stream(&self, obj: &PdfObj) -> Option<Vec<u8>> {
-        let resolved = self.resolve(obj)?;
-        self.decode_stream_obj(resolved)
+    fn decode_object_stream(&self, obj: &PdfObj, budget: &mut PdfBudget) -> Option<Rc<Vec<u8>>> {
+        let (target_id, resolved) = self.resolve_with_id(obj)?;
+        if let Some(id) = target_id {
+            if let Some(cached) = budget.stream_cache.get(&id) {
+                return cached.clone();
+            }
+            let decoded = self.decode_stream_obj(resolved, budget).map(Rc::new);
+            budget.stream_cache.insert(id, decoded.clone());
+            return decoded;
+        }
+        self.decode_stream_obj(resolved, budget).map(Rc::new)
     }
 
-    fn decode_stream_obj(&self, obj: &PdfObj) -> Option<Vec<u8>> {
+    fn decode_stream_obj(&self, obj: &PdfObj, budget: &mut PdfBudget) -> Option<Vec<u8>> {
+        if !budget.check_deadline() {
+            return None;
+        }
         let PdfObj::Stream { dict, data } = obj else {
             return None;
         };
         let raw = self.data.get(data.clone())?;
+        let remaining = budget.remaining_decompressed_bytes();
+        if remaining == 0 {
+            budget.truncated = true;
+            return None;
+        }
+        let stream_limit = MAX_SINGLE_STREAM_BYTES.min(remaining);
         let filters = self.extract_filters(dict);
         let parms = self.extract_decode_parms(dict);
 
+        if filters.is_empty() {
+            if raw.len() > stream_limit {
+                budget.truncated = true;
+                return None;
+            }
+            if !budget.charge_decompressed(raw.len()) {
+                return None;
+            }
+            return Some(raw.to_vec());
+        }
+
+        if raw.len() > MAX_SINGLE_STREAM_BYTES {
+            budget.truncated = true;
+            return None;
+        }
+
         let mut buf = raw.to_vec();
         for (idx, filter) in filters.iter().enumerate() {
+            if !budget.check_deadline() {
+                return None;
+            }
             match filter.as_str() {
                 "FlateDecode" | "Fl" => {
-                    let inflated = inflate_zlib(&buf, MAX_SINGLE_STREAM_BYTES)
-                        .or_else(|_| inflate_raw(&buf, MAX_SINGLE_STREAM_BYTES))
+                    let inflated = inflate_zlib(&buf, stream_limit)
+                        .or_else(|_| inflate_raw(&buf, stream_limit))
                         .ok()?;
                     let parm = parms.get(idx).and_then(|p| p.as_ref());
                     buf = if let Some(p) = parm {
@@ -623,14 +902,21 @@ impl<'a> PdfDoc<'a> {
                     };
                 }
                 "ASCIIHexDecode" | "AHx" => {
-                    buf = decode_ascii_hex(&buf);
+                    buf = decode_ascii_hex(&buf, stream_limit)?;
                 }
                 "ASCII85Decode" | "A85" => {
-                    buf = decode_ascii85(&buf)?;
+                    buf = decode_ascii85(&buf, stream_limit)?;
                 }
                 // Unsupported image/crypto filters (DCTDecode, JPXDecode, JBIG2Decode, etc.)
                 _ => return None,
             }
+            if buf.len() > stream_limit {
+                budget.truncated = true;
+                return None;
+            }
+        }
+        if !budget.charge_decompressed(buf.len()) {
+            return None;
         }
         Some(buf)
     }
@@ -666,7 +952,7 @@ impl<'a> PdfDoc<'a> {
         }
     }
 
-    fn collect_pages(&self) -> Vec<PageInfo> {
+    fn collect_pages(&self, budget: &mut PdfBudget) -> Vec<PageInfo> {
         let Some(root_id) = self.root_ref else {
             return Vec::new();
         };
@@ -678,7 +964,14 @@ impl<'a> PdfDoc<'a> {
         };
         let mut out = Vec::new();
         let mut visited = HashSet::new();
-        self.walk_pages(pages_obj, &BTreeMap::new(), 0, &mut visited, &mut out);
+        self.walk_pages(
+            pages_obj,
+            &BTreeMap::new(),
+            0,
+            &mut visited,
+            &mut out,
+            budget,
+        );
         out
     }
 
@@ -689,8 +982,13 @@ impl<'a> PdfDoc<'a> {
         depth: usize,
         visited: &mut HashSet<u32>,
         out: &mut Vec<PageInfo>,
+        budget: &mut PdfBudget,
     ) {
-        if depth > MAX_PAGE_TREE_DEPTH {
+        if depth > MAX_PAGE_TREE_DEPTH || !budget.check_deadline() {
+            return;
+        }
+        if out.len() >= MAX_PAGES {
+            budget.truncated = true;
             return;
         }
         if let PdfObj::Ref(id) = node_ref {
@@ -741,7 +1039,11 @@ impl<'a> PdfDoc<'a> {
             .and_then(PdfObj::as_array)
         {
             for kid in kids {
-                self.walk_pages(kid, &merged_resources, depth + 1, visited, out);
+                if out.len() >= MAX_PAGES {
+                    budget.truncated = true;
+                    break;
+                }
+                self.walk_pages(kid, &merged_resources, depth + 1, visited, out, budget);
             }
         }
     }
@@ -750,6 +1052,7 @@ impl<'a> PdfDoc<'a> {
         &self,
         resources: &BTreeMap<String, PdfObj>,
         font_cache: &mut HashMap<u32, FontDecoder>,
+        budget: &mut PdfBudget,
     ) -> HashMap<String, FontDecoder> {
         let mut map = HashMap::new();
         let Some(fonts_dict) = resources
@@ -764,12 +1067,12 @@ impl<'a> PdfDoc<'a> {
                 if let Some(cached) = font_cache.get(id) {
                     cached.clone()
                 } else {
-                    let built = self.build_font_decoder(font_obj);
+                    let built = self.build_font_decoder(font_obj, budget);
                     font_cache.insert(*id, built.clone());
                     built
                 }
             } else {
-                self.build_font_decoder(font_obj)
+                self.build_font_decoder(font_obj, budget)
             };
             map.insert(font_name.clone(), decoder);
         }
@@ -791,7 +1094,7 @@ impl<'a> PdfDoc<'a> {
         map
     }
 
-    fn build_font_decoder(&self, font_obj: &PdfObj) -> FontDecoder {
+    fn build_font_decoder(&self, font_obj: &PdfObj, budget: &mut PdfBudget) -> FontDecoder {
         let Some(dict) = self.resolve(font_obj).and_then(PdfObj::as_dict) else {
             return FontDecoder::default();
         };
@@ -809,8 +1112,8 @@ impl<'a> PdfDoc<'a> {
         // 1. `/ToUnicode` CMap stream (authoritative for subsetted TrueType, Type0 CID, etc.)
         let to_unicode = dict
             .get("ToUnicode")
-            .and_then(|tu| self.decode_object_stream(tu))
-            .map(|bytes| parse_tounicode_cmap(&bytes))
+            .and_then(|tu| self.decode_object_stream(tu, budget))
+            .map(|bytes| parse_tounicode_cmap(&bytes, budget))
             .filter(|cmap| !cmap.is_empty());
 
         // 2. Simple `/Encoding` name or dictionary with `/BaseEncoding` + `/Differences`.
@@ -1064,30 +1367,37 @@ fn paeth_predictor(a: u8, b: u8, c: u8) -> u8 {
     }
 }
 
-fn decode_ascii_hex(input: &[u8]) -> Vec<u8> {
+fn decode_ascii_hex(input: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let max_nibbles = limit.saturating_mul(2);
     let mut nibbles = Vec::new();
     for &b in input {
         if b == b'>' {
             break;
         }
         if let Some(n) = hex_nibble(b) {
+            if nibbles.len() >= max_nibbles {
+                return None;
+            }
             nibbles.push(n);
         }
     }
     if nibbles.len() % 2 == 1 {
         nibbles.push(0);
     }
-    nibbles
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&c| (c[0] << 4) | c[1])
-        .collect()
+    Some(
+        nibbles
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| (c[0] << 4) | c[1])
+            .collect(),
+    )
 }
 
-fn decode_ascii85(input: &[u8]) -> Option<Vec<u8>> {
+fn decode_ascii85(input: &[u8], limit: usize) -> Option<Vec<u8>> {
+    const POW85: [u64; 5] = [85 * 85 * 85 * 85, 85 * 85 * 85, 85 * 85, 85, 1];
     let mut out = Vec::new();
-    let mut group = [0u32; 5];
+    let mut group = [0u64; 5];
     let mut count = 0usize;
     let mut i = 0usize;
     while i < input.len() {
@@ -1100,52 +1410,96 @@ fn decode_ascii85(input: &[u8]) -> Option<Vec<u8>> {
             break;
         }
         if b == b'z' && count == 0 {
+            if out.len().saturating_add(4) > limit {
+                return None;
+            }
             out.extend_from_slice(&[0, 0, 0, 0]);
             continue;
         }
         if !(b'!'..=b'u').contains(&b) {
             return None;
         }
-        group[count] = u32::from(b - b'!');
+        group[count] = u64::from(b - b'!');
         count += 1;
         if count == 5 {
-            let val = group[0] * 85u32.pow(4)
-                + group[1] * 85u32.pow(3)
-                + group[2] * 85u32.pow(2)
-                + group[3] * 85
+            let val = group[0] * POW85[0]
+                + group[1] * POW85[1]
+                + group[2] * POW85[2]
+                + group[3] * POW85[3]
                 + group[4];
-            out.extend_from_slice(&val.to_be_bytes());
+            if val > u64::from(u32::MAX) {
+                return None;
+            }
+            if out.len().saturating_add(4) > limit {
+                return None;
+            }
+            out.extend_from_slice(&(val as u32).to_be_bytes());
             count = 0;
         }
+    }
+    if count == 1 {
+        return None;
     }
     if count > 1 {
         for slot in group.iter_mut().skip(count) {
             *slot = 84;
         }
-        let val = group[0] * 85u32.pow(4)
-            + group[1] * 85u32.pow(3)
-            + group[2] * 85u32.pow(2)
-            + group[3] * 85
+        let val = group[0] * POW85[0]
+            + group[1] * POW85[1]
+            + group[2] * POW85[2]
+            + group[3] * POW85[3]
             + group[4];
-        let bytes = val.to_be_bytes();
-        out.extend_from_slice(&bytes[..count - 1]);
+        if val > u64::from(u32::MAX) {
+            return None;
+        }
+        let extra = count - 1;
+        if out.len().saturating_add(extra) > limit {
+            return None;
+        }
+        let bytes = (val as u32).to_be_bytes();
+        out.extend_from_slice(&bytes[..extra]);
     }
     Some(out)
 }
 
 // ── ToUnicode CMap Parser & Font Decoder ───────────────────────────────────────────────────────
 
+#[derive(Clone, Debug)]
+struct BfRangeSegment {
+    start: u32,
+    end: u32,
+    base_start: u32,
+    order: u32,
+    dst_start: Rc<[u8]>,
+}
+
+struct RawBfRange {
+    start: u32,
+    end: u32,
+    order: u32,
+    dst_start: Rc<[u8]>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ToUnicodeCMap {
     /// Allowed code byte lengths from `begincodespacerange` (or inferred from entries), sorted descending.
     code_lengths: Vec<usize>,
-    /// Mapping `(code_byte_len, code_value) -> decoded Unicode string`.
-    map: HashMap<(usize, u32), String>,
+    /// Explicit discrete mappings `(code_byte_len, code_value) -> (order, decoded Unicode string)`.
+    map: HashMap<(usize, u32), (u32, String)>,
+    /// Compact non-overlapping linear `bfrange` segments per `code_byte_len`, sorted by `start`.
+    ranges: HashMap<usize, Vec<BfRangeSegment>>,
 }
 
 impl ToUnicodeCMap {
     fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.is_empty() && self.ranges.is_empty()
+    }
+
+    fn lookup_range(&self, byte_len: usize, code: u32) -> Option<&BfRangeSegment> {
+        let segs = self.ranges.get(&byte_len)?;
+        let idx = segs.partition_point(|seg| seg.start <= code);
+        let seg = segs.get(idx.checked_sub(1)?)?;
+        (code <= seg.end).then_some(seg)
     }
 
     fn decode(&self, raw: &[u8]) -> String {
@@ -1158,11 +1512,32 @@ impl ToUnicodeCMap {
                     continue;
                 }
                 let code = bytes_to_u32(&raw[i..i + len]);
-                if let Some(s) = self.map.get(&(len, code)) {
-                    out.push_str(s);
-                    i += len;
-                    matched = true;
-                    break;
+                let map_hit = self.map.get(&(len, code));
+                let range_hit = self.lookup_range(len, code);
+                match (map_hit, range_hit) {
+                    (Some((mo, s)), Some(seg)) => {
+                        if *mo >= seg.order {
+                            out.push_str(s);
+                        } else {
+                            push_bfrange_offset(&mut out, &seg.dst_start, code - seg.base_start);
+                        }
+                        i += len;
+                        matched = true;
+                        break;
+                    }
+                    (Some((_, s)), None) => {
+                        out.push_str(s);
+                        i += len;
+                        matched = true;
+                        break;
+                    }
+                    (None, Some(seg)) => {
+                        push_bfrange_offset(&mut out, &seg.dst_start, code - seg.base_start);
+                        i += len;
+                        matched = true;
+                        break;
+                    }
+                    (None, None) => {}
                 }
             }
             if !matched {
@@ -1184,6 +1559,85 @@ impl ToUnicodeCMap {
         }
         out
     }
+}
+
+/// Flatten potentially overlapping `bfrange` entries for a single code width into sorted,
+/// non-overlapping segments preserving CMap last-definition-wins precedence in O(K log K) time.
+fn build_disjoint_bfranges(raw_ranges: &[RawBfRange]) -> Vec<BfRangeSegment> {
+    if raw_ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut coords: Vec<u64> = Vec::with_capacity(raw_ranges.len() * 2);
+    let mut starts: Vec<usize> = (0..raw_ranges.len()).collect();
+    for r in raw_ranges {
+        coords.push(u64::from(r.start));
+        coords.push(u64::from(r.end) + 1);
+    }
+    coords.sort_unstable();
+    coords.dedup();
+    starts.sort_unstable_by_key(|&idx| raw_ranges[idx].start);
+
+    let mut active: BinaryHeap<(u32, usize)> = BinaryHeap::new();
+    let mut out: Vec<BfRangeSegment> = Vec::with_capacity(raw_ranges.len());
+    let mut start_ptr = 0usize;
+
+    for pair in coords.windows(2) {
+        let c0 = pair[0];
+        let c1 = pair[1];
+        while start_ptr < starts.len() && u64::from(raw_ranges[starts[start_ptr]].start) == c0 {
+            let idx = starts[start_ptr];
+            active.push((raw_ranges[idx].order, idx));
+            start_ptr += 1;
+        }
+        while let Some(&(_, idx)) = active.peek() {
+            if u64::from(raw_ranges[idx].end) < c0 {
+                active.pop();
+            } else {
+                break;
+            }
+        }
+        if let Some(&(_, winner_idx)) = active.peek() {
+            let winner = &raw_ranges[winner_idx];
+            let seg_start = c0 as u32;
+            let seg_end = (c1 - 1) as u32;
+            if let Some(prev) = out.last_mut() {
+                if prev.order == winner.order && u64::from(prev.end) + 1 == c0 {
+                    prev.end = seg_end;
+                    continue;
+                }
+            }
+            out.push(BfRangeSegment {
+                start: seg_start,
+                end: seg_end,
+                base_start: winner.start,
+                order: winner.order,
+                dst_start: Rc::clone(&winner.dst_start),
+            });
+        }
+    }
+    out
+}
+
+fn push_bfrange_offset(out: &mut String, dst_start: &[u8], offset: u32) {
+    if dst_start.is_empty() {
+        return;
+    }
+    if dst_start.len() == 1 {
+        out.push(char::from(dst_start[0].wrapping_add(offset as u8)));
+        return;
+    }
+    if dst_start.len() == 2 {
+        let unit = u16::from_be_bytes([dst_start[0], dst_start[1]]).wrapping_add(offset as u16);
+        out.push(char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER));
+        return;
+    }
+    let mut buf = dst_start.to_vec();
+    let last = buf.len() - 2;
+    let val = u16::from_be_bytes([buf[last], buf[last + 1]]).wrapping_add(offset as u16);
+    let [hi, lo] = val.to_be_bytes();
+    buf[last] = hi;
+    buf[last + 1] = lo;
+    out.push_str(&clamp_cmap_value(utf16be_bytes_to_string(&buf)));
 }
 
 fn bytes_to_u32(bytes: &[u8]) -> u32 {
@@ -1278,13 +1732,32 @@ fn tokenize_cmap(data: &[u8]) -> Vec<CMapTok> {
     tokens
 }
 
-fn parse_tounicode_cmap(data: &[u8]) -> ToUnicodeCMap {
+fn clamp_cmap_value(decoded: String) -> String {
+    if decoded.len() <= MAX_CMAP_VALUE_BYTES {
+        return decoded;
+    }
+    let mut cut = MAX_CMAP_VALUE_BYTES;
+    while cut > 0 && !decoded.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    decoded[..cut].to_owned()
+}
+
+fn parse_tounicode_cmap(data: &[u8], budget: &mut PdfBudget) -> ToUnicodeCMap {
     let tokens = tokenize_cmap(data);
     let mut lengths_set: HashSet<usize> = HashSet::new();
-    let mut map: HashMap<(usize, u32), String> = HashMap::new();
+    let mut map: HashMap<(usize, u32), (u32, String)> = HashMap::new();
+    let mut raw_ranges: HashMap<usize, Vec<RawBfRange>> = HashMap::new();
+    let mut next_order = 0u32;
 
     let mut i = 0usize;
-    while i < tokens.len() {
+    'outer: while i < tokens.len() {
+        if !budget.check_deadline() || budget.cmap_entries >= MAX_TOTAL_CMAP_ENTRIES {
+            if budget.cmap_entries >= MAX_TOTAL_CMAP_ENTRIES {
+                budget.truncated = true;
+            }
+            break;
+        }
         let CMapTok::Word(word) = &tokens[i] else {
             i += 1;
             continue;
@@ -1318,9 +1791,17 @@ fn parse_tounicode_cmap(data: &[u8]) -> ToUnicodeCMap {
                         if !src.is_empty() && src.len() <= 4 {
                             lengths_set.insert(src.len());
                             let code = bytes_to_u32(src);
-                            let decoded = utf16be_bytes_to_string(dst);
+                            let dst_slice = &dst[..dst.len().min(MAX_CMAP_VALUE_BYTES * 2)];
+                            let decoded = clamp_cmap_value(utf16be_bytes_to_string(dst_slice));
                             if !decoded.is_empty() {
-                                map.insert((src.len(), code), decoded);
+                                if next_order.is_multiple_of(4096) && !budget.check_deadline() {
+                                    break 'outer;
+                                }
+                                if !budget.charge_cmap_entry() {
+                                    break 'outer;
+                                }
+                                map.insert((src.len(), code), (next_order, decoded));
+                                next_order = next_order.saturating_add(1);
                             }
                         }
                         i += 2;
@@ -1355,15 +1836,21 @@ fn parse_tounicode_cmap(data: &[u8]) -> ToUnicodeCMap {
                             if end >= start
                                 && end - start <= MAX_BFRANGE_SPAN
                                 && !dst_start.is_empty()
+                                && dst_start.len() <= MAX_CMAP_VALUE_BYTES * 2
                             {
-                                let mut cur = dst_start.clone();
-                                for code in start..=end {
-                                    let decoded = utf16be_bytes_to_string(&cur);
-                                    if !decoded.is_empty() {
-                                        map.insert((byte_len, code), decoded);
-                                    }
-                                    increment_utf16be_tail(&mut cur);
+                                if next_order.is_multiple_of(4096) && !budget.check_deadline() {
+                                    break 'outer;
                                 }
+                                if !budget.charge_cmap_entry() {
+                                    break 'outer;
+                                }
+                                raw_ranges.entry(byte_len).or_default().push(RawBfRange {
+                                    start,
+                                    end,
+                                    order: next_order,
+                                    dst_start: Rc::from(dst_start.as_slice()),
+                                });
+                                next_order = next_order.saturating_add(1);
                             }
                             i += 1;
                         }
@@ -1378,9 +1865,22 @@ fn parse_tounicode_cmap(data: &[u8]) -> ToUnicodeCMap {
                                     }
                                     CMapTok::Hex(dst) => {
                                         if code <= end && code - start <= MAX_BFRANGE_SPAN {
-                                            let decoded = utf16be_bytes_to_string(dst);
+                                            let dst_slice =
+                                                &dst[..dst.len().min(MAX_CMAP_VALUE_BYTES * 2)];
+                                            let decoded = clamp_cmap_value(
+                                                utf16be_bytes_to_string(dst_slice),
+                                            );
                                             if !decoded.is_empty() {
-                                                map.insert((byte_len, code), decoded);
+                                                if next_order.is_multiple_of(4096)
+                                                    && !budget.check_deadline()
+                                                {
+                                                    break 'outer;
+                                                }
+                                                if !budget.charge_cmap_entry() {
+                                                    break 'outer;
+                                                }
+                                                map.insert((byte_len, code), (next_order, decoded));
+                                                next_order = next_order.saturating_add(1);
                                             }
                                             code = code.saturating_add(1);
                                         }
@@ -1404,24 +1904,22 @@ fn parse_tounicode_cmap(data: &[u8]) -> ToUnicodeCMap {
         }
     }
 
+    let ranges: HashMap<usize, Vec<BfRangeSegment>> = raw_ranges
+        .into_iter()
+        .map(|(byte_len, raw)| (byte_len, build_disjoint_bfranges(&raw)))
+        .filter(|(_, segs)| !segs.is_empty())
+        .collect();
+
     let mut code_lengths: Vec<usize> = lengths_set.into_iter().collect();
     // Try longer codes before shorter codes when decoding mixed-width CMaps.
     code_lengths.sort_unstable_by(|a, b| b.cmp(a));
     if code_lengths.is_empty() {
         code_lengths.push(1);
     }
-    ToUnicodeCMap { code_lengths, map }
-}
-
-fn increment_utf16be_tail(bytes: &mut [u8]) {
-    if bytes.len() >= 2 {
-        let last = bytes.len() - 2;
-        let val = u16::from_be_bytes([bytes[last], bytes[last + 1]]).wrapping_add(1);
-        let [hi, lo] = val.to_be_bytes();
-        bytes[last] = hi;
-        bytes[last + 1] = lo;
-    } else if let Some(b) = bytes.last_mut() {
-        *b = b.wrapping_add(1);
+    ToUnicodeCMap {
+        code_lengths,
+        map,
+        ranges,
     }
 }
 
@@ -1732,6 +2230,8 @@ enum TjItem {
 struct StreamExtractCtx<'a, 'b> {
     doc: &'a PdfDoc<'a>,
     font_cache: &'b mut HashMap<u32, FontDecoder>,
+    budget: &'b mut PdfBudget,
+    xobject_stack: Vec<u32>,
     depth: usize,
 }
 
@@ -1753,10 +2253,19 @@ impl StreamExtractCtx<'_, '_> {
         let mut cur_y: f64 = 0.0;
         let mut leading: f64 = 0.0;
         let mut has_emitted_in_bt = false;
+        let mut ops_seen = 0usize;
 
         let default_font = FontDecoder::default();
 
         while idx < stream.len() {
+            if self.budget.text_exhausted() {
+                self.budget.truncated = true;
+                break;
+            }
+            ops_seen += 1;
+            if ops_seen.is_multiple_of(512) && self.budget.is_exhausted() {
+                break;
+            }
             idx = skip_ws_and_comments(stream, idx);
             if idx >= stream.len() {
                 break;
@@ -1844,7 +2353,7 @@ impl StreamExtractCtx<'_, '_> {
                         }
                         b"ET" => {
                             if in_text && !out.is_empty() && !out.ends_with('\n') {
-                                out.push('\n');
+                                let _ = self.budget.push_char(out, '\n');
                             }
                             in_text = false;
                         }
@@ -1877,13 +2386,13 @@ impl StreamExtractCtx<'_, '_> {
                                     if has_emitted_in_bt {
                                         if dy > current_font_size * 0.35 {
                                             if !out.ends_with('\n') && !out.is_empty() {
-                                                out.push('\n');
+                                                let _ = self.budget.push_char(out, '\n');
                                             }
                                         } else if tx.abs() > current_font_size * 0.25
                                             && !out.is_empty()
                                             && !out.ends_with([' ', '\n', '\t'])
                                         {
-                                            out.push(' ');
+                                            let _ = self.budget.push_char(out, ' ');
                                         }
                                     }
                                     cur_x += tx;
@@ -1900,13 +2409,13 @@ impl StreamExtractCtx<'_, '_> {
                                         let dy = (f - cur_y).abs();
                                         if dy > current_font_size * 0.35 {
                                             if !out.ends_with('\n') && !out.is_empty() {
-                                                out.push('\n');
+                                                let _ = self.budget.push_char(out, '\n');
                                             }
                                         } else if (*e - cur_x).abs() > current_font_size * 0.25
                                             && !out.is_empty()
                                             && !out.ends_with([' ', '\n', '\t'])
                                         {
-                                            out.push(' ');
+                                            let _ = self.budget.push_char(out, ' ');
                                         }
                                     }
                                     cur_x = *e;
@@ -1917,7 +2426,7 @@ impl StreamExtractCtx<'_, '_> {
                         b"T*" if in_text => {
                             cur_y -= leading;
                             if has_emitted_in_bt && !out.ends_with('\n') && !out.is_empty() {
-                                out.push('\n');
+                                let _ = self.budget.push_char(out, '\n');
                             }
                         }
                         b"Tj" if in_text => {
@@ -1928,8 +2437,11 @@ impl StreamExtractCtx<'_, '_> {
                                     .unwrap_or(&default_font);
                                 let decoded = decoder.decode(&raw);
                                 if !decoded.is_empty() {
-                                    out.push_str(&decoded);
+                                    let ok = self.budget.push_text(out, &decoded);
                                     has_emitted_in_bt = true;
+                                    if !ok {
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1944,16 +2456,20 @@ impl StreamExtractCtx<'_, '_> {
                                         TjItem::Str(raw) => {
                                             let decoded = decoder.decode(&raw);
                                             if !decoded.is_empty() {
-                                                out.push_str(&decoded);
+                                                let ok = self.budget.push_text(out, &decoded);
                                                 has_emitted_in_bt = true;
+                                                if !ok {
+                                                    break;
+                                                }
                                             }
                                         }
                                         TjItem::Num(adjust) => {
                                             if adjust <= -120.0
                                                 && !out.is_empty()
                                                 && !out.ends_with([' ', '\n', '\t'])
+                                                && !self.budget.push_char(out, ' ')
                                             {
-                                                out.push(' ');
+                                                break;
                                             }
                                         }
                                     }
@@ -1962,7 +2478,7 @@ impl StreamExtractCtx<'_, '_> {
                         }
                         b"'" | b"\"" if in_text => {
                             if !out.is_empty() && !out.ends_with('\n') {
-                                out.push('\n');
+                                let _ = self.budget.push_char(out, '\n');
                             }
                             if let Some(OpOperand::Str(raw)) = operands.pop() {
                                 let decoder = current_font
@@ -1971,51 +2487,73 @@ impl StreamExtractCtx<'_, '_> {
                                     .unwrap_or(&default_font);
                                 let decoded = decoder.decode(&raw);
                                 if !decoded.is_empty() {
-                                    out.push_str(&decoded);
+                                    let ok = self.budget.push_text(out, &decoded);
                                     has_emitted_in_bt = true;
+                                    if !ok {
+                                        break;
+                                    }
                                 }
                             }
                         }
                         b"Do" if self.depth < MAX_XOBJECT_DEPTH => {
                             if let Some(OpOperand::Name(name)) = operands.pop() {
+                                if !self.budget.charge_do_call() {
+                                    break;
+                                }
                                 if let Some(xobj_ref) = xobjects.get(&name) {
-                                    if let Some(PdfObj::Stream { dict, .. }) =
-                                        self.doc.resolve(xobj_ref)
+                                    if let Some((xobj_id, PdfObj::Stream { dict, .. })) =
+                                        self.doc.resolve_with_id(xobj_ref)
                                     {
                                         if dict.get("Subtype").and_then(PdfObj::as_name)
                                             == Some("Form")
                                         {
+                                            if let Some(id) = xobj_id {
+                                                if self.xobject_stack.contains(&id) {
+                                                    operands.clear();
+                                                    continue;
+                                                }
+                                            }
                                             if let Some(form_bytes) =
-                                                self.doc.decode_object_stream(xobj_ref)
+                                                self.doc.decode_object_stream(xobj_ref, self.budget)
                                             {
+                                                if !self.budget.charge_interpreted(form_bytes.len())
+                                                {
+                                                    break;
+                                                }
                                                 let form_res = dict
                                                     .get("Resources")
                                                     .and_then(|r| self.doc.resolve(r))
-                                                    .and_then(PdfObj::as_dict)
-                                                    .cloned()
-                                                    .unwrap_or_default();
-                                                let form_fonts = if form_res.contains_key("Font") {
-                                                    self.doc.resolve_font_map(
-                                                        &form_res,
-                                                        self.font_cache,
-                                                    )
-                                                } else {
-                                                    fonts.clone()
-                                                };
-                                                let form_xobjs = if form_res.contains_key("XObject")
-                                                {
-                                                    self.doc.resolve_xobjects(&form_res)
-                                                } else {
-                                                    xobjects.clone()
-                                                };
+                                                    .and_then(PdfObj::as_dict);
+                                                let own_fonts = form_res
+                                                    .filter(|r| r.contains_key("Font"))
+                                                    .map(|r| {
+                                                        self.doc.resolve_font_map(
+                                                            r,
+                                                            self.font_cache,
+                                                            self.budget,
+                                                        )
+                                                    });
+                                                let own_xobjs = form_res
+                                                    .filter(|r| r.contains_key("XObject"))
+                                                    .map(|r| self.doc.resolve_xobjects(r));
+                                                let active_fonts =
+                                                    own_fonts.as_ref().unwrap_or(fonts);
+                                                let active_xobjs =
+                                                    own_xobjs.as_ref().unwrap_or(xobjects);
+                                                if let Some(id) = xobj_id {
+                                                    self.xobject_stack.push(id);
+                                                }
                                                 self.depth += 1;
                                                 self.extract_stream(
                                                     &form_bytes,
-                                                    &form_fonts,
-                                                    &form_xobjs,
+                                                    active_fonts,
+                                                    active_xobjs,
                                                     out,
                                                 );
                                                 self.depth -= 1;
+                                                if xobj_id.is_some() {
+                                                    self.xobject_stack.pop();
+                                                }
                                             }
                                         }
                                     }
@@ -2293,5 +2831,282 @@ end
         );
         let pages = extract_pdf_pages_pure_rust(&pdf);
         assert_eq!(pages, vec!["Three-Dimensional Analysis\nBlagodatnoe"]);
+    }
+
+    #[test]
+    fn handles_wide_tounicode_cmap_bfrange_without_expansion_blowup() {
+        // 400 bfrange entries spanning 65,536 codes each (~26M logical codes).
+        // Compact range storage keeps memory O(ranges) without truncating multi-font CJK CMaps.
+        let mut cmap = String::from(
+            "1 begincodespacerange\n<00000000> <FFFFFFFF>\nendcodespacerange\n400 beginbfrange\n",
+        );
+        for prefix in 0..400u32 {
+            cmap.push_str(&format!("<{prefix:04X}0000> <{prefix:04X}FFFF> <0041>\n"));
+        }
+        cmap.push_str("endbfrange\n");
+        let cmap_z = zlib_store(cmap.as_bytes());
+        // Decode codes from both the first range (0x0000_0000 -> 'A') and last range (0x018F_0001 -> 'B').
+        let content = b"BT /F1 12 Tf <00000000018F0001> Tj ET\n";
+
+        let pdf = build_pdf(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /Contents 6 0 R >>".to_vec(),
+                ),
+                (
+                    4,
+                    b"<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /ToUnicode 5 0 R >>"
+                        .to_vec(),
+                ),
+                (5, stream_obj("/Filter /FlateDecode", &cmap_z)),
+                (6, stream_obj("", content)),
+            ],
+            1,
+        );
+
+        let started = Instant::now();
+        let res = extract_pdf_pure_rust_full(&pdf);
+        assert!(
+            !res.truncated,
+            "compact bfrange storage should handle 400 wide ranges without truncating"
+        );
+        assert!(
+            started.elapsed().as_secs() < 2,
+            "wide bfrange CMap took too long: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(res.pages, vec!["AB"]);
+    }
+
+    #[test]
+    fn bfrange_preserves_overlap_precedence_and_enforces_entry_budget() {
+        // Test overlapping bfrange + bfchar last-definition-wins precedence and multi-unit UTF-16BE tail increment.
+        let cmap_data = br#"
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+1 beginbfrange
+<0001> <0006> <0041>
+endbfrange
+1 beginbfchar
+<0003> <0058>
+endbfchar
+1 beginbfrange
+<0004> <0005> <0061>
+endbfrange
+1 beginbfrange
+<0010> <0011> <00460069>
+endbfrange
+"#;
+        let mut budget = PdfBudget::new();
+        let cmap = parse_tounicode_cmap(cmap_data, &mut budget);
+        assert!(!budget.truncated);
+        // 0001='A', 0002='B', 0003='X' (bfchar override), 0004='a', 0005='b' (later bfrange override),
+        // 0006='F' (first bfrange resumes at offset 5), 0010="Fi", 0011="Fj".
+        let raw = [
+            0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x05, 0x00, 0x06, 0x00, 0x10,
+            0x00, 0x11,
+        ];
+        assert_eq!(cmap.decode(&raw), "ABXabFFiFj");
+
+        // Verify entry budget still caps pathological CMap entry counts and marks truncation.
+        let mut tight_budget = PdfBudget::new();
+        tight_budget.cmap_entries = MAX_TOTAL_CMAP_ENTRIES - 2;
+        let capped = parse_tounicode_cmap(cmap_data, &mut tight_budget);
+        assert!(tight_budget.truncated);
+        assert_eq!(capped.decode(&[0x00, 0x01, 0x00, 0x03]), "AX");
+        // Third entry (<0004> <0005> <0061>) was dropped after budget exhaustion, so 0004 stays 'D' from first range.
+        assert_eq!(capped.decode(&[0x00, 0x04]), "D");
+    }
+
+    #[test]
+    fn caches_and_caps_repeated_flate_contents_references() {
+        // Single ~2 MB stream referenced 32 times in `/Contents [4 0 R x32]` (~64 MB uncapped).
+        let mut payload = b"BT /F1 12 Tf (".to_vec();
+        payload.resize(2 * 1024 * 1024, b'X');
+        payload.extend_from_slice(b") Tj ET\n");
+        let compressed = zlib_store(&payload);
+        let refs = std::iter::repeat_n("4 0 R", 32)
+            .collect::<Vec<_>>()
+            .join(" ");
+        let page_dict = format!("<< /Type /Page /Parent 2 0 R /Contents [{refs}] >>");
+
+        let pdf = build_pdf(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (3, page_dict.into_bytes()),
+                (4, stream_obj("/Filter /FlateDecode", &compressed)),
+            ],
+            1,
+        );
+
+        let started = Instant::now();
+        let res = extract_pdf_pure_rust_full(&pdf);
+        assert!(
+            res.truncated,
+            "expected repeated /Contents stream bomb to trigger truncation"
+        );
+        assert!(
+            res.pages.iter().map(String::len).sum::<usize>() <= MAX_TOTAL_TEXT_BYTES,
+            "output exceeded MAX_TOTAL_TEXT_BYTES"
+        );
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "repeated /Contents bomb took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn stops_exponential_form_xobject_recursion_and_fanout_bomb() {
+        // Case A: direct self-recursion (/Fm1 calls /Fm1 8 times).
+        let self_form =
+            b"BT (hi) Tj ET\n/Fm1 Do /Fm1 Do /Fm1 Do /Fm1 Do /Fm1 Do /Fm1 Do /Fm1 Do /Fm1 Do\n";
+        let self_pdf = build_pdf(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm1 5 0 R >> >> /Contents 4 0 R >>".to_vec(),
+                ),
+                (4, stream_obj("", b"/Fm1 Do\n")),
+                (
+                    5,
+                    stream_obj(
+                        "/Type /XObject /Subtype /Form /Resources << /XObject << /Fm1 5 0 R >> >>",
+                        self_form,
+                    ),
+                ),
+            ],
+            1,
+        );
+        let started = Instant::now();
+        let res_self = extract_pdf_pure_rust_full(&self_pdf);
+        assert_eq!(res_self.pages, vec!["hi"]);
+        assert!(
+            started.elapsed().as_secs() < 2,
+            "self-recursive Form XObject took too long: {:?}",
+            started.elapsed()
+        );
+
+        // Case B: acyclic DAG fanout (F1 -> 8x F2 -> 8x F3 -> ... -> 8x F7 = 8^6 = 262,144 calls).
+        let mut objects: Vec<(u32, Vec<u8>)> = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F1 10 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            ),
+            (4, stream_obj("", b"/F1 Do\n")),
+        ];
+        for level in 1..7u32 {
+            let obj_id = 9 + level;
+            let next_id = obj_id + 1;
+            let body = format!(
+                "/F{} Do /F{} Do /F{} Do /F{} Do /F{} Do /F{} Do /F{} Do /F{} Do\n",
+                level + 1,
+                level + 1,
+                level + 1,
+                level + 1,
+                level + 1,
+                level + 1,
+                level + 1,
+                level + 1
+            );
+            let res_hdr = format!(
+                "/Type /XObject /Subtype /Form /Resources << /XObject << /F{} {} 0 R >> >>",
+                level + 1,
+                next_id
+            );
+            objects.push((obj_id, stream_obj(&res_hdr, body.as_bytes())));
+        }
+        objects.push((
+            16,
+            stream_obj("/Type /XObject /Subtype /Form", b"BT (x) Tj ET\n"),
+        ));
+        let dag_pdf = build_pdf(&objects, 1);
+        let started = Instant::now();
+        let res_dag = extract_pdf_pure_rust_full(&dag_pdf);
+        assert!(
+            res_dag.truncated,
+            "expected acyclic Form XObject fanout to hit MAX_TOTAL_DO_CALLS"
+        );
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "Form XObject DAG fanout took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn caches_and_caps_large_flate_form_xobject_fanout() {
+        // Large ~4 MB Flate Form XObject invoked repeatedly via a 2-way DAG (2^7 = 128 calls -> 512 MB uncapped).
+        let mut leaf = b"BT (ok) Tj ET\n".to_vec();
+        leaf.resize(4 * 1024 * 1024, b' ');
+        let leaf_z = zlib_store(&leaf);
+
+        let mut objects: Vec<(u32, Vec<u8>)> = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /F1 10 0 R >> >> /Contents 4 0 R >>".to_vec(),
+            ),
+            (4, stream_obj("", b"/F1 Do\n")),
+        ];
+        for level in 1..7u32 {
+            let obj_id = 9 + level;
+            let next_id = obj_id + 1;
+            let body = format!("/F{} Do /F{} Do\n", level + 1, level + 1);
+            let res_hdr = format!(
+                "/Type /XObject /Subtype /Form /Resources << /XObject << /F{} {} 0 R >> >>",
+                level + 1,
+                next_id
+            );
+            objects.push((obj_id, stream_obj(&res_hdr, body.as_bytes())));
+        }
+        objects.push((
+            16,
+            stream_obj(
+                "/Type /XObject /Subtype /Form /Filter /FlateDecode",
+                &leaf_z,
+            ),
+        ));
+        let pdf = build_pdf(&objects, 1);
+
+        let started = Instant::now();
+        let res = extract_pdf_pure_rust_full(&pdf);
+        assert!(
+            res.truncated,
+            "expected large Form XObject fanout to hit interpreted-bytes budget"
+        );
+        assert!(
+            started.elapsed().as_secs() < 5,
+            "large Form XObject fanout took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn decode_ascii85_rejects_overflow_groups_without_panicking() {
+        // Valid ASCII85 ("Man ") and max u32 ("s8W-!" == 0xFFFF_FFFF)
+        assert_eq!(decode_ascii85(b"9jqo^~>", 1024), Some(b"Man ".to_vec()));
+        assert_eq!(
+            decode_ascii85(b"s8W-!~>", 1024),
+            Some(vec![0xff, 0xff, 0xff, 0xff])
+        );
+        // Overflow groups (`uuuuu` = 84*85^4 + ... > u32::MAX, `s8W-"` = 0x1_0000_0000, partial `uuuu`)
+        assert_eq!(decode_ascii85(b"uuuuu~>", 1024), None);
+        assert_eq!(decode_ascii85(b"s8W-\"~>", 1024), None);
+        assert_eq!(decode_ascii85(b"uuuu~>", 1024), None);
+        // Single dangling char is invalid per spec
+        assert_eq!(decode_ascii85(b"a~>", 1024), None);
+        // Enforces output byte limit
+        assert_eq!(decode_ascii85(b"zzzzz~>", 8), None);
     }
 }

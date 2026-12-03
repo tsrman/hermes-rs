@@ -116,6 +116,24 @@ impl Observation {
     }
 }
 
+enum ReadStage {
+    Done(Value),
+    Extract {
+        path: String,
+        resolved: PathBuf,
+        raw_bytes: Vec<u8>,
+        offset: u64,
+        limit: u64,
+    },
+    Utf8 {
+        path: String,
+        resolved: PathBuf,
+        raw_bytes: Vec<u8>,
+        offset: u64,
+        limit: u64,
+    },
+}
+
 impl<'a> FileWorkspace<'a> {
     pub(crate) fn new(root: &'a Path, profile: Option<&Path>) -> Self {
         let cache_home = profile.map(|path| path.canonical().unwrap_or_else(|_| path.to_owned()));
@@ -137,6 +155,7 @@ impl<'a> FileWorkspace<'a> {
         self
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn read(&mut self, arguments: &str) -> Value {
         match self.read_inner(arguments) {
             Ok(value) => value,
@@ -144,9 +163,82 @@ impl<'a> FileWorkspace<'a> {
         }
     }
 
+    /// Async `read_file` entry point for live turns and gateway runs: offloads document extraction
+    /// (PDF/DOCX/XLSX/PPTX/SQLite/ipynb) onto `spawn_blocking` with a timeout so the async
+    /// executor stays responsive and turn/gateway cancellation interrupts extraction cleanly.
+    pub(crate) async fn read_async(&mut self, arguments: &str) -> Value {
+        match self.read_async_inner(arguments).await {
+            Ok(value) => value,
+            Err(error) => json!({"error": error}),
+        }
+    }
+
     fn read_inner(&mut self, arguments: &str) -> Result<Value, String> {
+        match self.prepare_read(arguments)? {
+            ReadStage::Done(val) => Ok(val),
+            ReadStage::Extract {
+                path,
+                resolved,
+                raw_bytes,
+                offset,
+                limit,
+            } => {
+                let extracted =
+                    crate::doc_extract::extract_document_bytes(&raw_bytes, &resolved, &path);
+                self.finish_extracted_read(&path, &resolved, raw_bytes, offset, limit, extracted)
+            }
+            ReadStage::Utf8 {
+                path,
+                resolved,
+                raw_bytes,
+                offset,
+                limit,
+            } => self.finish_utf8_read(&path, &resolved, raw_bytes, offset, limit),
+        }
+    }
+
+    async fn read_async_inner(&mut self, arguments: &str) -> Result<Value, String> {
+        match self.prepare_read(arguments)? {
+            ReadStage::Done(val) => Ok(val),
+            ReadStage::Extract {
+                path,
+                resolved,
+                raw_bytes,
+                offset,
+                limit,
+            } => {
+                let path_owned = path.clone();
+                let resolved_owned = resolved.clone();
+                let bytes_for_worker = raw_bytes.clone();
+                let task = tokio::task::spawn_blocking(move || {
+                    crate::doc_extract::extract_document_bytes(
+                        &bytes_for_worker,
+                        &resolved_owned,
+                        &path_owned,
+                    )
+                });
+                let extracted =
+                    match tokio::time::timeout(crate::doc_extract::PDF_EXTRACT_TIMEOUT, task).await
+                    {
+                        Ok(Ok(res)) => res,
+                        Ok(Err(err)) => Err(format!("document extraction worker failed: {err}")),
+                        Err(_) => Err("document extraction timed out".to_owned()),
+                    };
+                self.finish_extracted_read(&path, &resolved, raw_bytes, offset, limit, extracted)
+            }
+            ReadStage::Utf8 {
+                path,
+                resolved,
+                raw_bytes,
+                offset,
+                limit,
+            } => self.finish_utf8_read(&path, &resolved, raw_bytes, offset, limit),
+        }
+    }
+
+    fn prepare_read(&mut self, arguments: &str) -> Result<ReadStage, String> {
         let args: Value = serde_json::from_str(arguments).map_err(|_| "Invalid tool arguments")?;
-        let path = args["path"].as_str().ok_or("Missing path")?;
+        let path = args["path"].as_str().ok_or("Missing path")?.to_owned();
         let offset = args
             .get("offset")
             .map_or(Some(1), Value::as_u64)
@@ -158,23 +250,27 @@ impl<'a> FileWorkspace<'a> {
             .filter(|value| *value > 0)
             .ok_or("Invalid limit")?
             .min(self.limits.max_lines as u64);
-        let (root, resolved) = match self.resolve_read(path) {
+        let (root, resolved) = match self.resolve_read(&path) {
             Ok(found) => found,
             Err(error) if error.contains("No such file") => {
                 // A path that does not exist: name similar files, but only inside the workspace.
-                let candidate = self.root.canonical().map_err(|e| e.to_string())?.join(path);
+                let candidate = self
+                    .root
+                    .canonical()
+                    .map_err(|e| e.to_string())?
+                    .join(&path);
                 self.check_path(
                     &self.root.canonical().map_err(|e| e.to_string())?,
                     &candidate,
                 )?;
-                return Ok(similar_files(path, &candidate));
+                return Ok(ReadStage::Done(similar_files(&path, &candidate)));
             }
             Err(error) => return Err(error),
         };
         let file = match open_read(&root, &resolved) {
             Ok(file) => file,
             Err(_) if !resolved.exists() && resolved.symlink_metadata().is_err() => {
-                return Ok(similar_files(path, &resolved));
+                return Ok(ReadStage::Done(similar_files(&path, &resolved)));
             }
             Err(error) => return Err(error),
         };
@@ -204,7 +300,7 @@ impl<'a> FileWorkspace<'a> {
         if let Some(mime) = detect_image_mime(&raw_bytes) {
             let b64 = crate::providers::oauth::base64_encode(&raw_bytes);
             let data_url = format!("data:{mime};base64,{b64}");
-            return Ok(json!({
+            return Ok(ReadStage::Done(json!({
                 "is_image": true,
                 "is_binary": true,
                 "mime_type": mime,
@@ -216,34 +312,69 @@ impl<'a> FileWorkspace<'a> {
                     "media_type": mime,
                     "label": format!("Image from read_file({path})")
                 }]
-            }));
+            })));
         }
         if extractable {
-            match crate::doc_extract::extract_document_bytes(&raw_bytes, &resolved, path) {
-                Ok(extracted) => {
-                    let observe = !crate::doc_extract::is_binary_document(&resolved);
-                    return self.paginate_text_result(
-                        path,
-                        &resolved,
-                        &extracted,
-                        PageSlice {
-                            size: raw_bytes.len(),
-                            offset,
-                            limit,
-                            observe,
-                            extracted_document: true,
-                        },
-                    );
-                }
-                Err(err) if crate::doc_extract::is_binary_document(&resolved) => {
-                    let ext = crate::doc_extract::lower_extension(&resolved);
-                    return Err(format!(
-                        "Cannot read '{path}' ({ext}): document extraction failed — {err}. Use terminal utilities to inspect or convert the file."
-                    ));
-                }
-                Err(_) => {}
-            }
+            return Ok(ReadStage::Extract {
+                path,
+                resolved,
+                raw_bytes,
+                offset,
+                limit,
+            });
         }
+        Ok(ReadStage::Utf8 {
+            path,
+            resolved,
+            raw_bytes,
+            offset,
+            limit,
+        })
+    }
+
+    fn finish_extracted_read(
+        &mut self,
+        path: &str,
+        resolved: &Path,
+        raw_bytes: Vec<u8>,
+        offset: u64,
+        limit: u64,
+        extracted: Result<String, String>,
+    ) -> Result<Value, String> {
+        match extracted {
+            Ok(extracted) => {
+                let observe = !crate::doc_extract::is_binary_document(resolved);
+                self.paginate_text_result(
+                    path,
+                    resolved,
+                    &extracted,
+                    PageSlice {
+                        size: raw_bytes.len(),
+                        offset,
+                        limit,
+                        observe,
+                        extracted_document: true,
+                    },
+                )
+            }
+            Err(err) if crate::doc_extract::is_binary_document(resolved) => {
+                let ext = crate::doc_extract::lower_extension(resolved);
+                Err(format!(
+                    "Cannot read '{path}' ({ext}): document extraction failed — {err}. Use terminal utilities to inspect or convert the file."
+                ))
+            }
+            Err(_) => self.finish_utf8_read(path, resolved, raw_bytes, offset, limit),
+        }
+    }
+
+    fn finish_utf8_read(
+        &mut self,
+        path: &str,
+        resolved: &Path,
+        raw_bytes: Vec<u8>,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Value, String> {
         let data = String::from_utf8(raw_bytes)
             .map_err(|_| "File must be UTF-8 text no larger than 10 MB".to_owned())?;
         if data.contains('\0') {
@@ -251,7 +382,7 @@ impl<'a> FileWorkspace<'a> {
         }
         self.paginate_text_result(
             path,
-            &resolved,
+            resolved,
             &data,
             PageSlice {
                 size: data.len(),

@@ -1026,7 +1026,23 @@ async fn dispatch_sandbox_tool(
     }
     if name == "pdf_read" {
         *calls += 1;
-        return Ok(pdf_read_tool(workspace_root, cx.options.profile, raw_args));
+        let ws = workspace_root.to_path_buf();
+        let profile = cx.options.profile.map(Path::to_path_buf);
+        let args = raw_args.clone();
+        let cap_deadline = deadline.min(Instant::now() + crate::doc_extract::PDF_EXTRACT_TIMEOUT);
+        let task =
+            tokio::task::spawn_blocking(move || pdf_read_tool(&ws, profile.as_deref(), &args));
+        return match tokio::time::timeout_at(cap_deadline.into(), task).await {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => Ok(json!({"error": format!("pdf_read worker failed: {err}")})),
+            Err(_) => {
+                if Instant::now() >= deadline {
+                    Err(())
+                } else {
+                    Ok(json!({"error": "pdf_read timed out while extracting PDF document"}))
+                }
+            }
+        };
     }
     if name == "http_request" {
         *calls += 1;
