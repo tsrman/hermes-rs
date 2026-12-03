@@ -244,6 +244,8 @@ pub(crate) struct Inputs<'a> {
     /// `skills.auto_load` blocks: per-agent constants, so they sit in the stable tier.
     pub pinned_skills: Option<String>,
     pub memory_blocks: Vec<String>,
+    /// Whether `execute_code` runs on the embedded sandboxed RustPython kernel instead of CPython.
+    pub embedded_python: bool,
 }
 
 pub(crate) fn build(inputs: &Inputs<'_>) -> String {
@@ -339,7 +341,8 @@ pub(crate) fn build(inputs: &Inputs<'_>) -> String {
     volatile.extend(inputs.memory_blocks.clone());
     volatile.push(profile_line(inputs.profile));
     volatile.push(timestamp_lines(inputs));
-    let environment = environment_hints(inputs.gates, inputs.profile);
+    let rustpython_active = inputs.embedded_python && has("execute_code");
+    let environment = environment_hints(inputs.gates, inputs.profile, rustpython_active);
     if !environment.is_empty() {
         volatile.push(format!(
             "{}\n\n{environment}\n\n{}",
@@ -1017,7 +1020,20 @@ fn timestamp_lines(inputs: &Inputs<'_>) -> String {
     )
 }
 
-fn environment_hints(gates: &PromptGates, profile: Option<&Path>) -> String {
+/// Runtime environment note injected when `execute_code` runs on the embedded RustPython kernel
+/// (Windows, Unix hosts without `python3`, or `HERMES_PYTHON_ENGINE=embedded|rustpython`).
+pub(crate) const RUSTPYTHON_RUNTIME_HINT: &str = "\
+Python execution (`execute_code`): embedded sandboxed RustPython 3 interpreter (frozen stdlib, not CPython).\n\
+- Available built-ins: Python stdlib (`json`, `csv`, `re`, `math`, `statistics`, `decimal`, `datetime`, `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `xml.etree.ElementTree`, `sqlite3`, `yaml`, `unittest`), policy-gated `urllib.request`/`requests`, and native Rust helpers via `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, http_request`.\n\
+- No C-extension or PyPI packages inside `execute_code`: packages such as `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, or `cryptography` cannot be imported or `pip install`ed into RustPython. Use the native `hermes_tools` helpers or stdlib instead (or run an installed system `python` via `terminal` when external packages are truly required).\n\
+- Sandbox & stdlib limits: file writes and `sqlite3` file DBs are restricted to the workspace and sandbox temp dir (secret/profile reads, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and raw network sockets are blocked with `PermissionError`); `asyncio` is a minimal coroutine-only shim (no real async I/O event loop); `multiprocessing` is unavailable; `subprocess` routes through the approval-gated `terminal` tool and does not support `stdin`/`input`/`env` overrides (`sys.executable` is empty unless system Python is on `PATH`).\n\
+- Performance & parity: RustPython is slower than CPython on tight CPU loops and may differ on obscure CPython internals — prefer native `hermes_tools` helpers for document, office, and search work.";
+
+fn environment_hints(
+    gates: &PromptGates,
+    profile: Option<&Path>,
+    rustpython_active: bool,
+) -> String {
     let mut hints: Vec<String> = Vec::new();
     let wsl = is_wsl();
     let host = if wsl {
@@ -1056,6 +1072,9 @@ fn environment_hints(gates: &PromptGates, profile: Option<&Path>) -> String {
     hints.push(lines.join("\n"));
     if wsl {
         hints.push(text().wsl_hint.clone());
+    }
+    if rustpython_active {
+        hints.push(RUSTPYTHON_RUNTIME_HINT.to_owned());
     }
     let embedder = std::env::var("HERMES_ENVIRONMENT_HINT")
         .ok()
@@ -1199,5 +1218,68 @@ mod tests {
             "a\n\nConversation started: x\nModel: new\nProvider: q\nPlatform: cli\n\nmore"
         );
         assert_eq!(update_route_lines("no route", "m", "p"), "no route");
+    }
+
+    #[test]
+    fn rustpython_runtime_hint_is_included_only_when_embedded_python_and_execute_code_are_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let gates = PromptGates::default();
+        let with_exec: BTreeSet<String> = ["execute_code".to_owned(), "read_file".to_owned()]
+            .into_iter()
+            .collect();
+        let without_exec: BTreeSet<String> = ["read_file".to_owned()].into_iter().collect();
+
+        let prompt_on = build(&Inputs {
+            model: "test-model",
+            provider: "test",
+            tools: &with_exec,
+            gates: &gates,
+            profile: None,
+            root: dir.path(),
+            soul: None,
+            memory_guidance: None,
+            project_context: None,
+            skills_prompt: None,
+            pinned_skills: None,
+            memory_blocks: Vec::new(),
+            embedded_python: true,
+        });
+        assert!(prompt_on.contains(RUSTPYTHON_RUNTIME_HINT));
+        assert!(prompt_on.contains("RustPython 3"));
+        assert!(prompt_on.contains("No C-extension or PyPI packages"));
+
+        let prompt_cpython = build(&Inputs {
+            model: "test-model",
+            provider: "test",
+            tools: &with_exec,
+            gates: &gates,
+            profile: None,
+            root: dir.path(),
+            soul: None,
+            memory_guidance: None,
+            project_context: None,
+            skills_prompt: None,
+            pinned_skills: None,
+            memory_blocks: Vec::new(),
+            embedded_python: false,
+        });
+        assert!(!prompt_cpython.contains(RUSTPYTHON_RUNTIME_HINT));
+
+        let prompt_no_tool = build(&Inputs {
+            model: "test-model",
+            provider: "test",
+            tools: &without_exec,
+            gates: &gates,
+            profile: None,
+            root: dir.path(),
+            soul: None,
+            memory_guidance: None,
+            project_context: None,
+            skills_prompt: None,
+            pinned_skills: None,
+            memory_blocks: Vec::new(),
+            embedded_python: true,
+        });
+        assert!(!prompt_no_tool.contains(RUSTPYTHON_RUNTIME_HINT));
     }
 }

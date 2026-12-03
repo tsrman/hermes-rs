@@ -91,7 +91,7 @@ pub(crate) fn sandbox_tools(env: &ToolEnv) -> Vec<&'static str> {
         .collect()
 }
 
-pub(crate) fn schema(tools: &[&str]) -> Value {
+pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
     #[derive(serde::Deserialize)]
     struct Docs {
         schema: Value,
@@ -107,10 +107,11 @@ pub(crate) fn schema(tools: &[&str]) -> Value {
                 text = text.replacen(&format!("{line}\n"), "", 1);
             }
         }
-        #[cfg(not(unix))]
-        text.push_str(
-            "\n\nBuilt-in RustPython + Office/Document/HTTP helpers (no system Python or Office required): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, http_request`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).",
-        );
+        if embedded_python {
+            text.push_str(
+                "\n\nBuilt-in RustPython + Office/Document/HTTP helpers (no system Python or Office required): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, http_request`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported or `pip install`ed here; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop).",
+            );
+        }
         function["description"] = Value::String(text);
     }
     json!({"type": "function", "function": function})
@@ -475,21 +476,52 @@ async fn spawn_embedded(
     EmbeddedKernel::spawn(tools, env, profile_dir).map(SessionKernel::Embedded)
 }
 
+/// Whether `execute_code` will use the embedded RustPython sandbox kernel for the given
+/// environment (or the current process environment when `env` is `None`).
+///
+/// Always `true` on Windows; on Linux/BSD `true` when `HERMES_PYTHON_ENGINE=embedded|rustpython`
+/// or when no `VIRTUAL_ENV`/`CONDA_PREFIX`/`python3` interpreter is found; always `false` on macOS.
+pub(crate) fn uses_embedded_python(env: Option<&[(String, String)]>) -> bool {
+    #[cfg(not(unix))]
+    {
+        let _ = env;
+        true
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        match env {
+            Some(env) => interpreter(env).is_none(),
+            None => {
+                let current: Vec<(String, String)> = std::env::vars().collect();
+                interpreter(&current).is_none()
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = env;
+        false
+    }
+}
+
 /// The interpreter: the active virtual environment's, else `python3` on the command PATH.
 #[cfg(unix)]
 fn interpreter(env: &[(String, String)]) -> Option<PathBuf> {
-    #[cfg(not(target_os = "macos"))]
-    if std::env::var("HERMES_PYTHON_ENGINE")
-        .ok()
-        .is_some_and(|v| v.eq_ignore_ascii_case("embedded") || v.eq_ignore_ascii_case("rustpython"))
-    {
-        return None;
-    }
     let var = |name: &str| {
         env.iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
     };
+    #[cfg(not(target_os = "macos"))]
+    {
+        let engine =
+            var("HERMES_PYTHON_ENGINE").or_else(|| std::env::var("HERMES_PYTHON_ENGINE").ok());
+        if engine.as_deref().is_some_and(|v| {
+            v.eq_ignore_ascii_case("embedded") || v.eq_ignore_ascii_case("rustpython")
+        }) {
+            return None;
+        }
+    }
     for name in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
         if let Some(prefix) = var(name) {
             let candidate = Path::new(&prefix).join("bin/python");
@@ -1415,20 +1447,7 @@ pub(crate) fn call<'a>(
         let directory = crate::terminal::session_directory(&session, &root);
         let tools = sandbox_tools(&ToolEnv::from_options(cx.options));
         let env = settings.environment();
-        let will_use_embedded = {
-            #[cfg(not(unix))]
-            {
-                true
-            }
-            #[cfg(all(unix, not(target_os = "macos")))]
-            {
-                interpreter(&env).is_none()
-            }
-            #[cfg(target_os = "macos")]
-            {
-                false
-            }
-        };
+        let will_use_embedded = uses_embedded_python(Some(&env));
         let skip_upfront_approval = will_use_embedded
             && match cx.options.approval_policy {
                 Some(policy) => policy.allows_embedded_code(),
@@ -2504,5 +2523,36 @@ mod tests {
         // Also proves that the child ran the test at all.
         assert!(target_hit.load(Ordering::SeqCst));
         assert!(!proxy_hit.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn uses_embedded_python_and_schema_reflect_engine_selection() {
+        let embedded_schema = schema(&["read_file"], true);
+        let embedded_desc = embedded_schema["function"]["description"].as_str().unwrap();
+        assert!(embedded_desc.contains("Built-in RustPython"));
+        assert!(embedded_desc.contains("RustPython sandbox limitations"));
+
+        let cpython_schema = schema(&["read_file"], false);
+        let cpython_desc = cpython_schema["function"]["description"].as_str().unwrap();
+        assert!(!cpython_desc.contains("Built-in RustPython"));
+        assert!(!cpython_desc.contains("RustPython sandbox limitations"));
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let env_embedded = vec![
+                ("HERMES_PYTHON_ENGINE".to_owned(), "embedded".to_owned()),
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ];
+            assert!(uses_embedded_python(Some(&env_embedded)));
+
+            let env_rustpython = vec![
+                ("HERMES_PYTHON_ENGINE".to_owned(), "RustPython".to_owned()),
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+            ];
+            assert!(uses_embedded_python(Some(&env_rustpython)));
+
+            let env_no_path: Vec<(String, String)> = Vec::new();
+            assert!(uses_embedded_python(Some(&env_no_path)));
+        }
     }
 }
