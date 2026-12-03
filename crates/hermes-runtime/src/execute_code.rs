@@ -1,37 +1,43 @@
 //! `execute_code`: Python that calls tools programmatically, in a kernel that keeps its state.
 //!
-//! Two backends share the exact same cell protocol, persistent session globals, approvals,
+//! Backends share the exact same cell protocol, persistent session globals, approvals,
 //! redaction, output limits, and `hermes_tools` API:
-//! - On Unix when a system `python3` (or `VIRTUAL_ENV` / `CONDA_PREFIX`) is available: one
-//!   `python3` subprocess lives per conversation over a socket pair (fd 3).
-//! - On Windows, on Unix hosts without `python3`, or when `HERMES_PYTHON_ENGINE=embedded`: an
-//!   in-process embedded **RustPython** interpreter with frozen stdlib runs on a dedicated session
-//!   thread with zero external dependencies.
+//! - When a system Python (`VIRTUAL_ENV` / `CONDA_PREFIX`, or `python3` on Unix / `python.exe` on
+//!   Windows) is available and `HERMES_PYTHON_ENGINE` is not set to `embedded`/`rustpython`:
+//!   one persistent Python subprocess lives per conversation (fd-3 Unix socketpair on Unix;
+//!   token-authenticated loopback TCP + Win32 Job Object on Windows).
+//! - When no system Python is available (or when `HERMES_PYTHON_ENGINE=embedded|rustpython`,
+//!   outside macOS): an embedded **RustPython** interpreter with frozen stdlib runs with zero
+//!   external dependencies.
 //!
-//! Both backends also expose native pure-Rust Excel helpers (`xlsx_read`, `xlsx_write`) via
-//! `from hermes_tools import xlsx_read, xlsx_write`.
+//! All backends also expose native pure-Rust Office/Document/HTTP helpers (`xlsx_read`,
+//! `xlsx_write`, `docx_read`, `docx_write`, `pptx_read`, `pptx_write`, `pdf_read`,
+//! `http_request`) via `from hermes_tools import ...`.
 
 use crate::paths::PathExt;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::process::Stdio;
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::collections::HashSet;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, OwnedFd};
-#[cfg(unix)]
-use std::process::Stdio;
-#[cfg(unix)]
-use std::sync::{Arc, Mutex as StdMutex};
+#[cfg(windows)]
+use std::sync::Weak;
 
 use serde_json::{json, Map, Value};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
+#[cfg(any(windows, test))]
+use tokio::net::tcp::{OwnedReadHalf as TcpOwnedReadHalf, OwnedWriteHalf as TcpOwnedWriteHalf};
 #[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-#[cfg(unix)]
-use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
-#[cfg(unix)]
+use tokio::net::unix::{OwnedReadHalf as UnixOwnedReadHalf, OwnedWriteHalf as UnixOwnedWriteHalf};
+#[cfg(any(windows, test))]
+use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
@@ -45,6 +51,10 @@ use crate::file_tools::{
 };
 use crate::office_tools;
 use crate::redact::{redact_with, Mode};
+#[cfg(windows)]
+use crate::terminal::windows_shell::{
+    resume_process_threads, JobObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
+};
 use crate::tools::{BoxFuture, ToolContext, ToolEnv};
 
 pub(crate) const EXECUTE_CODE: &str = "execute_code";
@@ -52,7 +62,6 @@ pub(crate) const EXECUTE_CODE: &str = "execute_code";
 const MAX_STDOUT_BYTES: usize = 50_000;
 const MAX_STDERR_BYTES: usize = 10_000;
 /// What a cell may capture in memory before further output is dropped.
-#[cfg(unix)]
 const CAPTURE_LIMIT: usize = 5_000_000;
 pub(crate) const DEFAULT_TIMEOUT: u64 = 300;
 pub(crate) const DEFAULT_MAX_TOOL_CALLS: usize = 50;
@@ -117,10 +126,9 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
     json!({"type": "function", "function": function})
 }
 
-/// The Python the Unix subprocess kernel runs: the cell loop, and the `hermes_tools` module with
+/// The Python the subprocess kernel runs: the cell loop, and the `hermes_tools` module with
 /// helpers and one function per tool the script may call.
-#[cfg(unix)]
-fn kernel_source(tools: &[&str]) -> String {
+fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
     const STUBS: [(&str, &str); 15] = [
         ("web_search", "def web_search(query, limit=5):\n    return _call('web_search', {'query': query, 'limit': limit})\n"),
         ("web_extract", "def web_extract(urls, char_limit=None):\n    return _call('web_extract', {'urls': urls, 'char_limit': char_limit})\n"),
@@ -173,18 +181,43 @@ fn kernel_source(tools: &[&str]) -> String {
     .map(|name| format!("{name:?}"))
     .collect::<Vec<_>>()
     .join(", ");
-    format!("{KERNEL_HEAD}\n{stubs}\n_EXPORTS = [{exports}]\n{KERNEL_TAIL}")
+    format!("{connect_head}\n{KERNEL_BODY}\n{stubs}\n_EXPORTS = [{exports}]\n{KERNEL_TAIL}")
 }
 
 #[cfg(unix)]
-const KERNEL_HEAD: &str = r#"
+fn kernel_source(tools: &[&str]) -> String {
+    build_kernel_source(KERNEL_FD3_CONNECT, tools)
+}
+
+#[cfg(any(windows, test))]
+fn tcp_kernel_source(tools: &[&str]) -> String {
+    build_kernel_source(KERNEL_TCP_CONNECT, tools)
+}
+
+#[cfg(unix)]
+const KERNEL_FD3_CONNECT: &str = r#"
 import contextlib, io, json, os, shlex, socket, sys, time, traceback, types
 
 _sock = socket.socket(fileno=3)
 _reader = _sock.makefile("r", encoding="utf-8", newline="\n")
 _LIMIT = 5000000
+"#;
 
+#[cfg(any(windows, test))]
+const KERNEL_TCP_CONNECT: &str = r#"
+import contextlib, io, json, os, shlex, socket, sys, time, traceback, types
 
+_port = int(os.environ.pop("_HERMES_KERNEL_PORT"))
+_token = os.environ.pop("_HERMES_KERNEL_TOKEN")
+_sock = socket.create_connection(("127.0.0.1", _port), timeout=10)
+_sock.settimeout(None)
+_sock.sendall((json.dumps({"type": "auth", "token": _token}) + "\n").encode("utf-8"))
+del _port, _token
+_reader = _sock.makefile("r", encoding="utf-8", newline="\n")
+_LIMIT = 5000000
+"#;
+
+const KERNEL_BODY: &str = r#"
 class _Capture(io.StringIO):
     def __init__(self, emit=None):
         super().__init__()
@@ -261,7 +294,6 @@ def retry(fn, max_attempts=3, delay=2):
 
 "#;
 
-#[cfg(unix)]
 const KERNEL_TAIL: &str = r#"
 _module = types.ModuleType("hermes_tools")
 for _name in _EXPORTS:
@@ -302,17 +334,34 @@ for _line in _reader:
 struct UnixKernel {
     child: Child,
     pgid: i32,
-    reader: BufReader<OwnedReadHalf>,
-    writer: OwnedWriteHalf,
+    reader: BufReader<UnixOwnedReadHalf>,
+    writer: UnixOwnedWriteHalf,
     /// What the kernel's processes wrote straight to the terminal's descriptors.
     raw: Arc<StdMutex<Vec<u8>>>,
     tools: Vec<&'static str>,
     cells: u64,
 }
 
+#[cfg(any(windows, test))]
+struct TcpPythonKernel {
+    child: Child,
+    #[cfg(windows)]
+    job: Arc<JobObject>,
+    reader: BufReader<TcpOwnedReadHalf>,
+    writer: TcpOwnedWriteHalf,
+    /// What the kernel's processes wrote straight to stdout/stderr descriptors.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    raw: Arc<StdMutex<Vec<u8>>>,
+    tools: Vec<&'static str>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    cells: u64,
+}
+
 enum SessionKernel {
     #[cfg(unix)]
     Unix(Box<UnixKernel>),
+    #[cfg(windows)]
+    WindowsTcp(Box<TcpPythonKernel>),
     #[cfg(not(target_os = "macos"))]
     Embedded(EmbeddedKernel),
     #[cfg(not(target_os = "macos"))]
@@ -324,6 +373,8 @@ impl SessionKernel {
         match self {
             #[cfg(unix)]
             Self::Unix(k) => &k.tools,
+            #[cfg(windows)]
+            Self::WindowsTcp(k) => &k.tools,
             #[cfg(not(target_os = "macos"))]
             Self::Embedded(k) => &k.tools,
             #[cfg(not(target_os = "macos"))]
@@ -335,6 +386,11 @@ impl SessionKernel {
         match self {
             #[cfg(unix)]
             Self::Unix(k) => {
+                k.cells += 1;
+                k.cells
+            }
+            #[cfg(windows)]
+            Self::WindowsTcp(k) => {
                 k.cells += 1;
                 k.cells
             }
@@ -352,30 +408,37 @@ impl SessionKernel {
     }
 
     fn clear_raw(&self) {
-        #[cfg(unix)]
-        {
-            #[allow(irrefutable_let_patterns)]
-            if let Self::Unix(k) = self {
-                if let Ok(mut raw) = k.raw.lock() {
-                    raw.clear();
-                }
+        let raw = match self {
+            #[cfg(unix)]
+            Self::Unix(k) => Some(&k.raw),
+            #[cfg(windows)]
+            Self::WindowsTcp(k) => Some(&k.raw),
+            #[cfg(not(target_os = "macos"))]
+            Self::Embedded(_) | Self::EmbeddedProcess(_) => None,
+        };
+        if let Some(raw) = raw {
+            if let Ok(mut bytes) = raw.lock() {
+                bytes.clear();
             }
         }
     }
 
     async fn take_raw_text(&self) -> String {
-        #[cfg(unix)]
-        {
-            #[allow(irrefutable_let_patterns)]
-            if let Self::Unix(k) = self {
-                // Let the reader catch up with what the processes wrote last.
-                tokio::time::sleep(Duration::from_millis(30)).await;
-                return k
-                    .raw
-                    .lock()
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .unwrap_or_default();
-            }
+        let raw = match self {
+            #[cfg(unix)]
+            Self::Unix(k) => Some(&k.raw),
+            #[cfg(windows)]
+            Self::WindowsTcp(k) => Some(&k.raw),
+            #[cfg(not(target_os = "macos"))]
+            Self::Embedded(_) | Self::EmbeddedProcess(_) => None,
+        };
+        if let Some(raw) = raw {
+            // Let the reader catch up with what the processes wrote last.
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            return raw
+                .lock()
+                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+                .unwrap_or_default();
         }
         String::new()
     }
@@ -385,6 +448,9 @@ static KERNELS: LazyLock<Mutex<HashMap<String, SessionKernel>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 #[cfg(unix)]
 static GROUPS: LazyLock<StdMutex<HashSet<i32>>> = LazyLock::new(|| StdMutex::new(HashSet::new()));
+#[cfg(windows)]
+static WIN_JOBS: LazyLock<StdMutex<Vec<Weak<JobObject>>>> =
+    LazyLock::new(|| StdMutex::new(Vec::new()));
 
 #[cfg(unix)]
 fn kill_group(pgid: i32) {
@@ -414,12 +480,27 @@ impl Drop for UnixKernel {
     }
 }
 
+#[cfg(windows)]
+impl Drop for TcpPythonKernel {
+    fn drop(&mut self) {
+        self.job.terminate();
+    }
+}
+
 /// Stop every kernel this process started. Called when the process exits.
 pub fn kill_all_kernels() {
     #[cfg(unix)]
     if let Ok(groups) = GROUPS.lock() {
         for pgid in groups.iter() {
             kill_group(*pgid);
+        }
+    }
+    #[cfg(windows)]
+    if let Ok(mut jobs) = WIN_JOBS.lock() {
+        for weak in jobs.drain(..) {
+            if let Some(job) = weak.upgrade() {
+                job.terminate();
+            }
         }
     }
 }
@@ -436,6 +517,12 @@ async fn discard_and_reap(kernel: SessionKernel) {
         #[cfg(unix)]
         SessionKernel::Unix(mut k) => {
             release_group(k.pgid);
+            let _ = k.child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(2), k.child.wait()).await;
+        }
+        #[cfg(windows)]
+        SessionKernel::WindowsTcp(mut k) => {
+            k.job.terminate();
             let _ = k.child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), k.child.wait()).await;
         }
@@ -479,15 +566,16 @@ async fn spawn_embedded(
 /// Whether `execute_code` will use the embedded RustPython sandbox kernel for the given
 /// environment (or the current process environment when `env` is `None`).
 ///
-/// Always `true` on Windows; on Linux/BSD `true` when `HERMES_PYTHON_ENGINE=embedded|rustpython`
-/// or when no `VIRTUAL_ENV`/`CONDA_PREFIX`/`python3` interpreter is found; always `false` on macOS.
+/// Outside macOS, returns `true` when `HERMES_PYTHON_ENGINE=embedded|rustpython` or when no
+/// system Python (`VIRTUAL_ENV`/`CONDA_PREFIX`, `python3` on Unix, or `python.exe`/`python3.exe`
+/// on Windows) is found. Always `false` on macOS.
 pub(crate) fn uses_embedded_python(env: Option<&[(String, String)]>) -> bool {
-    #[cfg(not(unix))]
+    #[cfg(target_os = "macos")]
     {
         let _ = env;
-        true
+        false
     }
-    #[cfg(all(unix, not(target_os = "macos")))]
+    #[cfg(not(target_os = "macos"))]
     {
         match env {
             Some(env) => interpreter(env).is_none(),
@@ -497,19 +585,49 @@ pub(crate) fn uses_embedded_python(env: Option<&[(String, String)]>) -> bool {
             }
         }
     }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = env;
-        false
+}
+
+fn is_windows_store_python_stub(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\microsoft\\windowsapps\\") || lower.contains("/microsoft/windowsapps/")
+}
+
+fn is_same_executable(candidate: &Path, host_exe: &Path) -> bool {
+    if candidate == host_exe {
+        return true;
+    }
+    match (candidate.canonical(), host_exe.canonical()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
-/// The interpreter: the active virtual environment's, else `python3` on the command PATH.
-#[cfg(unix)]
+fn is_runnable_system_python(candidate: &Path, host_exe: Option<&Path>) -> bool {
+    if !candidate.is_file() || is_windows_store_python_stub(candidate) {
+        return false;
+    }
+    if host_exe.is_some_and(|host| is_same_executable(candidate, host)) {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(candidate) {
+            if meta.permissions().mode() & 0o111 == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// The system Python interpreter: the active virtual environment's, else `python3` (Unix) or
+/// `python.exe`/`python3.exe` (Windows) on `PATH`. Returns `None` when `HERMES_PYTHON_ENGINE`
+/// forces embedded RustPython or when no runnable system Python exists.
 fn interpreter(env: &[(String, String)]) -> Option<PathBuf> {
     let var = |name: &str| {
         env.iter()
-            .find(|(key, _)| key == name)
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
     };
     #[cfg(not(target_os = "macos"))]
@@ -522,18 +640,226 @@ fn interpreter(env: &[(String, String)]) -> Option<PathBuf> {
             return None;
         }
     }
+    let host_exe = std::env::current_exe().ok();
+    let venv_rel_candidates: &[&str] = if cfg!(windows) {
+        &["Scripts\\python.exe", "python.exe"]
+    } else {
+        &["bin/python", "bin/python3"]
+    };
     for name in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
         if let Some(prefix) = var(name) {
-            let candidate = Path::new(&prefix).join("bin/python");
-            if candidate.is_file() {
+            let root = Path::new(&prefix);
+            for rel in venv_rel_candidates {
+                let candidate = root.join(rel);
+                if is_runnable_system_python(&candidate, host_exe.as_deref()) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    let path_names: &[&str] = if cfg!(windows) {
+        &["python.exe", "python3.exe"]
+    } else {
+        &["python3"]
+    };
+    let path_var = var("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() {
+            continue;
+        }
+        for name in path_names {
+            let candidate = dir.join(name);
+            if is_runnable_system_python(&candidate, host_exe.as_deref()) {
                 return Some(candidate);
             }
         }
     }
-    var("PATH")?
-        .split(':')
-        .map(|dir| Path::new(dir).join("python3"))
-        .find(|candidate| candidate.is_file())
+    None
+}
+
+#[cfg(any(windows, test))]
+fn random_hex_token() -> Result<String, String> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut raw = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut raw)
+        .map_err(|_| "failed generating kernel auth token".to_owned())?;
+    let mut hex = String::with_capacity(raw.len() * 2);
+    for b in raw {
+        hex.push_str(&format!("{b:02x}"));
+    }
+    Ok(hex)
+}
+
+#[cfg(any(windows, test))]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+#[cfg(any(windows, test))]
+async fn spawn_tcp_python(
+    python: &Path,
+    tools: &[&'static str],
+    directory: &Path,
+    env: Vec<(String, String)>,
+) -> Result<TcpPythonKernel, String> {
+    let error = |e: std::io::Error| e.to_string();
+    let token = random_hex_token()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await.map_err(error)?;
+    let port = listener.local_addr().map_err(error)?.port();
+
+    #[cfg(windows)]
+    let job =
+        Arc::new(JobObject::create().map_err(|e| format!("Failed creating job object: {e}"))?);
+
+    let mut command = Command::new(python);
+    command
+        .arg("-u")
+        .arg("-c")
+        .arg(tcp_kernel_source(tools))
+        .env_clear()
+        .envs(env)
+        .env("PYTHONUNBUFFERED", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .env("PYTHONUTF8", "1")
+        .env("_HERMES_KERNEL_PORT", port.to_string())
+        .env("_HERMES_KERNEL_TOKEN", &token)
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+
+    let mut child = command.spawn().map_err(error)?;
+    #[cfg(windows)]
+    {
+        if let Some(raw_handle) = child.raw_handle() {
+            if let Err(err) = job.assign(raw_handle) {
+                let _ = child.start_kill();
+                return Err(format!(
+                    "Failed assigning Python kernel to Job Object: {err}"
+                ));
+            }
+        }
+        if let Some(pid) = child.id() {
+            if let Err(err) = resume_process_threads(pid) {
+                job.terminate();
+                let _ = child.start_kill();
+                return Err(format!("Failed resuming Python kernel process: {err}"));
+            }
+        }
+        if let Ok(mut jobs) = WIN_JOBS.lock() {
+            jobs.retain(|w| w.strong_count() > 0);
+            jobs.push(Arc::downgrade(&job));
+        }
+    }
+
+    let raw = Arc::new(StdMutex::new(Vec::new()));
+    if let Some(mut stdout) = child.stdout.take() {
+        let sink = Arc::clone(&raw);
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 8192];
+            while let Ok(count) = stdout.read(&mut buffer).await {
+                if count == 0 {
+                    break;
+                }
+                if let Ok(mut bytes) = sink.lock() {
+                    if bytes.len() < CAPTURE_LIMIT {
+                        let avail = CAPTURE_LIMIT - bytes.len();
+                        bytes.extend_from_slice(&buffer[..count.min(avail)]);
+                    }
+                }
+            }
+        });
+    }
+    if let Some(mut stderr) = child.stderr.take() {
+        let sink = Arc::clone(&raw);
+        tokio::spawn(async move {
+            let mut buffer = [0u8; 8192];
+            while let Ok(count) = stderr.read(&mut buffer).await {
+                if count == 0 {
+                    break;
+                }
+                if let Ok(mut bytes) = sink.lock() {
+                    if bytes.len() < CAPTURE_LIMIT {
+                        let avail = CAPTURE_LIMIT - bytes.len();
+                        bytes.extend_from_slice(&buffer[..count.min(avail)]);
+                    }
+                }
+            }
+        });
+    }
+
+    let handshake_deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let captured = raw
+                .lock()
+                .map(|b| String::from_utf8_lossy(&b).trim().to_owned())
+                .unwrap_or_default();
+            let detail = if captured.is_empty() {
+                format!("Python exited before handshake ({status})")
+            } else {
+                format!("Python exited before handshake ({status}): {captured}")
+            };
+            return Err(detail);
+        }
+        let now = Instant::now();
+        if now >= handshake_deadline {
+            #[cfg(windows)]
+            job.terminate();
+            let _ = child.start_kill();
+            return Err("Timed out waiting for Python kernel handshake".to_owned());
+        }
+        let slice =
+            Duration::from_millis(100).min(handshake_deadline.saturating_duration_since(now));
+        let Ok(accepted) = tokio::time::timeout(slice, listener.accept()).await else {
+            continue;
+        };
+        let (stream, _) = accepted.map_err(error)?;
+        let _ = stream.set_nodelay(true);
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut line = String::new();
+        let auth_slice = Duration::from_secs(2)
+            .min(handshake_deadline.saturating_duration_since(Instant::now()));
+        let Ok(Ok(n)) = tokio::time::timeout(auth_slice, reader.read_line(&mut line)).await else {
+            continue;
+        };
+        if n == 0 || line.len() > 4096 {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let authed = msg["type"].as_str() == Some("auth")
+            && msg["token"]
+                .as_str()
+                .is_some_and(|got| constant_time_eq(got.as_bytes(), token.as_bytes()));
+        if authed {
+            drop(listener);
+            return Ok(TcpPythonKernel {
+                child,
+                #[cfg(windows)]
+                job,
+                reader,
+                writer: write_half,
+                raw,
+                tools: tools.to_vec(),
+                cells: 0,
+            });
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1206,20 +1532,25 @@ async fn dispatch_sandbox_tool(
     }
 }
 
-/// Run one cell on a Unix subprocess kernel.
-#[cfg(unix)]
-async fn run_unix_cell(
-    kernel: &mut UnixKernel,
+/// Run one cell over a JSON-lines RPC stream (Unix fd-3 socketpair or Windows loopback TCP).
+#[allow(clippy::too_many_arguments)]
+async fn run_rpc_cell<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    allowed_tools: &[&'static str],
     code: &str,
     directory: &Path,
     cx: &mut ToolContext<'_, '_>,
     deadline: Instant,
     max_calls: usize,
     calls: &mut usize,
-) -> Cell {
+) -> Cell
+where
+    R: AsyncBufRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     let cell = json!({"type": "cell", "code": code, "cwd": directory.display().to_string()});
-    if kernel
-        .writer
+    if writer
         .write_all(format!("{cell}\n").as_bytes())
         .await
         .is_err()
@@ -1228,8 +1559,7 @@ async fn run_unix_cell(
     }
     loop {
         let mut line = String::new();
-        let read =
-            tokio::time::timeout_at(deadline.into(), kernel.reader.read_line(&mut line)).await;
+        let read = tokio::time::timeout_at(deadline.into(), reader.read_line(&mut line)).await;
         match read {
             Err(_) => return Cell::TimedOut,
             Ok(Err(_) | Ok(0)) => return Cell::Died,
@@ -1252,7 +1582,7 @@ async fn run_unix_cell(
                 let value = match dispatch_sandbox_tool(
                     &name,
                     &message["args"],
-                    &kernel.tools,
+                    allowed_tools,
                     directory,
                     cx,
                     deadline,
@@ -1265,8 +1595,7 @@ async fn run_unix_cell(
                     Err(()) => return Cell::TimedOut,
                 };
                 let reply = json!({"value": value});
-                if kernel
-                    .writer
+                if writer
                     .write_all(format!("{reply}\n").as_bytes())
                     .await
                     .is_err()
@@ -1532,7 +1861,31 @@ pub(crate) fn call<'a>(
                         }
                     }
                 }
-                #[cfg(not(unix))]
+                #[cfg(windows)]
+                {
+                    if let Some(python) = interpreter(&env) {
+                        match spawn_tcp_python(&python, &tools, &directory, env).await {
+                            Ok(k) => SessionKernel::WindowsTcp(Box::new(k)),
+                            Err(message) => {
+                                return json!({
+                                    "status": "error",
+                                    "error": format!("The Python kernel ({}) could not start: {message}. Set HERMES_PYTHON_ENGINE=embedded to use the built-in RustPython kernel.", python.display()),
+                                    "tool_calls_made": 0,
+                                    "duration_seconds": 0,
+                                });
+                            }
+                        }
+                    } else {
+                        let profile_dir = cx.options.profile.map(Path::to_path_buf);
+                        match spawn_embedded(&tools, &directory, env, profile_dir).await {
+                            Ok(k) => k,
+                            Err(message) => {
+                                return json!({"status": "error", "error": format!("The embedded Python kernel could not start: {message}"), "tool_calls_made": 0, "duration_seconds": 0});
+                            }
+                        }
+                    }
+                }
+                #[cfg(all(not(unix), not(windows)))]
                 {
                     let profile_dir = cx.options.profile.map(Path::to_path_buf);
                     match spawn_embedded(&tools, &directory, env, profile_dir).await {
@@ -1553,8 +1906,25 @@ pub(crate) fn call<'a>(
         let outcome = match &mut kernel {
             #[cfg(unix)]
             SessionKernel::Unix(k) => {
-                run_unix_cell(
-                    k,
+                run_rpc_cell(
+                    &mut k.reader,
+                    &mut k.writer,
+                    &k.tools,
+                    &code,
+                    &directory,
+                    cx,
+                    started + timeout,
+                    max_calls,
+                    &mut calls,
+                )
+                .await
+            }
+            #[cfg(windows)]
+            SessionKernel::WindowsTcp(k) => {
+                run_rpc_cell(
+                    &mut k.reader,
+                    &mut k.writer,
+                    &k.tools,
                     &code,
                     &directory,
                     cx,
@@ -2570,5 +2940,108 @@ mod tests {
             let env_no_path: Vec<(String, String)> = Vec::new();
             assert!(uses_embedded_python(Some(&env_no_path)));
         }
+
+        assert!(is_windows_store_python_stub(Path::new(
+            r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\python.exe"
+        )));
+        assert!(!is_windows_store_python_stub(Path::new(
+            r"C:\Python312\python.exe"
+        )));
+    }
+
+    #[tokio::test]
+    async fn tcp_python_kernel_authenticates_scrubs_token_persists_state_and_bridges_tools() {
+        let current_env: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("HERMES_PYTHON_ENGINE"))
+            .collect();
+        let Some(python) = interpreter(&current_env) else {
+            // Host has no system Python installed; skip live CPython TCP kernel check.
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonical().unwrap();
+        std::fs::write(ws.join("note.txt"), "Привет из Windows TCP kernel!\n").unwrap();
+
+        let mut kernel = spawn_tcp_python(&python, &["read_file"], &ws, current_env)
+            .await
+            .expect("TCP Python kernel should start and authenticate");
+
+        let skills = SkillCatalog::default();
+        let policy = ToolPolicy::default();
+        let intent_ack = IntentAckContinuation::default();
+        let route = ModelRoute {
+            provider: Provider::OpenAi(
+                OpenAiProvider::new("http://127.0.0.1:1/v1", "test-key", Duration::from_secs(5))
+                    .unwrap(),
+            ),
+            provider_name: "openai",
+            model: "test-model".into(),
+        };
+        let options = test_turn_options(&ws, &policy, &intent_ack, Some(5));
+        let mut files = FileWorkspace::new(&ws, None);
+        let mut memory_turn = MemoryTurn::default();
+        let mut todo = TodoStore::default();
+        let mut approve = |_: ApprovalRequest| -> BoxFuture<'_, ApprovalDecision> {
+            Box::pin(async { ApprovalDecision::Approved })
+        };
+        let mut cx = ToolContext {
+            options: &options,
+            skills: &skills,
+            files: &mut files,
+            memory_turn: &mut memory_turn,
+            todo: &mut todo,
+            approve: &mut approve,
+            route: &route,
+            fallbacks: &[],
+            tool_output: None,
+        };
+
+        let mut calls = 0usize;
+        let cell1 = run_rpc_cell(
+            &mut kernel.reader,
+            &mut kernel.writer,
+            &kernel.tools,
+            "import os\nassert '_HERMES_KERNEL_TOKEN' not in os.environ\nassert '_HERMES_KERNEL_PORT' not in os.environ\nstate_val = 41\nprint('cell1-ok')",
+            &ws,
+            &mut cx,
+            Instant::now() + Duration::from_secs(10),
+            10,
+            &mut calls,
+        )
+        .await;
+        match cell1 {
+            Cell::Done(payload) => {
+                assert_eq!(payload["status"], "ok", "{payload:?}");
+                assert_eq!(payload["stdout"], "cell1-ok\n");
+            }
+            _ => panic!("expected Cell::Done for cell 1"),
+        }
+
+        let cell2 = run_rpc_cell(
+            &mut kernel.reader,
+            &mut kernel.writer,
+            &kernel.tools,
+            "from hermes_tools import read_file\nres = read_file('note.txt')\nprint(state_val + 1, res['content'].strip())",
+            &ws,
+            &mut cx,
+            Instant::now() + Duration::from_secs(10),
+            10,
+            &mut calls,
+        )
+        .await;
+        match cell2 {
+            Cell::Done(payload) => {
+                assert_eq!(payload["status"], "ok", "{payload:?}");
+                let out = payload["stdout"].as_str().unwrap_or("");
+                assert!(out.contains("42"), "{out:?}");
+                assert!(out.contains("Привет из Windows TCP kernel!"), "{out:?}");
+                assert_eq!(calls, 1);
+            }
+            _ => panic!("expected Cell::Done for cell 2"),
+        }
+
+        let _ = kernel.child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), kernel.child.wait()).await;
     }
 }

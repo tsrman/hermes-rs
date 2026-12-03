@@ -1260,7 +1260,7 @@ mod shell {
 }
 
 #[cfg(target_os = "windows")]
-mod windows_shell {
+pub(crate) mod windows_shell {
     use std::ffi::c_void;
     use std::fs;
     use std::io;
@@ -1280,8 +1280,8 @@ mod windows_shell {
     use super::*;
 
     const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    const CREATE_SUSPENDED: u32 = 0x0000_0004;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    pub(crate) const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
     const THREAD_SUSPEND_RESUME: u32 = 0x0002;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
@@ -1370,7 +1370,7 @@ mod windows_shell {
 
     /// Resume the initial suspended thread(s) of a newly spawned child process after assigning it
     /// to its Job Object so no descendant can ever spawn outside the job.
-    fn resume_process_threads(pid: u32) -> io::Result<()> {
+    pub(crate) fn resume_process_threads(pid: u32) -> io::Result<()> {
         let invalid = (-1isize) as *mut c_void;
         // SAFETY: TH32CS_SNAPTHREAD enumerates threads system-wide; handle is closed below.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
@@ -1432,7 +1432,7 @@ mod windows_shell {
     /// Win32 Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`. Terminates the
     /// entire child process tree (shell + all descendants) on completion, timeout, cancellation,
     /// or parent crash.
-    struct JobObject {
+    pub(crate) struct JobObject {
         handle: *mut c_void,
     }
 
@@ -1442,7 +1442,7 @@ mod windows_shell {
     unsafe impl Sync for JobObject {}
 
     impl JobObject {
-        fn create() -> io::Result<Self> {
+        pub(crate) fn create() -> io::Result<Self> {
             // SAFETY: null security attributes and null name create an anonymous job object.
             let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
             if handle.is_null() {
@@ -1466,7 +1466,7 @@ mod windows_shell {
             Ok(job)
         }
 
-        fn assign(&self, process_handle: *mut c_void) -> io::Result<()> {
+        pub(crate) fn assign(&self, process_handle: *mut c_void) -> io::Result<()> {
             // SAFETY: `self.handle` is a valid job object and `process_handle` is a live child handle.
             let ok = unsafe { AssignProcessToJobObject(self.handle, process_handle) };
             if ok == 0 {
@@ -1475,7 +1475,7 @@ mod windows_shell {
             Ok(())
         }
 
-        fn terminate(&self) {
+        pub(crate) fn terminate(&self) {
             if !self.handle.is_null() {
                 // SAFETY: `self.handle` is an open job object owned exclusively by `self`.
                 unsafe {
