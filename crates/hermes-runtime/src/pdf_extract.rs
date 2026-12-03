@@ -6,7 +6,7 @@
 //! subsetted TrueType/Type0 CID fonts, shifted glyph encodings, or Cyrillic/Unicode mappings
 //! extract cleanly without third-party dependencies.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
@@ -1464,17 +1464,42 @@ fn decode_ascii85(input: &[u8], limit: usize) -> Option<Vec<u8>> {
 
 // ── ToUnicode CMap Parser & Font Decoder ───────────────────────────────────────────────────────
 
+#[derive(Clone, Debug)]
+struct BfRangeSegment {
+    start: u32,
+    end: u32,
+    base_start: u32,
+    order: u32,
+    dst_start: Rc<[u8]>,
+}
+
+struct RawBfRange {
+    start: u32,
+    end: u32,
+    order: u32,
+    dst_start: Rc<[u8]>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ToUnicodeCMap {
     /// Allowed code byte lengths from `begincodespacerange` (or inferred from entries), sorted descending.
     code_lengths: Vec<usize>,
-    /// Mapping `(code_byte_len, code_value) -> decoded Unicode string`.
-    map: HashMap<(usize, u32), String>,
+    /// Explicit discrete mappings `(code_byte_len, code_value) -> (order, decoded Unicode string)`.
+    map: HashMap<(usize, u32), (u32, String)>,
+    /// Compact non-overlapping linear `bfrange` segments per `code_byte_len`, sorted by `start`.
+    ranges: HashMap<usize, Vec<BfRangeSegment>>,
 }
 
 impl ToUnicodeCMap {
     fn is_empty(&self) -> bool {
-        self.map.is_empty()
+        self.map.is_empty() && self.ranges.is_empty()
+    }
+
+    fn lookup_range(&self, byte_len: usize, code: u32) -> Option<&BfRangeSegment> {
+        let segs = self.ranges.get(&byte_len)?;
+        let idx = segs.partition_point(|seg| seg.start <= code);
+        let seg = segs.get(idx.checked_sub(1)?)?;
+        (code <= seg.end).then_some(seg)
     }
 
     fn decode(&self, raw: &[u8]) -> String {
@@ -1487,11 +1512,32 @@ impl ToUnicodeCMap {
                     continue;
                 }
                 let code = bytes_to_u32(&raw[i..i + len]);
-                if let Some(s) = self.map.get(&(len, code)) {
-                    out.push_str(s);
-                    i += len;
-                    matched = true;
-                    break;
+                let map_hit = self.map.get(&(len, code));
+                let range_hit = self.lookup_range(len, code);
+                match (map_hit, range_hit) {
+                    (Some((mo, s)), Some(seg)) => {
+                        if *mo >= seg.order {
+                            out.push_str(s);
+                        } else {
+                            push_bfrange_offset(&mut out, &seg.dst_start, code - seg.base_start);
+                        }
+                        i += len;
+                        matched = true;
+                        break;
+                    }
+                    (Some((_, s)), None) => {
+                        out.push_str(s);
+                        i += len;
+                        matched = true;
+                        break;
+                    }
+                    (None, Some(seg)) => {
+                        push_bfrange_offset(&mut out, &seg.dst_start, code - seg.base_start);
+                        i += len;
+                        matched = true;
+                        break;
+                    }
+                    (None, None) => {}
                 }
             }
             if !matched {
@@ -1513,6 +1559,85 @@ impl ToUnicodeCMap {
         }
         out
     }
+}
+
+/// Flatten potentially overlapping `bfrange` entries for a single code width into sorted,
+/// non-overlapping segments preserving CMap last-definition-wins precedence in O(K log K) time.
+fn build_disjoint_bfranges(raw_ranges: &[RawBfRange]) -> Vec<BfRangeSegment> {
+    if raw_ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut coords: Vec<u64> = Vec::with_capacity(raw_ranges.len() * 2);
+    let mut starts: Vec<usize> = (0..raw_ranges.len()).collect();
+    for r in raw_ranges {
+        coords.push(u64::from(r.start));
+        coords.push(u64::from(r.end) + 1);
+    }
+    coords.sort_unstable();
+    coords.dedup();
+    starts.sort_unstable_by_key(|&idx| raw_ranges[idx].start);
+
+    let mut active: BinaryHeap<(u32, usize)> = BinaryHeap::new();
+    let mut out: Vec<BfRangeSegment> = Vec::with_capacity(raw_ranges.len());
+    let mut start_ptr = 0usize;
+
+    for pair in coords.windows(2) {
+        let c0 = pair[0];
+        let c1 = pair[1];
+        while start_ptr < starts.len() && u64::from(raw_ranges[starts[start_ptr]].start) == c0 {
+            let idx = starts[start_ptr];
+            active.push((raw_ranges[idx].order, idx));
+            start_ptr += 1;
+        }
+        while let Some(&(_, idx)) = active.peek() {
+            if u64::from(raw_ranges[idx].end) < c0 {
+                active.pop();
+            } else {
+                break;
+            }
+        }
+        if let Some(&(_, winner_idx)) = active.peek() {
+            let winner = &raw_ranges[winner_idx];
+            let seg_start = c0 as u32;
+            let seg_end = (c1 - 1) as u32;
+            if let Some(prev) = out.last_mut() {
+                if prev.order == winner.order && u64::from(prev.end) + 1 == c0 {
+                    prev.end = seg_end;
+                    continue;
+                }
+            }
+            out.push(BfRangeSegment {
+                start: seg_start,
+                end: seg_end,
+                base_start: winner.start,
+                order: winner.order,
+                dst_start: Rc::clone(&winner.dst_start),
+            });
+        }
+    }
+    out
+}
+
+fn push_bfrange_offset(out: &mut String, dst_start: &[u8], offset: u32) {
+    if dst_start.is_empty() {
+        return;
+    }
+    if dst_start.len() == 1 {
+        out.push(char::from(dst_start[0].wrapping_add(offset as u8)));
+        return;
+    }
+    if dst_start.len() == 2 {
+        let unit = u16::from_be_bytes([dst_start[0], dst_start[1]]).wrapping_add(offset as u16);
+        out.push(char::from_u32(u32::from(unit)).unwrap_or(char::REPLACEMENT_CHARACTER));
+        return;
+    }
+    let mut buf = dst_start.to_vec();
+    let last = buf.len() - 2;
+    let val = u16::from_be_bytes([buf[last], buf[last + 1]]).wrapping_add(offset as u16);
+    let [hi, lo] = val.to_be_bytes();
+    buf[last] = hi;
+    buf[last + 1] = lo;
+    out.push_str(&clamp_cmap_value(utf16be_bytes_to_string(&buf)));
 }
 
 fn bytes_to_u32(bytes: &[u8]) -> u32 {
@@ -1621,7 +1746,9 @@ fn clamp_cmap_value(decoded: String) -> String {
 fn parse_tounicode_cmap(data: &[u8], budget: &mut PdfBudget) -> ToUnicodeCMap {
     let tokens = tokenize_cmap(data);
     let mut lengths_set: HashSet<usize> = HashSet::new();
-    let mut map: HashMap<(usize, u32), String> = HashMap::new();
+    let mut map: HashMap<(usize, u32), (u32, String)> = HashMap::new();
+    let mut raw_ranges: HashMap<usize, Vec<RawBfRange>> = HashMap::new();
+    let mut next_order = 0u32;
 
     let mut i = 0usize;
     'outer: while i < tokens.len() {
@@ -1667,10 +1794,14 @@ fn parse_tounicode_cmap(data: &[u8], budget: &mut PdfBudget) -> ToUnicodeCMap {
                             let dst_slice = &dst[..dst.len().min(MAX_CMAP_VALUE_BYTES * 2)];
                             let decoded = clamp_cmap_value(utf16be_bytes_to_string(dst_slice));
                             if !decoded.is_empty() {
+                                if next_order.is_multiple_of(4096) && !budget.check_deadline() {
+                                    break 'outer;
+                                }
                                 if !budget.charge_cmap_entry() {
                                     break 'outer;
                                 }
-                                map.insert((src.len(), code), decoded);
+                                map.insert((src.len(), code), (next_order, decoded));
+                                next_order = next_order.saturating_add(1);
                             }
                         }
                         i += 2;
@@ -1707,20 +1838,19 @@ fn parse_tounicode_cmap(data: &[u8], budget: &mut PdfBudget) -> ToUnicodeCMap {
                                 && !dst_start.is_empty()
                                 && dst_start.len() <= MAX_CMAP_VALUE_BYTES * 2
                             {
-                                let mut cur = dst_start.clone();
-                                for (step, code) in (start..=end).enumerate() {
-                                    if step.is_multiple_of(4096) && !budget.check_deadline() {
-                                        break 'outer;
-                                    }
-                                    if !budget.charge_cmap_entry() {
-                                        break 'outer;
-                                    }
-                                    let decoded = clamp_cmap_value(utf16be_bytes_to_string(&cur));
-                                    if !decoded.is_empty() {
-                                        map.insert((byte_len, code), decoded);
-                                    }
-                                    increment_utf16be_tail(&mut cur);
+                                if next_order.is_multiple_of(4096) && !budget.check_deadline() {
+                                    break 'outer;
                                 }
+                                if !budget.charge_cmap_entry() {
+                                    break 'outer;
+                                }
+                                raw_ranges.entry(byte_len).or_default().push(RawBfRange {
+                                    start,
+                                    end,
+                                    order: next_order,
+                                    dst_start: Rc::from(dst_start.as_slice()),
+                                });
+                                next_order = next_order.saturating_add(1);
                             }
                             i += 1;
                         }
@@ -1741,10 +1871,16 @@ fn parse_tounicode_cmap(data: &[u8], budget: &mut PdfBudget) -> ToUnicodeCMap {
                                                 utf16be_bytes_to_string(dst_slice),
                                             );
                                             if !decoded.is_empty() {
+                                                if next_order.is_multiple_of(4096)
+                                                    && !budget.check_deadline()
+                                                {
+                                                    break 'outer;
+                                                }
                                                 if !budget.charge_cmap_entry() {
                                                     break 'outer;
                                                 }
-                                                map.insert((byte_len, code), decoded);
+                                                map.insert((byte_len, code), (next_order, decoded));
+                                                next_order = next_order.saturating_add(1);
                                             }
                                             code = code.saturating_add(1);
                                         }
@@ -1768,24 +1904,22 @@ fn parse_tounicode_cmap(data: &[u8], budget: &mut PdfBudget) -> ToUnicodeCMap {
         }
     }
 
+    let ranges: HashMap<usize, Vec<BfRangeSegment>> = raw_ranges
+        .into_iter()
+        .map(|(byte_len, raw)| (byte_len, build_disjoint_bfranges(&raw)))
+        .filter(|(_, segs)| !segs.is_empty())
+        .collect();
+
     let mut code_lengths: Vec<usize> = lengths_set.into_iter().collect();
     // Try longer codes before shorter codes when decoding mixed-width CMaps.
     code_lengths.sort_unstable_by(|a, b| b.cmp(a));
     if code_lengths.is_empty() {
         code_lengths.push(1);
     }
-    ToUnicodeCMap { code_lengths, map }
-}
-
-fn increment_utf16be_tail(bytes: &mut [u8]) {
-    if bytes.len() >= 2 {
-        let last = bytes.len() - 2;
-        let val = u16::from_be_bytes([bytes[last], bytes[last + 1]]).wrapping_add(1);
-        let [hi, lo] = val.to_be_bytes();
-        bytes[last] = hi;
-        bytes[last + 1] = lo;
-    } else if let Some(b) = bytes.last_mut() {
-        *b = b.wrapping_add(1);
+    ToUnicodeCMap {
+        code_lengths,
+        map,
+        ranges,
     }
 }
 
@@ -2700,8 +2834,9 @@ end
     }
 
     #[test]
-    fn caps_tounicode_cmap_bfrange_bomb() {
-        // 400 bfrange entries spanning 65,536 codes each (~26M entries uncapped).
+    fn handles_wide_tounicode_cmap_bfrange_without_expansion_blowup() {
+        // 400 bfrange entries spanning 65,536 codes each (~26M logical codes).
+        // Compact range storage keeps memory O(ranges) without truncating multi-font CJK CMaps.
         let mut cmap = String::from(
             "1 begincodespacerange\n<00000000> <FFFFFFFF>\nendcodespacerange\n400 beginbfrange\n",
         );
@@ -2710,7 +2845,8 @@ end
         }
         cmap.push_str("endbfrange\n");
         let cmap_z = zlib_store(cmap.as_bytes());
-        let content = b"BT /F1 12 Tf <00000000> Tj ET\n";
+        // Decode codes from both the first range (0x0000_0000 -> 'A') and last range (0x018F_0001 -> 'B').
+        let content = b"BT /F1 12 Tf <00000000018F0001> Tj ET\n";
 
         let pdf = build_pdf(
             &[
@@ -2733,13 +2869,57 @@ end
 
         let started = Instant::now();
         let res = extract_pdf_pure_rust_full(&pdf);
-        assert!(res.truncated, "expected CMap budget to trigger truncation");
         assert!(
-            started.elapsed().as_secs() < 5,
-            "CMap bomb took too long: {:?}",
+            !res.truncated,
+            "compact bfrange storage should handle 400 wide ranges without truncating"
+        );
+        assert!(
+            started.elapsed().as_secs() < 2,
+            "wide bfrange CMap took too long: {:?}",
             started.elapsed()
         );
-        assert_eq!(res.pages, vec!["A"]);
+        assert_eq!(res.pages, vec!["AB"]);
+    }
+
+    #[test]
+    fn bfrange_preserves_overlap_precedence_and_enforces_entry_budget() {
+        // Test overlapping bfrange + bfchar last-definition-wins precedence and multi-unit UTF-16BE tail increment.
+        let cmap_data = br#"
+1 begincodespacerange
+<0000> <FFFF>
+endcodespacerange
+1 beginbfrange
+<0001> <0006> <0041>
+endbfrange
+1 beginbfchar
+<0003> <0058>
+endbfchar
+1 beginbfrange
+<0004> <0005> <0061>
+endbfrange
+1 beginbfrange
+<0010> <0011> <00460069>
+endbfrange
+"#;
+        let mut budget = PdfBudget::new();
+        let cmap = parse_tounicode_cmap(cmap_data, &mut budget);
+        assert!(!budget.truncated);
+        // 0001='A', 0002='B', 0003='X' (bfchar override), 0004='a', 0005='b' (later bfrange override),
+        // 0006='F' (first bfrange resumes at offset 5), 0010="Fi", 0011="Fj".
+        let raw = [
+            0x00, 0x01, 0x00, 0x02, 0x00, 0x03, 0x00, 0x04, 0x00, 0x05, 0x00, 0x06, 0x00, 0x10,
+            0x00, 0x11,
+        ];
+        assert_eq!(cmap.decode(&raw), "ABXabFFiFj");
+
+        // Verify entry budget still caps pathological CMap entry counts and marks truncation.
+        let mut tight_budget = PdfBudget::new();
+        tight_budget.cmap_entries = MAX_TOTAL_CMAP_ENTRIES - 2;
+        let capped = parse_tounicode_cmap(cmap_data, &mut tight_budget);
+        assert!(tight_budget.truncated);
+        assert_eq!(capped.decode(&[0x00, 0x01, 0x00, 0x03]), "AX");
+        // Third entry (<0004> <0005> <0061>) was dropped after budget exhaustion, so 0004 stays 'D' from first range.
+        assert_eq!(capped.decode(&[0x00, 0x04]), "D");
     }
 
     #[test]
