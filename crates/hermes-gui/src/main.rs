@@ -29,6 +29,7 @@ use gpui::{
 };
 use hermes_runtime::config::profile_home;
 use hermes_runtime::local_owner::ApprovalScope;
+use hermes_runtime::paths::{simplify, PathExt};
 
 use crate::editor::TextBuffer;
 use crate::feed_render::{
@@ -601,7 +602,7 @@ impl HermesAppView {
     }
 
     fn set_workspace_root(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        let canonical = dir.canonicalize().unwrap_or(dir);
+        let canonical = dir.canonical().unwrap_or_else(|_| simplify(dir));
         self.workspace_root = canonical.clone();
         self.workspace_prefs
             .record_and_save(&self.state.active_profile, &canonical);

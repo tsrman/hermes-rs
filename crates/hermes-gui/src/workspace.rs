@@ -4,6 +4,7 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+use hermes_runtime::paths::{simplify, PathExt};
 use hermes_runtime::redact::is_secret_file_arg;
 use serde::{Deserialize, Serialize};
 
@@ -19,27 +20,45 @@ pub struct WorkspacePrefs {
     pub recent: Vec<String>,
 }
 
+fn clean_saved_path(raw: String) -> String {
+    simplify(PathBuf::from(raw)).display().to_string()
+}
+
 impl WorkspacePrefs {
     pub fn load(profile: &Path) -> Self {
         let path = profile.join(GUI_STATE_FILE);
-        fs::read_to_string(&path)
+        let mut prefs: Self = fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        prefs.current = prefs.current.map(clean_saved_path);
+        let mut deduped = Vec::with_capacity(prefs.recent.len());
+        for entry in prefs.recent {
+            let cleaned = clean_saved_path(entry);
+            if !deduped.contains(&cleaned) {
+                deduped.push(cleaned);
+            }
+        }
+        prefs.recent = deduped;
+        prefs
     }
 
     pub fn resolve_initial(&self) -> PathBuf {
         if let Some(ref saved) = self.current {
-            let p = PathBuf::from(saved);
+            let p = simplify(PathBuf::from(saved));
             if p.is_dir() {
                 return p;
             }
         }
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        std::env::current_dir()
+            .map(simplify)
+            .unwrap_or_else(|_| PathBuf::from("."))
     }
 
     pub fn record_and_save(&mut self, profile: &Path, dir: &Path) {
-        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let canonical = dir
+            .canonical()
+            .unwrap_or_else(|_| simplify(dir.to_path_buf()));
         let text = canonical.display().to_string();
         self.current = Some(text.clone());
         self.recent.retain(|item| item != &text);
@@ -79,7 +98,7 @@ pub fn resolve_workspace_dir(raw: &str, current: &Path) -> Result<PathBuf, Strin
         current.join(expanded)
     };
     let canonical = candidate
-        .canonicalize()
+        .canonical()
         .map_err(|_| format!("Directory not found: {trimmed}"))?;
     if !canonical.is_dir() {
         return Err(format!("Not a directory: {}", canonical.display()));
@@ -96,10 +115,10 @@ pub fn attach_path_to_workspace(
     workspace_root: &Path,
 ) -> Result<AttachedFile, String> {
     let canon_root = workspace_root
-        .canonicalize()
+        .canonical()
         .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let canon_src = source
-        .canonicalize()
+        .canonical()
         .map_err(|_| format!("File not found: {}", source.display()))?;
     if !canon_src.is_file() {
         return Err(format!(
@@ -188,7 +207,7 @@ pub fn attach_bytes_to_workspace(
         ));
     }
     let canon_root = workspace_root
-        .canonicalize()
+        .canonical()
         .map_err(|e| format!("Invalid workspace directory: {e}"))?;
     let attach_dir = canon_root.join(ATTACHMENTS_DIR);
     fs::create_dir_all(&attach_dir)
@@ -428,7 +447,36 @@ mod tests {
         let mut prefs = WorkspacePrefs::load(&profile);
         prefs.record_and_save(&profile, &work);
         let reloaded = WorkspacePrefs::load(&profile);
-        assert_eq!(reloaded.resolve_initial(), work.canonicalize().unwrap());
+        assert_eq!(reloaded.resolve_initial(), work.canonical().unwrap());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workspace_prefs_load_strips_windows_verbatim_prefix_and_deduplicates() {
+        let base = std::env::temp_dir().join(format!("hsr_gui_ws_verbatim_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join(GUI_STATE_FILE),
+            serde_json::json!({
+                "current": r"\\?\C:\Temp\Перевод",
+                "recent": [
+                    r"\\?\C:\Temp\Перевод",
+                    r"C:\Temp\Перевод",
+                    r"\\?\UNC\server\share\proj"
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let prefs = WorkspacePrefs::load(&base);
+        assert_eq!(prefs.current.as_deref(), Some(r"C:\Temp\Перевод"));
+        assert_eq!(
+            prefs.recent,
+            vec![r"C:\Temp\Перевод", r"\\server\share\proj"]
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
