@@ -685,16 +685,18 @@ impl CompactedHistory {
         if !is_summary(summary) {
             return None;
         }
+        let redacted = crate::redact::redact_derived_text(summary);
         Some(Self {
             range,
-            summary: format!("{SUMMARY_PREFIX}\nUse this handoff as historical context. Follow the latest user request.\n\n{summary}"),
+            summary: format!("{SUMMARY_PREFIX}\nUse this handoff as historical context. Follow the latest user request.\n\n{redacted}"),
             placement,
         })
     }
 
     pub(crate) fn with_verbatim_section(mut self, section: &str) -> Self {
         if !section.is_empty() {
-            self.summary.push_str(section);
+            let redacted = crate::redact::redact_derived_text(section);
+            self.summary.push_str(&redacted);
         }
         self
     }
@@ -962,8 +964,13 @@ pub(crate) fn build_verbatim_user_section(middle: &[Value], exclude_idx: Option<
 
         for raw in candidates {
             let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
-            let text = normalized.trim();
-            if is_synthetic_verbatim_text(text) || seen.contains(text) {
+            let trimmed = normalized.trim();
+            if is_synthetic_verbatim_text(trimmed) {
+                continue;
+            }
+            let redacted = crate::redact::redact_derived_text(trimmed);
+            let text = redacted.trim();
+            if text.is_empty() || seen.contains(text) {
                 continue;
             }
             let remaining = VERBATIM_USER_MESSAGES_BUDGET_CHARS.saturating_sub(used);
@@ -1272,5 +1279,46 @@ mod summary_tests {
         let user_prompt = summary_req["messages"][1]["content"].as_str().unwrap();
         assert!(!user_prompt.contains(&huge_b64[..128]));
         assert!(user_prompt.contains(INLINE_IMAGE_PLACEHOLDER));
+    }
+
+    #[test]
+    fn compaction_summary_and_verbatim_quotes_strictly_redact_secrets() {
+        let openai_key = "sk-proj-TestSecretKeyValue0123456789abcdef";
+        let ghp_token = "ghp_0123456789abcdef0123456789abcdefABCD";
+        let url_secret = "s3cretDbPass99";
+        let query_token = "tok_live_99887766554433221100";
+
+        let middle = vec![
+            json!({
+                "role": "user",
+                "content": format!(
+                    "Use key {openai_key} and connect to https://alice:{url_secret}@db.example.com/api?api_key={query_token}"
+                )
+            }),
+            json!({"role": "assistant", "content": "Stored."}),
+        ];
+
+        let raw_summary = format!(
+            "{}\n\nNote: token was {ghp_token} and {openai_key}",
+            headed("Summary body.", MIN_SUMMARY_SECTIONS)
+        );
+        let verbatim = build_verbatim_user_section(&middle, None);
+        let compacted = CompactedHistory::new(
+            0..2,
+            &raw_summary,
+            PersistedSummaryPlacement::Standalone { role: "assistant" },
+        )
+        .unwrap()
+        .with_verbatim_section(&verbatim);
+
+        for secret in [openai_key, ghp_token, url_secret, query_token] {
+            assert!(
+                !compacted.summary.contains(secret),
+                "compaction summary leaked secret `{secret}`:\n{}",
+                compacted.summary
+            );
+        }
+        assert!(compacted.summary.contains(VERBATIM_USER_MESSAGES_HEADING));
+        assert!(compacted.summary.contains("db.example.com"));
     }
 }

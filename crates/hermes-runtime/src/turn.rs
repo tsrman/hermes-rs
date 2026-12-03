@@ -1625,6 +1625,10 @@ async fn squeeze_turn(
         .then(|| query_index - range.start);
     let verbatim = build_verbatim_user_section(&sent[range.clone()], exclude_active);
     let active_request_suffix = if range.contains(&query_index) {
+        // Keep the active turn's request unredacted here: when squeeze_turn compacts
+        // query_index out of the tail, this suffix is the only copy of the current user
+        // request the model sees for the remainder of the turn (matching Python keeping
+        // the latest user message pinned in the tail).
         sent[query_index]["content"]
             .as_str()
             .map(|query| format!("\n\n[ACTIVE REQUEST, VERBATIM]\n{query}"))
