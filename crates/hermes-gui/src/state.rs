@@ -248,8 +248,10 @@ impl GuiState {
 
     pub fn set_workspace_path_text(&mut self, path: &Path) {
         self.workspace_path_input.clear();
-        self.workspace_path_input
-            .insert_str(&path.display().to_string());
+        let display = hermes_runtime::paths::simplify(path.to_path_buf())
+            .display()
+            .to_string();
+        self.workspace_path_input.insert_str(&display);
     }
 
     pub fn add_attachment(&mut self, att: AttachedFile) -> bool {
