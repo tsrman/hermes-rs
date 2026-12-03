@@ -833,10 +833,12 @@ async fn spawn_tcp_python(
         let mut line = String::new();
         let auth_slice = Duration::from_secs(2)
             .min(handshake_deadline.saturating_duration_since(Instant::now()));
-        let Ok(Ok(n)) = tokio::time::timeout(auth_slice, reader.read_line(&mut line)).await else {
+        let Ok(Ok(n)) =
+            tokio::time::timeout(auth_slice, (&mut reader).take(4097).read_line(&mut line)).await
+        else {
             continue;
         };
-        if n == 0 || line.len() > 4096 {
+        if n == 0 || line.len() > 4096 || !line.ends_with('\n') {
             continue;
         }
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
