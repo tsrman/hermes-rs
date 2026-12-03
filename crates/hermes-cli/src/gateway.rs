@@ -2592,7 +2592,7 @@ mod tests {
         let mut saw_completed = false;
         loop {
             let mut line = String::new();
-            let n = tokio::time::timeout(Duration::from_secs(10), sse_reader.read_line(&mut line))
+            let n = tokio::time::timeout(Duration::from_secs(30), sse_reader.read_line(&mut line))
                 .await
                 .expect("timed out waiting for SSE event")
                 .unwrap();

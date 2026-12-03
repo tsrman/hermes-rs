@@ -1625,9 +1625,10 @@ async fn squeeze_turn(
         .then(|| query_index - range.start);
     let verbatim = build_verbatim_user_section(&sent[range.clone()], exclude_active);
     let active_request_suffix = if range.contains(&query_index) {
-        sent[query_index]["content"]
-            .as_str()
-            .map(|query| format!("\n\n[ACTIVE REQUEST, VERBATIM]\n{query}"))
+        sent[query_index]["content"].as_str().map(|query| {
+            let redacted = crate::redact::redact_derived_text(query);
+            format!("\n\n[ACTIVE REQUEST, VERBATIM]\n{redacted}")
+        })
     } else {
         None
     };
