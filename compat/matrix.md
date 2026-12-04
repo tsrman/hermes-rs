@@ -22,7 +22,7 @@ P0 относится к первому CLI-релизу, P3 — к заключ
 | P3 | Существующие TUI и Desktop, ACP, dashboard и API server | `ui-tui/`, `apps/desktop/`, `apps/shared/`, `acp_adapter/`, `web/` | Сквозные сценарии каждого заявленного клиента | API server (`hsr gateway run`, `platforms.api_server` HTTP/SSE Runs API: `/health`, `/v1/runs`, `/events`, `/stop`, `/clarify`) реализован и проверен (`gateway.rs`, `compat/test_gateway.py`). Существующие TypeScript TUI/Electron Desktop, ACP и dashboard не проверены |
 | P3 | Telegram, Discord, Slack и другие внешние платформы | `plugins/platforms/`, `gateway/` | Имитация платформы, авторизация, повторы, треды и доставка cron | Не проверено |
 
-## Матрица CLI (`hsr`, актуально на `v0.7.29` / `main`)
+## Матрица CLI (`hsr`, актуально на `v0.7.30` / `main`)
 
 Что входит в текущую сборку `hsr` (профиль по умолчанию `~/.hsr`) и что нет. «Проверено» значит, что сквозной тест запускает настоящий `hsr` на временном профиле и локальном имитаторе провайдера (`compat/test_*.py`, `cargo test`); «не поддержано» значит, что функции нет и команда или ключ отвечает ошибкой либо игнорируется, как указано.
 
