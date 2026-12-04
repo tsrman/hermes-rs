@@ -95,7 +95,7 @@ enum ConfigCommand {
 
 /// Entrypoint for the standalone `hsr` CLI executable.
 pub fn run_cli() -> ExitCode {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(windows, feature = "embedded-python"))]
     if std::env::args_os()
         .nth(1)
         .is_some_and(|arg| arg == "__embedded-python")
@@ -108,7 +108,7 @@ pub fn run_cli() -> ExitCode {
             }
         };
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(windows, feature = "embedded-python"))]
     hermes_runtime::embedded_python::enable_subprocess_worker();
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
@@ -129,7 +129,7 @@ pub fn run_cli() -> ExitCode {
 /// proceed with normal GUI startup.
 pub fn try_run_embedded_subcommand() -> Option<ExitCode> {
     let first = std::env::args_os().nth(1)?;
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(windows, feature = "embedded-python"))]
     if first == "__embedded-python" {
         return Some(match hermes_runtime::embedded_python::run_stdio_worker() {
             Ok(code) => ExitCode::from(code),
@@ -146,7 +146,7 @@ pub fn try_run_embedded_subcommand() -> Option<ExitCode> {
 }
 
 fn run_embedded_owner() -> ExitCode {
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(windows, feature = "embedded-python"))]
     hermes_runtime::embedded_python::enable_subprocess_worker();
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()

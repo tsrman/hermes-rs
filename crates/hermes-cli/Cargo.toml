@@ -9,6 +9,10 @@ rust-version.workspace = true
 name = "hsr"
 path = "src/main.rs"
 
+[features]
+default = []
+embedded-python = ["hermes-runtime/embedded-python"]
+
 [dependencies]
 clap = { version = "4.6", features = ["derive", "env"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
