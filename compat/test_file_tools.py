@@ -846,6 +846,16 @@ class ExecuteCodeTest(ToolTestCase):
         self.assertIn("NameError", results[2]["error"])
 
     def test_embedded_timeout_stops_the_running_interpreter(self):
+        if os.environ.get("HERMES_COMPAT_EMBEDDED_PYTHON") != "1":
+            # Default Linux/macOS builds omit embedded RustPython and fail closed when
+            # HERMES_PYTHON_ENGINE=embedded is explicitly requested.
+            results, _ = self.cells(
+                "print('should-not-run')",
+                extra_env={"HERMES_PYTHON_ENGINE": "embedded"},
+            )
+            self.assertEqual(results[0]["status"], "error")
+            self.assertIn("Embedded RustPython is not compiled", results[0]["error"])
+            return
         results, _ = self.cells(
             "import os\nfrom hermes_tools import write_file\n"
             "write_file('worker-pid', str(os.getpid()))",

@@ -13,6 +13,7 @@ path = "src/main.rs"
 default = ["wayland", "x11"]
 wayland = ["gpui/wayland"]
 x11 = ["gpui/x11"]
+embedded-python = ["hermes-cli/embedded-python", "hermes-runtime/embedded-python"]
 
 [dependencies]
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "windows-manifest"] }

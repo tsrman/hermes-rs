@@ -5,6 +5,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+embedded-python = [
+    "dep:rustpython-vm",
+    "dep:rustpython-stdlib",
+    "dep:rustpython-pylib",
+]
+
 [dependencies]
 hermes-core = { path = "../hermes-core" }
 dotenvy = "0.15.7"
@@ -29,13 +37,14 @@ ignore = "0.4"
 calamine = { version = "0.39", features = ["chrono"] }
 rust_xlsxwriter = "0.104"
 zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
+rustpython-vm = { version = "0.6", optional = true, default-features = false, features = ["compiler", "encodings", "freeze-stdlib", "gc", "importlib", "stdio"] }
+rustpython-stdlib = { version = "0.6", optional = true, default-features = false, features = ["compiler"] }
+rustpython-pylib = { version = "0.6", optional = true, features = ["freeze-stdlib"] }
 
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+[target.'cfg(windows)'.dependencies]
 rustpython-vm = { version = "0.6", default-features = false, features = ["compiler", "encodings", "freeze-stdlib", "gc", "importlib", "stdio"] }
 rustpython-stdlib = { version = "0.6", default-features = false, features = ["compiler"] }
 rustpython-pylib = { version = "0.6", features = ["freeze-stdlib"] }
-
-[target.'cfg(windows)'.dependencies]
 rustpython-host_env = { version = "0.6", features = ["ctypes"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]

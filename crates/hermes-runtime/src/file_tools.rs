@@ -1142,6 +1142,7 @@ pub(crate) fn check_protected_workspace_path(
 /// Read-path guard for embedded Python (`sandbox_open`, `sqlite_open`): blocks reading active or
 /// sibling Hermes/HSR profile stores (except read-only `<profile>/skills/`), `.env`/credential
 /// files, `.ssh`/`.aws` stores, and shell rc files even via symlinks.
+#[cfg_attr(not(any(windows, feature = "embedded-python")), allow(dead_code))]
 pub(crate) fn check_protected_read_path(
     target: &Path,
     profile: Option<&Path>,
@@ -1212,6 +1213,7 @@ fn is_home_credential_file(path: &Path, home: Option<&Path>) -> bool {
 /// that would strip a secret in it of its protection. `.env`, `.git` or `.kube` are recognized by
 /// their own name and stay protected wherever their parent goes, so a project with a `.git` can be
 /// renamed; `.config/gh` is recognized by its parent too, so `.config` cannot (C4, C5, H6).
+#[cfg_attr(not(any(windows, feature = "embedded-python")), allow(dead_code))]
 pub(crate) fn check_not_ancestor_of_protected_profile(
     target: &Path,
     destination: Option<&Path>,
@@ -1235,6 +1237,7 @@ pub(crate) fn check_not_ancestor_of_protected_profile(
     }
 }
 
+#[cfg_attr(not(any(windows, feature = "embedded-python")), allow(dead_code))]
 fn is_protected_entry(path: &Path) -> bool {
     path.components().any(protected_component)
         || path.components().any(protected_sandbox_credential_file)
@@ -1243,6 +1246,7 @@ fn is_protected_entry(path: &Path) -> bool {
         || crate::redact::is_secret_file_arg(&normalize_ntfs_path_for_secret_check(path), &[])
 }
 
+#[cfg_attr(not(any(windows, feature = "embedded-python")), allow(dead_code))]
 fn check_move_keeps_protection(source: &Path, destination: &Path) -> Result<(), String> {
     // The longest name that identifies a secret has three parts (`.local/share/keyrings`). Deeper
     // entries are identified without the directory being moved, so they need no look.
@@ -1290,6 +1294,7 @@ fn strip_ntfs_component_suffix(raw: &str) -> &str {
     without_ads.trim_end_matches([' ', '.'])
 }
 
+#[cfg_attr(not(any(windows, feature = "embedded-python")), allow(dead_code))]
 fn normalize_ntfs_path_for_secret_check(path: &Path) -> String {
     let mut out = PathBuf::new();
     for comp in path.components() {

@@ -17,9 +17,9 @@ pub mod cronjob_tool;
 pub mod delegation;
 mod difflib;
 mod doc_extract;
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(windows, feature = "embedded-python"))]
 pub mod embedded_python;
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(windows, feature = "embedded-python"))]
 mod embedded_sqlite;
 mod excel_tools;
 pub mod execute_code;

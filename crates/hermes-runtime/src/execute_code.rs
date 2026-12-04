@@ -6,9 +6,10 @@
 //!   Windows) is available and `HERMES_PYTHON_ENGINE` is not set to `embedded`/`rustpython`:
 //!   one persistent Python subprocess lives per conversation (fd-3 Unix socketpair on Unix;
 //!   token-authenticated loopback TCP + Win32 Job Object on Windows).
-//! - When no system Python is available (or when `HERMES_PYTHON_ENGINE=embedded|rustpython`,
-//!   outside macOS): an embedded **RustPython** interpreter with frozen stdlib runs with zero
-//!   external dependencies.
+//! - When no system Python is available (or when `HERMES_PYTHON_ENGINE=embedded|rustpython`),
+//!   on Windows and on Unix builds compiled with `--features embedded-python`: an embedded
+//!   **RustPython** interpreter with frozen stdlib runs with zero external dependencies. Default
+//!   Linux and macOS builds omit RustPython and use system `python3`.
 //!
 //! All backends also expose native pure-Rust Office/Document/HTTP helpers (`xlsx_read`,
 //! `xlsx_write`, `docx_read`, `docx_write`, `pptx_read`, `pptx_write`, `pdf_read`,
@@ -41,7 +42,7 @@ use tokio::net::TcpListener;
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(windows, feature = "embedded-python"))]
 use crate::embedded_python::{
     use_subprocess_worker, EmbeddedEvent, EmbeddedKernel, EmbeddedSubprocessKernel,
 };
@@ -362,9 +363,9 @@ enum SessionKernel {
     Unix(Box<UnixKernel>),
     #[cfg(windows)]
     WindowsTcp(Box<TcpPythonKernel>),
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(windows, feature = "embedded-python"))]
     Embedded(EmbeddedKernel),
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(windows, feature = "embedded-python"))]
     EmbeddedProcess(Box<EmbeddedSubprocessKernel>),
 }
 
@@ -375,9 +376,9 @@ impl SessionKernel {
             Self::Unix(k) => &k.tools,
             #[cfg(windows)]
             Self::WindowsTcp(k) => &k.tools,
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(any(windows, feature = "embedded-python"))]
             Self::Embedded(k) => &k.tools,
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(any(windows, feature = "embedded-python"))]
             Self::EmbeddedProcess(k) => &k.tools,
         }
     }
@@ -394,12 +395,12 @@ impl SessionKernel {
                 k.cells += 1;
                 k.cells
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(any(windows, feature = "embedded-python"))]
             Self::Embedded(k) => {
                 k.cells += 1;
                 k.cells
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(any(windows, feature = "embedded-python"))]
             Self::EmbeddedProcess(k) => {
                 k.cells += 1;
                 k.cells
@@ -413,7 +414,7 @@ impl SessionKernel {
             Self::Unix(k) => Some(&k.raw),
             #[cfg(windows)]
             Self::WindowsTcp(k) => Some(&k.raw),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(any(windows, feature = "embedded-python"))]
             Self::Embedded(_) | Self::EmbeddedProcess(_) => None,
         };
         if let Some(raw) = raw {
@@ -429,7 +430,7 @@ impl SessionKernel {
             Self::Unix(k) => Some(&k.raw),
             #[cfg(windows)]
             Self::WindowsTcp(k) => Some(&k.raw),
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(any(windows, feature = "embedded-python"))]
             Self::Embedded(_) | Self::EmbeddedProcess(_) => None,
         };
         if let Some(raw) = raw {
@@ -526,11 +527,11 @@ async fn discard_and_reap(kernel: SessionKernel) {
             let _ = k.child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), k.child.wait()).await;
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(windows, feature = "embedded-python"))]
         SessionKernel::Embedded(k) => {
             k.shutdown();
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(any(windows, feature = "embedded-python"))]
         SessionKernel::EmbeddedProcess(mut k) => {
             #[cfg(unix)]
             {
@@ -542,7 +543,7 @@ async fn discard_and_reap(kernel: SessionKernel) {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(windows, feature = "embedded-python"))]
 async fn spawn_embedded(
     tools: &[&'static str],
     directory: &Path,
@@ -563,19 +564,31 @@ async fn spawn_embedded(
     EmbeddedKernel::spawn(tools, env, profile_dir).map(SessionKernel::Embedded)
 }
 
+fn requested_embedded_engine(env: &[(String, String)]) -> bool {
+    let engine = env
+        .iter()
+        .find(|(key, _)| key.eq_ignore_ascii_case("HERMES_PYTHON_ENGINE"))
+        .map(|(_, value)| value.clone())
+        .or_else(|| std::env::var("HERMES_PYTHON_ENGINE").ok());
+    engine
+        .as_deref()
+        .is_some_and(|v| v.eq_ignore_ascii_case("embedded") || v.eq_ignore_ascii_case("rustpython"))
+}
+
 /// Whether `execute_code` will use the embedded RustPython sandbox kernel for the given
 /// environment (or the current process environment when `env` is `None`).
 ///
-/// Outside macOS, returns `true` when `HERMES_PYTHON_ENGINE=embedded|rustpython` or when no
-/// system Python (`VIRTUAL_ENV`/`CONDA_PREFIX`, `python3` on Unix, or `python.exe`/`python3.exe`
-/// on Windows) is found. Always `false` on macOS.
+/// On Windows and on builds compiled with `--features embedded-python`, returns `true` when
+/// `HERMES_PYTHON_ENGINE=embedded|rustpython` or when no system Python (`VIRTUAL_ENV`/
+/// `CONDA_PREFIX`, `python3` on Unix, or `python.exe`/`python3.exe` on Windows) is found.
+/// Always `false` on builds without embedded RustPython (default Linux and macOS builds).
 pub(crate) fn uses_embedded_python(env: Option<&[(String, String)]>) -> bool {
-    #[cfg(target_os = "macos")]
+    #[cfg(not(any(windows, feature = "embedded-python")))]
     {
         let _ = env;
         false
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(any(windows, feature = "embedded-python"))]
     {
         match env {
             Some(env) => interpreter(env).is_none(),
@@ -630,15 +643,8 @@ fn interpreter(env: &[(String, String)]) -> Option<PathBuf> {
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
     };
-    #[cfg(not(target_os = "macos"))]
-    {
-        let engine =
-            var("HERMES_PYTHON_ENGINE").or_else(|| std::env::var("HERMES_PYTHON_ENGINE").ok());
-        if engine.as_deref().is_some_and(|v| {
-            v.eq_ignore_ascii_case("embedded") || v.eq_ignore_ascii_case("rustpython")
-        }) {
-            return None;
-        }
+    if requested_embedded_engine(env) {
+        return None;
     }
     let host_exe = std::env::current_exe().ok();
     let venv_rel_candidates: &[&str] = if cfg!(windows) {
@@ -1611,7 +1617,7 @@ where
 }
 
 /// Run one cell on the embedded RustPython kernel.
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(windows, feature = "embedded-python"))]
 async fn run_embedded_cell(
     kernel: &mut EmbeddedKernel,
     code: &str,
@@ -1655,7 +1661,7 @@ async fn run_embedded_cell(
 }
 
 /// Run one cell on the embedded RustPython subprocess kernel.
-#[cfg(not(target_os = "macos"))]
+#[cfg(any(windows, feature = "embedded-python"))]
 async fn run_embedded_process_cell(
     kernel: &mut EmbeddedSubprocessKernel,
     code: &str,
@@ -1847,7 +1853,7 @@ pub(crate) fn call<'a>(
                             }
                         }
                     } else {
-                        #[cfg(not(target_os = "macos"))]
+                        #[cfg(any(windows, feature = "embedded-python"))]
                         {
                             let profile_dir = cx.options.profile.map(Path::to_path_buf);
                             match spawn_embedded(&tools, &directory, env, profile_dir).await {
@@ -1857,9 +1863,14 @@ pub(crate) fn call<'a>(
                                 }
                             }
                         }
-                        #[cfg(target_os = "macos")]
+                        #[cfg(not(any(windows, feature = "embedded-python")))]
                         {
-                            return json!({"status": "error", "error": "No python3 was found on PATH (or in the active VIRTUAL_ENV / CONDA_PREFIX).", "tool_calls_made": 0, "duration_seconds": 0});
+                            let message = if requested_embedded_engine(&env) {
+                                "Embedded RustPython is not compiled into this binary. Unset HERMES_PYTHON_ENGINE to use system python3, or rebuild with --features embedded-python."
+                            } else {
+                                "No python3 was found on PATH (or in the active VIRTUAL_ENV / CONDA_PREFIX)."
+                            };
+                            return json!({"status": "error", "error": message, "tool_calls_made": 0, "duration_seconds": 0});
                         }
                     }
                 }
@@ -1887,7 +1898,7 @@ pub(crate) fn call<'a>(
                         }
                     }
                 }
-                #[cfg(all(not(unix), not(windows)))]
+                #[cfg(all(not(unix), not(windows), feature = "embedded-python"))]
                 {
                     let profile_dir = cx.options.profile.map(Path::to_path_buf);
                     match spawn_embedded(&tools, &directory, env, profile_dir).await {
@@ -1896,6 +1907,10 @@ pub(crate) fn call<'a>(
                             return json!({"status": "error", "error": format!("The embedded Python kernel could not start: {message}"), "tool_calls_made": 0, "duration_seconds": 0});
                         }
                     }
+                }
+                #[cfg(all(not(unix), not(windows), not(feature = "embedded-python")))]
+                {
+                    return json!({"status": "error", "error": "No Python kernel is available on this target without --features embedded-python.", "tool_calls_made": 0, "duration_seconds": 0});
                 }
             }
         };
@@ -1936,7 +1951,7 @@ pub(crate) fn call<'a>(
                 )
                 .await
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(any(windows, feature = "embedded-python"))]
             SessionKernel::Embedded(k) => {
                 run_embedded_cell(
                     k,
@@ -1949,7 +1964,7 @@ pub(crate) fn call<'a>(
                 )
                 .await
             }
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(any(windows, feature = "embedded-python"))]
             SessionKernel::EmbeddedProcess(k) => {
                 run_embedded_process_cell(
                     k,
@@ -2925,22 +2940,31 @@ mod tests {
         assert!(!cpython_desc.contains("Built-in RustPython"));
         assert!(!cpython_desc.contains("RustPython sandbox limitations"));
 
-        #[cfg(not(target_os = "macos"))]
+        let env_embedded = vec![
+            ("HERMES_PYTHON_ENGINE".to_owned(), "embedded".to_owned()),
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ];
+        let env_rustpython = vec![
+            ("HERMES_PYTHON_ENGINE".to_owned(), "RustPython".to_owned()),
+            ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+        ];
+        let env_no_path: Vec<(String, String)> = Vec::new();
+
+        // Explicitly requesting embedded RustPython never silently falls back to system Python.
+        assert!(interpreter(&env_embedded).is_none());
+        assert!(interpreter(&env_rustpython).is_none());
+
+        #[cfg(any(windows, feature = "embedded-python"))]
         {
-            let env_embedded = vec![
-                ("HERMES_PYTHON_ENGINE".to_owned(), "embedded".to_owned()),
-                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-            ];
             assert!(uses_embedded_python(Some(&env_embedded)));
-
-            let env_rustpython = vec![
-                ("HERMES_PYTHON_ENGINE".to_owned(), "RustPython".to_owned()),
-                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
-            ];
             assert!(uses_embedded_python(Some(&env_rustpython)));
-
-            let env_no_path: Vec<(String, String)> = Vec::new();
             assert!(uses_embedded_python(Some(&env_no_path)));
+        }
+        #[cfg(not(any(windows, feature = "embedded-python")))]
+        {
+            assert!(!uses_embedded_python(Some(&env_embedded)));
+            assert!(!uses_embedded_python(Some(&env_rustpython)));
+            assert!(!uses_embedded_python(Some(&env_no_path)));
         }
 
         assert!(is_windows_store_python_stub(Path::new(
