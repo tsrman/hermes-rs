@@ -1,0 +1,176 @@
+# Docker и системные сервисы (`hsr`)
+
+Руководство по запуску `hsr` в Docker / Docker Compose и в виде фоновых системных сервисов на Linux (`systemd`), macOS (`launchd`) и Windows (`Scheduled Tasks`).
+
+---
+
+## 1. Docker и Docker Compose
+
+Корневой [Dockerfile](../Dockerfile) собирает минимальный multi-stage образ (`rust:1.100.0-bookworm` → `debian:trixie-slim`) с:
+- непривилегированным пользователем `hsr` (`uid 10001`, `gid 10001`);
+- профилем в `/data/profile` (`HSR_HOME=/data/profile`, права `0700`) и рабочей папкой `/workspace`;
+- обработкой `STOPSIGNAL SIGTERM` (чистое завершение без ожидания `SIGKILL`);
+- встроенным `HEALTHCHECK` по `GET http://127.0.0.1:8642/health`.
+
+### Сборка образа
+
+```bash
+# Стандартная компактная сборка (без встроенного RustPython)
+docker build -t hermes-rs:local .
+
+# Опционально: включить встроенный RustPython fallback внутрь образа
+docker build --build-arg HSR_FEATURES=embedded-python -t hermes-rs:embedded .
+```
+
+Начиная с релизов по тегам `v*`, workflow [docker.yml](../.github/workflows/docker.yml) также публикует мультиархитектурные образы (`linux/amd64`, `linux/arm64`) в `ghcr.io/tsrman/hermes-rs`.
+
+### Запуск через Docker Compose
+
+Файл [compose.yaml](../compose.yaml) запускает `hsr gateway run` с `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, `init: true` и публикацией порта только на loopback хоста (`127.0.0.1:8642`).
+
+```bash
+# 1. Подготовьте рабочий каталог и ключ API gateway (>= 16 случайных символов)
+mkdir -p ./workspace
+export API_SERVER_KEY="$(openssl rand -hex 32)"
+export HERMES_API_KEY="sk-..."
+
+# 2. Запустите HTTP/SSE gateway
+docker compose up -d --build
+
+# 3. Проверьте готовность
+curl -fsS http://127.0.0.1:8642/health
+
+# 4. (Опционально) включите фоновый планировщик `hsr cron tick` поверх того же тома профиля
+docker compose --profile cron up -d
+```
+
+Инициализация профиля внутри тома (единоразово, если не монтируете готовый `config.yaml`):
+
+```bash
+docker compose run --rm hsr-gateway setup --non-interactive
+docker compose run --rm hsr-gateway doctor
+```
+
+Одноразовый CLI-запрос в том же образе:
+
+```bash
+docker run --rm \
+  -e HERMES_API_KEY="$HERMES_API_KEY" \
+  -v "$PWD/workspace:/workspace" \
+  hermes-rs:local chat --oneshot -q "Summarize README.md"
+```
+
+### Работа за обратным прокси (TLS / домен)
+
+Не открывайте порт `8642` напрямую в интернет без TLS. Проксируйте запросы через nginx/Caddy к `127.0.0.1:8642` и явно укажите разрешённые `Host` и (при браузерных клиентах) `Origin`:
+
+```bash
+API_SERVER_ALLOWED_HOSTS=hermes.internal.example
+API_SERVER_CORS_ORIGINS=https://app.example
+```
+
+---
+
+## 2. Linux (`systemd`)
+
+### Пользовательские сервисы (`deploy/systemd/user/`)
+
+Подходят для личного профиля `~/.hsr` и бинарника `~/.local/bin/hsr`:
+
+- [hsr-gateway.service](../deploy/systemd/user/hsr-gateway.service) — HTTP/SSE Runs API (`hsr gateway run`)
+- [hsr-owner.service](../deploy/systemd/user/hsr-owner.service) — локальный владелец сессий (`hsr owner`, для `hsr` и `hsr-gui`)
+- [hsr-cron.service](../deploy/systemd/user/hsr-cron.service) + [hsr-cron.timer](../deploy/systemd/user/hsr-cron.timer) — минутный тик планировщика (`hsr cron tick`)
+
+Установка:
+
+```bash
+mkdir -p ~/.config/systemd/user
+cp deploy/systemd/user/hsr-* ~/.config/systemd/user/
+systemctl --user daemon-reload
+
+# Включите нужные сервисы:
+systemctl --user enable --now hsr-gateway.service
+systemctl --user enable --now hsr-owner.service
+systemctl --user enable --now hsr-cron.timer
+
+# Чтобы сервисы работали без активного входа пользователя в систему:
+sudo loginctl enable-linger "$USER"
+
+# Проверка статуса и логов:
+systemctl --user status hsr-gateway.service
+journalctl --user -u hsr-gateway.service -f
+```
+
+Для именованного профиля (`-p work`) переопределите `ExecStart` через `systemctl --user edit hsr-gateway.service` (drop-in override).
+
+### Системный сервис (`deploy/systemd/system/`)
+
+Для выделенного сервера с отдельным системным пользователем `hsr`, строгой изоляцией ФС (`ProtectSystem=strict`, `ProtectHome=yes`, `CapabilityBoundingSet=`) и профилем в `/var/lib/hsr/profile`:
+
+```bash
+# 1. Создайте системного пользователя и установите бинарник
+sudo useradd --system --home-dir /var/lib/hsr --shell /usr/sbin/nologin hsr
+sudo install -m 0755 hsr /usr/local/bin/hsr
+
+# 2. Подготовьте файл окружения с правами 0600
+sudo install -d -m 0750 -o root -g hsr /etc/hsr
+sudo install -m 0640 -o root -g hsr deploy/systemd/system/gateway.env.example /etc/hsr/gateway.env
+sudo "$EDITOR" /etc/hsr/gateway.env   # задайте API_SERVER_KEY и ключ провайдера
+
+# 3. Установите и запустите юнит
+sudo install -m 0644 deploy/systemd/system/hsr-gateway.service /etc/systemd/system/hsr-gateway.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now hsr-gateway.service
+sudo systemctl status hsr-gateway.service
+```
+
+---
+
+## 3. macOS (`launchd`)
+
+Готовые агенты в [deploy/launchd/](../deploy/launchd/):
+- [com.hermes-rs.gateway.plist](../deploy/launchd/com.hermes-rs.gateway.plist) — `hsr gateway run`
+- [com.hermes-rs.owner.plist](../deploy/launchd/com.hermes-rs.owner.plist) — `hsr owner`
+- [com.hermes-rs.cron.plist](../deploy/launchd/com.hermes-rs.cron.plist) — `hsr cron tick` каждые 60 с
+
+> По умолчанию в `.plist` указан путь `/usr/local/bin/hsr`. Если бинарник установлен в `~/.local/bin/hsr` или `/opt/homebrew/bin/hsr`, замените путь в `ProgramArguments` на **абсолютный** (`launchd` не раскрывает `~`).
+
+Установка и запуск (пользовательский агент):
+
+```bash
+mkdir -p ~/Library/LaunchAgents
+cp deploy/launchd/com.hermes-rs.gateway.plist ~/Library/LaunchAgents/
+launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.hermes-rs.gateway.plist
+
+# Проверка и остановка:
+launchctl print "gui/$(id -u)/com.hermes-rs.gateway"
+launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.hermes-rs.gateway.plist
+```
+
+Секреты (`API_SERVER_KEY`, ключи провайдеров) храните в `~/.hsr/.env` (права `0600`), а не внутри `.plist`.
+
+---
+
+## 4. Windows (`Scheduled Tasks`)
+
+Скрипты [install-services.ps1](../deploy/windows/install-services.ps1) и [uninstall-services.ps1](../deploy/windows/uninstall-services.ps1) регистрируют штатные задачи Планировщика Windows без сторонних обёрток:
+
+- `HermesRs-Gateway` — `hsr.exe gateway run` при входе пользователя (автоперезапуск при сбое)
+- `HermesRs-Owner` — `hsr.exe owner` при входе пользователя
+- `HermesRs-Cron` — `hsr.exe cron tick` каждую минуту (без наложения параллельных запусков)
+
+```powershell
+# Регистрация и немедленный запуск gateway:
+.\deploy\windows\install-services.ps1 -BinaryPath C:\Tools\hsr\hsr.exe -Service gateway -StartNow
+
+# Все три сервиса для профиля `work`:
+.\deploy\windows\install-services.ps1 -Service all -Profile work -WorkDir C:\Projects\work -StartNow
+
+# Проверка:
+Get-ScheduledTask -TaskName 'HermesRs-*' | Format-Table TaskName, State
+
+# Удаление:
+.\deploy\windows\uninstall-services.ps1 -Service all
+```
+
+Секреты (`API_SERVER_KEY`, ключи провайдеров) размещайте в `%USERPROFILE%\.hsr\.env` (или в `config.yaml` профиля). Если требуется именно системная служба Windows SCM (до входа пользователя), используйте `nssm install HermesRsGateway C:\Tools\hsr\hsr.exe gateway run` с явным `HSR_HOME`.

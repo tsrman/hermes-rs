@@ -1,0 +1,21 @@
+[Unit]
+Description=Hermes Agent HTTP/SSE Gateway (hsr)
+Documentation=https://github.com/tsrman/hermes-rs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+EnvironmentFile=-%h/.hsr/.env
+ExecStart=%h/.local/bin/hsr gateway run
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

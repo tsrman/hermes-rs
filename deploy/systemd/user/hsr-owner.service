@@ -1,0 +1,20 @@
+[Unit]
+Description=Hermes Agent Local Session Owner (hsr)
+Documentation=https://github.com/tsrman/hermes-rs
+After=default.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+EnvironmentFile=-%h/.hsr/.env
+ExecStart=%h/.local/bin/hsr owner
+Restart=on-failure
+RestartSec=3s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target
