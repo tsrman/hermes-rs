@@ -733,6 +733,161 @@ impl CompactedHistory {
     }
 }
 
+/// Cached summary of a leading prefix of caller-supplied `conversation_history` (gateway Runs API).
+///
+/// When the caller resends the full raw conversation on subsequent turns, matching the canonical
+/// SHA-256 digest of the leading `consumed_raw_len` messages allows reusing `replayed_prefix`
+/// instead of re-summarizing the same growing span on every turn (issue #36). Any edit or
+/// truncation of the earlier history changes the digest and safely falls back to the raw history.
+#[derive(Clone, Debug)]
+pub struct CallerCompaction {
+    consumed_raw_len: usize,
+    prefix_digest: [u8; 32],
+    replayed_prefix: Vec<Value>,
+}
+
+/// Bookkeeping returned when seeding a `TurnHistory` from caller-supplied `conversation_history`
+/// so a subsequent compaction can compute an updated `CallerCompaction` that folds any prior
+/// summary into the next one.
+#[derive(Clone, Debug)]
+pub struct CallerHistorySeed {
+    raw_messages: Vec<Value>,
+    prior_consumed_raw_len: usize,
+    prior_replayed_prefix_len: usize,
+    cache_hit: bool,
+}
+
+impl CallerCompaction {
+    /// Apply this cached summary prefix to a newly supplied raw `conversation_history`.
+    /// Returns the effective message slice to use for the turn along with a `CallerHistorySeed`.
+    pub(crate) fn apply(&self, raw_messages: Vec<Value>) -> (Vec<Value>, CallerHistorySeed) {
+        if self.consumed_raw_len > 0
+            && raw_messages.len() >= self.consumed_raw_len
+            && caller_prefix_digest(&raw_messages[..self.consumed_raw_len]) == self.prefix_digest
+        {
+            let mut effective = Vec::with_capacity(
+                self.replayed_prefix.len() + (raw_messages.len() - self.consumed_raw_len),
+            );
+            effective.extend(self.replayed_prefix.iter().cloned());
+            effective.extend(raw_messages[self.consumed_raw_len..].iter().cloned());
+            let seed = CallerHistorySeed {
+                raw_messages,
+                prior_consumed_raw_len: self.consumed_raw_len,
+                prior_replayed_prefix_len: self.replayed_prefix.len(),
+                cache_hit: true,
+            };
+            (effective, seed)
+        } else {
+            CallerHistorySeed::without_cache(raw_messages)
+        }
+    }
+}
+
+impl CallerHistorySeed {
+    pub(crate) fn without_cache(raw_messages: Vec<Value>) -> (Vec<Value>, Self) {
+        let effective = raw_messages.clone();
+        let seed = Self {
+            raw_messages,
+            prior_consumed_raw_len: 0,
+            prior_replayed_prefix_len: 0,
+            cache_hit: false,
+        };
+        (effective, seed)
+    }
+
+    pub fn cache_hit(&self) -> bool {
+        self.cache_hit
+    }
+
+    /// Compute the new `CallerCompaction` covering the prefix replaced by `compaction` over
+    /// `effective_messages` (which may itself begin with a prior cached `replayed_prefix`).
+    pub(crate) fn record_compaction(
+        &self,
+        effective_messages: &[Value],
+        compaction: &CompactedHistory,
+    ) -> Option<CallerCompaction> {
+        if effective_messages.len() < self.prior_replayed_prefix_len
+            || self.raw_messages.len() < self.prior_consumed_raw_len
+            || effective_messages.len() - self.prior_replayed_prefix_len
+                != self.raw_messages.len() - self.prior_consumed_raw_len
+        {
+            return None;
+        }
+        let consumed_eff = match compaction.placement {
+            PersistedSummaryPlacement::Standalone { .. } => compaction.range.end,
+            PersistedSummaryPlacement::MergedIntoTail { tail_index, .. } => compaction
+                .range
+                .end
+                .saturating_add(tail_index)
+                .saturating_add(1),
+        }
+        .min(effective_messages.len());
+        let eff_split = consumed_eff.max(self.prior_replayed_prefix_len);
+        let untouched_tail = effective_messages.len() - eff_split;
+        let new_consumed_raw_len = self.raw_messages.len().checked_sub(untouched_tail)?;
+        if new_consumed_raw_len == 0 {
+            return None;
+        }
+        let replayed = compaction.replay(effective_messages);
+        let new_prefix_len = replayed.len().checked_sub(untouched_tail)?;
+        let replayed_prefix = replayed[..new_prefix_len].to_vec();
+        let prefix_digest = caller_prefix_digest(&self.raw_messages[..new_consumed_raw_len]);
+        Some(CallerCompaction {
+            consumed_raw_len: new_consumed_raw_len,
+            prefix_digest,
+            replayed_prefix,
+        })
+    }
+}
+
+fn hash_canonical_json(ctx: &mut ring::digest::Context, value: &Value) {
+    match value {
+        Value::Null => ctx.update(b"N"),
+        Value::Bool(flag) => ctx.update(if *flag { b"T" } else { b"F" }),
+        Value::Number(num) => {
+            let text = num.to_string();
+            ctx.update(b"n");
+            ctx.update(&(text.len() as u64).to_le_bytes());
+            ctx.update(text.as_bytes());
+        }
+        Value::String(text) => {
+            ctx.update(b"S");
+            ctx.update(&(text.len() as u64).to_le_bytes());
+            ctx.update(text.as_bytes());
+        }
+        Value::Array(items) => {
+            ctx.update(b"A");
+            ctx.update(&(items.len() as u64).to_le_bytes());
+            for item in items {
+                hash_canonical_json(ctx, item);
+            }
+        }
+        Value::Object(map) => {
+            ctx.update(b"O");
+            ctx.update(&(map.len() as u64).to_le_bytes());
+            let mut keys: Vec<&str> = map.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            for key in keys {
+                ctx.update(&(key.len() as u64).to_le_bytes());
+                ctx.update(key.as_bytes());
+                hash_canonical_json(ctx, &map[key]);
+            }
+        }
+    }
+}
+
+fn caller_prefix_digest(messages: &[Value]) -> [u8; 32] {
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    ctx.update(&(messages.len() as u64).to_le_bytes());
+    for message in messages {
+        hash_canonical_json(&mut ctx, message);
+    }
+    let digest = ctx.finish();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(digest.as_ref());
+    out
+}
+
 fn is_inline_image_data_url(url: &str) -> bool {
     url.starts_with("data:image/") && url.contains(";base64,")
 }
@@ -1320,5 +1475,91 @@ mod summary_tests {
         }
         assert!(compacted.summary.contains(VERBATIM_USER_MESSAGES_HEADING));
         assert!(compacted.summary.contains("db.example.com"));
+    }
+
+    #[test]
+    fn caller_compaction_reuses_prefix_folds_subsequent_summaries_and_invalidates_on_edit() {
+        let make_msg = |idx: usize| -> Value {
+            let role = if idx.is_multiple_of(2) {
+                "user"
+            } else {
+                "assistant"
+            };
+            json!({"role": role, "content": format!("msg-{idx}")})
+        };
+
+        // Turn 1: raw history [0..10], compact range 2..7 with Standalone placement.
+        let raw_1: Vec<Value> = (0..10).map(make_msg).collect();
+        let (eff_1, seed_1) = CallerHistorySeed::without_cache(raw_1.clone());
+        assert!(!seed_1.cache_hit());
+        let sum_1 = CompactedHistory::new(
+            2..7,
+            &headed("First summary.", MIN_SUMMARY_SECTIONS),
+            PersistedSummaryPlacement::Standalone { role: "assistant" },
+        )
+        .unwrap();
+        let cache_1 = seed_1.record_compaction(&eff_1, &sum_1).unwrap();
+        assert_eq!(cache_1.consumed_raw_len, 7);
+        assert_eq!(cache_1.replayed_prefix.len(), 3); // [msg-0, msg-1, summary-1]
+
+        // Turn 2: caller appends [10, 11] and permutes JSON object keys in an earlier message.
+        let mut raw_2: Vec<Value> = (0..12).map(make_msg).collect();
+        raw_2[0] = json!({"content": "msg-0", "role": "user"});
+        let (eff_2, seed_2) = cache_1.apply(raw_2.clone());
+        assert!(seed_2.cache_hit());
+        // Effective history = [msg-0, msg-1, summary-1, msg-7, msg-8, msg-9, msg-10, msg-11].
+        assert_eq!(eff_2.len(), 8);
+        assert_eq!(eff_2[0]["content"], "msg-0");
+        assert!(eff_2[2]["content"]
+            .as_str()
+            .unwrap()
+            .contains("First summary."));
+        assert_eq!(eff_2[3]["content"], "msg-7");
+        assert_eq!(eff_2[7]["content"], "msg-11");
+
+        // Turn 3 (second compaction): fold [0..6] (old head + summary-1 + msg-7..9) into summary-2
+        // merged into eff_2[6] (which is raw msg-10).
+        let sum_2 = CompactedHistory::new(
+            0..6,
+            &headed("Second folded summary.", MIN_SUMMARY_SECTIONS),
+            PersistedSummaryPlacement::MergedIntoTail {
+                tail_index: 0,
+                summary_role: "user",
+                force_user_leading: true,
+            },
+        )
+        .unwrap();
+        let cache_2 = seed_2.record_compaction(&eff_2, &sum_2).unwrap();
+        // Consumed raw messages 0..=10 (11 messages), leaving only msg-11 untouched.
+        assert_eq!(cache_2.consumed_raw_len, 11);
+        assert_eq!(cache_2.replayed_prefix.len(), 1);
+        let merged_text = cache_2.replayed_prefix[0]["content"].as_str().unwrap();
+        assert!(merged_text.contains("Second folded summary."));
+        assert!(merged_text.contains("msg-10"));
+
+        // Turn 4: caller appends [12, 13] -> cache_2 hits and produces [merged(sum_2, msg-10), msg-11, msg-12, msg-13].
+        let raw_4: Vec<Value> = (0..14).map(make_msg).collect();
+        let (eff_4, seed_4) = cache_2.apply(raw_4);
+        assert!(seed_4.cache_hit());
+        assert_eq!(eff_4.len(), 4);
+        assert!(eff_4[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Second folded summary."));
+        assert_eq!(eff_4[1]["content"], "msg-11");
+        assert_eq!(eff_4[3]["content"], "msg-13");
+
+        // Editing an earlier message inside 0..11 invalidates the cache.
+        let mut edited: Vec<Value> = (0..14).map(make_msg).collect();
+        edited[3] = json!({"role": "assistant", "content": "msg-3-edited"});
+        let (eff_edited, seed_edited) = cache_2.apply(edited.clone());
+        assert!(!seed_edited.cache_hit());
+        assert_eq!(eff_edited, edited);
+
+        // Truncating history shorter than consumed_raw_len also invalidates the cache.
+        let truncated: Vec<Value> = (0..5).map(make_msg).collect();
+        let (eff_trunc, seed_trunc) = cache_2.apply(truncated.clone());
+        assert!(!seed_trunc.cache_hit());
+        assert_eq!(eff_trunc, truncated);
     }
 }

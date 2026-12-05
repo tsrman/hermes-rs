@@ -19,7 +19,8 @@ use clap::{Args, Subcommand};
 use hermes_runtime::config::{load_chat_settings, ApiServerSettings};
 use hermes_runtime::mcp::McpPool;
 use hermes_runtime::turn::{
-    until_cancelled, ApprovalAction, ApprovalDecision, ApprovalRequest, TurnEvent, TurnHistory,
+    until_cancelled, ApprovalAction, ApprovalDecision, ApprovalRequest, CallerCompaction,
+    TurnEvent, TurnHistory,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -265,6 +266,7 @@ impl SessionStore {
             state: StdMutex::new(SessionTurnState {
                 history: TurnHistory::default(),
                 db_session_id: restored_db_id,
+                caller_compaction: None,
             }),
             last_used: AtomicU64::new(now_seq),
         });
@@ -331,6 +333,7 @@ struct SessionEntry {
 struct SessionTurnState {
     history: TurnHistory,
     db_session_id: Option<String>,
+    caller_compaction: Option<CallerCompaction>,
 }
 
 struct PendingClarify {
@@ -1916,9 +1919,13 @@ async fn execute_run(
         }
     };
 
-    let (mut history, mut db_session_id) = {
+    let (mut history, mut db_session_id, mut caller_compaction) = {
         let guard = session.state.lock().unwrap_or_else(|p| p.into_inner());
-        (guard.history.clone(), guard.db_session_id.clone())
+        (
+            guard.history.clone(),
+            guard.db_session_id.clone(),
+            guard.caller_compaction.clone(),
+        )
     };
 
     let event_entry = Arc::clone(&entry);
@@ -1930,6 +1937,7 @@ async fn execute_run(
         request,
         &mut history,
         &mut db_session_id,
+        &mut caller_compaction,
         conversation_history,
         state.mcp_pool.as_ref(),
         cancel_flag.as_ref(),
@@ -1987,6 +1995,7 @@ async fn execute_run(
         let mut guard = session.state.lock().unwrap_or_else(|p| p.into_inner());
         guard.history = history;
         guard.db_session_id = db_session_id;
+        guard.caller_compaction = caller_compaction;
     }
 
     match turn_res {
@@ -3250,5 +3259,280 @@ mod tests {
             Some("db-id-999"),
             "session_id -> db_session_id must survive gateway restart"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gateway_reuses_caller_history_summary_across_runs_folds_growth_and_invalidates_on_edit(
+    ) {
+        // Regression test for issue #36: when a gateway caller resends full `conversation_history`
+        // on every turn, the cached compaction summary must be reused instead of re-summarizing
+        // the growing span on every turn, fold cleanly on subsequent growth, and invalidate if
+        // earlier messages are edited.
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let summary_calls = Arc::new(AtomicU64::new(0));
+        let recorded_turn_reqs: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let recorded_summary_reqs: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let sum_calls_srv = Arc::clone(&summary_calls);
+        let turn_reqs_srv = Arc::clone(&recorded_turn_reqs);
+        let sum_reqs_srv = Arc::clone(&recorded_summary_reqs);
+
+        let llm_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut raw, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let sum_calls = Arc::clone(&sum_calls_srv);
+                let turn_reqs = Arc::clone(&turn_reqs_srv);
+                let sum_reqs = Arc::clone(&sum_reqs_srv);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    loop {
+                        let Ok(n) = raw.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                header_end = Some(pos + 4);
+                                let hdr = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(h) = header_end {
+                            if buf.len() >= h + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let Some(h) = header_end else { return };
+                    let body: Value = serde_json::from_slice(&buf[h..h + content_len]).unwrap();
+                    let is_summary_req = body["messages"]
+                        .get(1)
+                        .and_then(|m| m["content"].as_str())
+                        .is_some_and(|s| s.contains("<transcript>"));
+                    let reply = if is_summary_req {
+                        let idx = sum_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        sum_reqs.lock().unwrap().push(body);
+                        let content = format!(
+                            "## Historical Task Snapshot\nSummary #{idx}\n\n## Goal\nContinue caller session.\n\n## Constraints & Preferences\nKeep it concise.\n\n## Completed Actions\nCompleted prior turns.\n\n## Active State\nReady.\n\n## Key Decisions\nReused prefix cache.\n\n## Relevant Files\nNone."
+                        );
+                        json!({
+                            "choices": [{
+                                "message": {"role": "assistant", "content": content},
+                                "finish_reason": "stop"
+                            }]
+                        })
+                    } else {
+                        turn_reqs.lock().unwrap().push(body);
+                        json!({
+                            "choices": [{
+                                "message": {"role": "assistant", "content": "ok"},
+                                "finish_reason": "stop"
+                            }]
+                        })
+                    };
+                    let _ = write_json(&mut raw, 200, "OK", &reply).await;
+                });
+            }
+        });
+
+        let workspace = TempDirGuard::new("hsr-gw-compact-cache");
+        let profile = workspace.path().join(".hermes");
+        std::fs::create_dir_all(&profile).unwrap();
+        let cfg = json!({
+            "model": {
+                "provider": "custom",
+                "base_url": format!("http://{llm_addr}/v1"),
+                "default": "fixture-model",
+                "api_key": "sess-token",
+                "context_length": 40000
+            },
+            "compression": {
+                "enabled": true,
+                "threshold_tokens": 12000,
+                "protect_first_n": 1,
+                "protect_last_n": 2,
+                "target_ratio": 0.10
+            },
+            "display": {"streaming": false},
+            "approvals": {"mode": "off"},
+            "platform_toolsets": {"api_server": ["hermes-api-server"]},
+            "platforms": {
+                "api_server": {
+                    "enabled": true,
+                    "extra": {"host": "127.0.0.1", "port": 8642, "key": "test-api-key-0123456789"}
+                }
+            }
+        });
+        std::fs::write(profile.join("config.yaml"), cfg.to_string()).unwrap();
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_home = profile.clone();
+        let gw_root = hermes_runtime::paths::canonical(workspace.path()).unwrap();
+        let gw_task = tokio::spawn(async move {
+            let _ = serve_on_listener_with_options(
+                gw_listener,
+                Some(gw_home),
+                gw_root,
+                "test-api-key-0123456789".to_owned(),
+                "127.0.0.1".to_owned(),
+                Vec::new(),
+                Vec::new(),
+                Arc::new(McpPool::new()),
+                Duration::from_secs(HTTP_HEADER_TIMEOUT_SECS),
+                Duration::from_secs(HTTP_BODY_TIMEOUT_SECS),
+            )
+            .await;
+        });
+
+        let run_turn = |history: &[Value], input: &str| {
+            let payload = json!({
+                "input": input,
+                "session_id": "sess-caller-compact",
+                "conversation_history": history,
+            });
+            async move {
+                let (st, body) = http_call(
+                    gw_addr,
+                    "POST",
+                    "/v1/runs",
+                    Some("test-api-key-0123456789"),
+                    Some(&payload),
+                )
+                .await;
+                assert_eq!(st, 200, "{body}");
+                let run: Value = serde_json::from_str(&body).unwrap();
+                let run_id = run["run_id"].as_str().unwrap().to_owned();
+                let (st, sse) = http_call(
+                    gw_addr,
+                    "GET",
+                    &format!("/v1/runs/{run_id}/events"),
+                    Some("test-api-key-0123456789"),
+                    None,
+                )
+                .await;
+                assert_eq!(st, 200, "{sse}");
+                let events = parse_sse_events(&sse);
+                assert!(
+                    events.iter().any(|e| e["event"] == "run.completed"),
+                    "run failed to complete: {events:?}"
+                );
+            }
+        };
+
+        // Seed 24 messages of ~1KB each (~24KB + ~28KB system/tools prefix = ~13K tokens > 12K threshold).
+        // After Run 1 compacts the middle, the kept tail + head + summary drops well below 12K
+        // tokens so Runs 2 and 3 reuse the cached summary with 0 extra summary calls.
+        let big = "x".repeat(1000);
+        let mut history: Vec<Value> = (0..24usize)
+            .map(|i| {
+                let role = if i.is_multiple_of(2) {
+                    "user"
+                } else {
+                    "assistant"
+                };
+                json!({"role": role, "content": format!("turn-{i}: {big}")})
+            })
+            .collect();
+
+        // Run 1: over threshold -> compacts once (Summary #1).
+        run_turn(&history, "next-1").await;
+        assert_eq!(summary_calls.load(Ordering::SeqCst), 1);
+
+        // Run 2 & Run 3: caller appends short turns and resends full raw history -> cache hits,
+        // NO additional summary calls!
+        history.push(json!({"role": "user", "content": "next-1"}));
+        history.push(json!({"role": "assistant", "content": "ok"}));
+        run_turn(&history, "next-2").await;
+        assert_eq!(
+            summary_calls.load(Ordering::SeqCst),
+            1,
+            "Run 2 must reuse cached summary instead of re-summarizing"
+        );
+
+        history.push(json!({"role": "user", "content": "next-2"}));
+        history.push(json!({"role": "assistant", "content": "ok"}));
+        run_turn(&history, "next-3").await;
+        assert_eq!(
+            summary_calls.load(Ordering::SeqCst),
+            1,
+            "Run 3 must reuse cached summary instead of re-summarizing"
+        );
+        {
+            let turns = recorded_turn_reqs.lock().unwrap();
+            let run3_msgs = turns.last().unwrap()["messages"].as_array().unwrap();
+            assert!(
+                run3_msgs.iter().any(|m| {
+                    m["content"]
+                        .as_str()
+                        .is_some_and(|c| c.contains("Summary #1"))
+                }),
+                "Run 3 must see cached Summary #1: {run3_msgs:?}"
+            );
+        }
+
+        // Run 4: append enough large turns to push compacted prefix + new tail past 2500 tokens
+        // again -> triggers 2nd compaction folding Summary #1 into Summary #2.
+        history.push(json!({"role": "user", "content": "next-3"}));
+        history.push(json!({"role": "assistant", "content": "ok"}));
+        for k in 0..14usize {
+            let role = if k.is_multiple_of(2) {
+                "user"
+            } else {
+                "assistant"
+            };
+            history.push(json!({"role": role, "content": format!("extra-{k}: {big}")}));
+        }
+        run_turn(&history, "next-4").await;
+        assert_eq!(
+            summary_calls.load(Ordering::SeqCst),
+            2,
+            "Run 4 should fold previous summary + new turns into Summary #2"
+        );
+        {
+            let sums = recorded_summary_reqs.lock().unwrap();
+            let sum2_prompt = sums[1]["messages"][1]["content"].as_str().unwrap();
+            assert!(
+                sum2_prompt.contains("Summary #1"),
+                "2nd summarizer call must fold Summary #1 instead of re-summarizing raw prefix"
+            );
+        }
+
+        // Run 5: append another short turn -> reuses Summary #2 with zero new summary calls!
+        history.push(json!({"role": "user", "content": "next-4"}));
+        history.push(json!({"role": "assistant", "content": "ok"}));
+        run_turn(&history, "next-5").await;
+        assert_eq!(
+            summary_calls.load(Ordering::SeqCst),
+            2,
+            "Run 5 must reuse folded Summary #2"
+        );
+
+        // Run 6: caller edits an earlier message inside the summarized prefix -> digest mismatch
+        // invalidates cache and triggers a fresh summary call (#3).
+        history[1] = json!({"role": "assistant", "content": format!("edited-turn-1: {big}")});
+        run_turn(&history, "next-6").await;
+        assert_eq!(
+            summary_calls.load(Ordering::SeqCst),
+            3,
+            "Editing earlier history must invalidate cached summary and re-summarize"
+        );
+
+        gw_task.abort();
+        llm_task.abort();
     }
 }
