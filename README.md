@@ -18,7 +18,7 @@ A fast, standalone Rust implementation of [Hermes Agent](https://github.com/Nous
   - OpenAI-compatible Chat Completions (streaming & non-streaming), OpenAI Responses API, Anthropic Messages (API key & OAuth), AWS Bedrock (Converse REST + SigV4/Bearer + Guardrails + Mantle Responses), Google Vertex AI (Service Account RS256 JWT & ADC), NVIDIA NIM, 32 named key-based providers, and OAuth refresh (`openai-codex`, `nous`, `xai-oauth`, `qwen-oauth`, `minimax-oauth`).
   - Multimodal image input across OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and AWS Bedrock Converse.
 - **Built-in tools & MCP**:
-  - Workspace-scoped file tools (`read_file` with image detection, document text extraction, and symlink/reparse checks, `search_files`, atomic `write_file` & `patch` on Linux, macOS, and Windows), local `terminal` (Linux/macOS with persistent shell state & `process_manage`/PTY; Windows foreground `cmd.exe` with Win32 Job Object process-tree cleanup, without `background`/`process_manage` or persistent shell env between calls), embedded RustPython `execute_code` kernel with native pure-Rust Office helpers (`xlsx_read`/`xlsx_write`, `docx_read`/`docx_write`, `pptx_read`/`pptx_write` — no external Python or MS Office required), `delegate_task` subagents (with nested depth, `list`/`steer`/`stop`/`continue`), `memory`, `todo_list`, `session_search`, `clarify`, `skills_list`/`skill_view`/`skill_manage`, `cronjob_manage`, `web_search`/`web_extract` (10 backends + keyless failover + website blocklist), `browser_cdp`, `vision_analyze`, `image_generate` (FAL.ai), `text_to_speech` (HTTP & local command), and `x_search` (xAI Responses).
+  - Workspace-scoped file tools (`read_file` with image detection, document extraction including a bounded pure-Rust PDF fallback, and symlink/reparse checks, `search_files`, atomic `write_file` & `patch` on Linux, macOS, and Windows), local `terminal` (Linux/macOS with persistent shell state & `process_manage`/PTY; Windows foreground `cmd.exe` with Win32 Job Object process-tree cleanup, without `background`/`process_manage` or persistent shell env between calls), persistent `execute_code` kernel (system CPython on Linux/macOS/Windows; automatic embedded RustPython fallback on Windows and optional `--features embedded-python` on Unix) with native pure-Rust document helpers (`xlsx_read`/`xlsx_write`, `docx_read`/`docx_write`, `pptx_read`/`pptx_write`, `pdf_read` — no MS Office required), `delegate_task` subagents (with nested depth, `list`/`steer`/`stop`/`continue`), `memory`, `todo_list`, `session_search`, `clarify`, `skills_list`/`skill_view`/`skill_manage`, `cronjob_manage`, `web_search`/`web_extract` (10 backends + keyless failover + website blocklist), `browser_cdp`, `vision_analyze`, `image_generate` (FAL.ai), `text_to_speech` (HTTP & local command), and `x_search` (xAI Responses).
   - Full MCP client (`stdio`, Streamable HTTP, and legacy `sse`) with cancellation (`notifications/cancelled`), session recovery, resources, prompts, media caching, disk spillover, and OAuth bearer tokens.
 - **Security & approvals**:
   - Dangerous-command detector, allow/deny policies, hardline safety floor, secret redaction before persistence, SSRF protection (`url_safety`), and configurable `security.website_blocklist`.
@@ -78,11 +78,15 @@ Expand-Archive -LiteralPath $Archive -DestinationPath $InstallDir
 
 ### Build from Source
 
-Requires Rust `1.95+` (release builds use Rust `1.100.0`):
+Requires Rust `1.100+` (workspace MSRV `1.100`):
 
 ```bash
 cargo build --release --locked -p hermes-cli
 ./target/release/hsr --help
+
+# Optional on Linux/macOS: bundle the embedded RustPython fallback into `hsr`
+# (enabled automatically on Windows; default Linux/macOS builds use system `python3`)
+cargo build --release --locked -p hermes-cli --features embedded-python
 ```
 
 ## Quick Start
@@ -162,6 +166,7 @@ An entry applies only when its `base_url` equals the active base URL (a trailing
 | `hsr profile <check\|migrate>` | Inspect a profile directory and prepare a verified migration copy (Linux). |
 | `hsr cron <list\|add\|edit\|pause\|resume\|run\|cancel\|remove\|status\|runs\|incidents\|notepad\|doctor\|tick\|preview>` | Manage and execute local scheduled jobs in the shared `cron/jobs.json` / `executions.db` / `notepad.db` format. |
 | `hsr config set <key> <value>` | Update nested keys in the selected profile's `config.yaml`. |
+| `hsr gateway run [--host] [--port] [--key]` | Run the local HTTP/SSE Runs API server (`127.0.0.1:8642` by default: `/health`, `/v1/runs`, `/events`, `/stop`, `/clarify`, caller-history compaction prefix cache). |
 | `hsr owner` | Run the local session authority daemon for the selected profile (Unix socket / Windows loopback TCP). |
 
 Inside interactive `hsr chat`, available slash commands include `/help`, `/new`, `/sessions`, `/resume`, `/model`, `/compress` (`/compact`), `/yolo`, `/retry`, `/ui [inline|tui|plain]`, `/browser`, `/skills`, `/<skill>`, `/clear`, `/reset`, `/undo`, `/copy`, and `/exit`, alongside `@` context refs (`@file`, `@folder`, `@diff`, `@staged`, `@git`, `@url`) and local `!<cmd>`.
@@ -174,7 +179,7 @@ hermes-rs/
 │   ├── hermes-core/     # Protocol primitives (UTF-8 chunk-safe SSE decoder)
 │   ├── hermes-runtime/  # Config, providers, OAuth, SQLite storage, compaction, tools, MCP, cron, turn loop
 │   ├── hermes-cli/      # `hsr` executable, REPL/TUI, approvals, session owner, subcommands
-│   └── hermes-gui/      # Standalone GPUI desktop app (`hsr-gui`) with embedded owner & Python worker
+│   └── hermes-gui/      # Standalone GPUI desktop app (`hsr-gui`) with embedded owner (and Python worker on Windows / `--features embedded-python`)
 ├── compat/              # Local fixture model server, Python end-to-end compat suite, release packaging
 ├── docs/                # Extension interface docs and migration plans
 └── examples/            # Python SDK wrapper (`--events-json`) and MCP plugin example

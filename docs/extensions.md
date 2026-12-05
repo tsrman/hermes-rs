@@ -2,12 +2,13 @@
 
 Rust-версия Hermes запускает штатные сценарии без установленного Python. Пользовательские расширения и интеграции с Python работают через **изолированные внешние процессы с версионированными контрактами**, а не через загрузку Python-модулей внутрь процесса агента.
 
-Поддерживаются четыре точки расширения:
+Поддерживаются пять точек расширения (основной бинарник — `hsr`; в ранних версиях до `v0.5.1` назывался `hermes`):
 
 1. **Markdown-навыки (`skills/`)** — декларативные инструкции и справочные материалы.
-2. **Пользовательские инструменты и ресурсы через MCP** — внешний процесс (Python или любой другой язык) по JSON-RPC 2.0 (`stdio` или `Streamable HTTP`).
-3. **Программные вычисления на Python (`execute_code`)** — опциональное ядро Python с RPC-мостом `hermes_tools`.
-4. **Программный запуск агента из Python (замена `AIAgent`)** — версионированный поток JSON Lines (`hermes chat --events-json`) и лёгкая Python SDK-обёртка.
+2. **Пользовательские инструменты, ресурсы и промпты через MCP** — внешний процесс или HTTP-сервер (Python или любой другой язык) по JSON-RPC 2.0 (`stdio`, `Streamable HTTP` или legacy `sse`).
+3. **Программные вычисления на Python (`execute_code`)** — постоянное ядро системного CPython (Linux, macOS, Windows) или встроенного песочного RustPython (по умолчанию на Windows, опционально `--features embedded-python` на Unix) с RPC-мостом `hermes_tools` и нативными Rust-хелперами (`xlsx`, `docx`, `pptx`, `pdf_read`).
+4. **Программный запуск агента из Python (замена `AIAgent`)** — версионированный поток JSON Lines (`hsr chat --events-json`) и лёгкая Python SDK-обёртка.
+5. **Локальный HTTP/SSE Runs API (`hsr gateway run`)** — сервис `POST /v1/runs`, `GET /v1/runs/{id}/events`, `/stop`, `/clarify` для внешних оркестраторов и релеев (с кэшем сжатия `conversation_history` по SHA-256 префиксу).
 
 ---
 
@@ -24,7 +25,7 @@ Rust-версия Hermes запускает штатные сценарии бе
 
 ## 2. Пользовательские инструменты и ресурсы на Python (MCP)
 
-Основной способ добавить собственные инструменты на Python — подключить их как MCP-сервер в `config.yaml` выбранного профиля. Клиент реализует MCP JSON-RPC 2.0 (`protocolVersion: 2025-06-18`) поверх `stdio` и `Streamable HTTP`.
+Основной способ добавить собственные инструменты на Python — подключить их как MCP-сервер в `config.yaml` выбранного профиля. Клиент реализует MCP JSON-RPC 2.0 (`protocolVersion: 2025-06-18`) поверх `stdio`, `Streamable HTTP` и legacy `sse`.
 
 Пример конфигурации профиля (`<HERMES_HOME>/config.yaml`) с готовым примером [python_mcp_plugin.py](../examples/extensions/python_mcp_plugin.py):
 
@@ -47,18 +48,25 @@ mcp_servers:
 - **Ограничение доступа к профилю и окружению**: дочерний процесс получает только минимальный список базовых переменных (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `TERM`, `SHELL`, `TMPDIR`/`TEMP`/`TMP` и Windows-эквиваленты) плюс явный словарь `mcp_servers.<имя>.env`. Ключи модели (`HERMES_API_KEY`, `OPENAI_API_KEY` и т. п.), `HERMES_HOME` и посторонние переменные родителя процессу плагина не передаются.
 - **Отмена и очистка процессов**: при `Ctrl+C`, отмене через локального владельца или таймауте вызова CLI отправляет серверу `notifications/cancelled` (`{"requestId": <id>, "reason": "caller cancelled"}`) и после завершения хода останавливает всю группу процессов сервера (включая порождённых потомков).
 - **Отсутствие интерпретатора**: если `command` (например `python3` или указанный виртуальный интерпретатор) не найден, `hermes` не падает — он выводит предупреждение `MCP server "<имя>" is unavailable: ...` (в `--events-json` это событие `warning`), пропускает этот сервер и продолжает ход со встроенными инструментами и остальными серверами.
-- **Ограничения**: не перенесены `prompts`, `sampling`, `elicitation`, OAuth, транспорт SSE, кэш двоичных/медиа-ресурсов (`MEDIA:`) и перезапуск упавшего stdio-сервера внутри хода.
+- **Поддержанные возможности**: `tools/list`, `tools/call`, `resources` (`tools.resources`), `prompts` (`tools.prompts`), OAuth Bearer-токены (`<профиль>/mcp_oauth/<сервер>.json`, `auth.json`), кэш медиа-блоков `MEDIA:` и бинарных ресурсов (`<профиль>/cache/documents`), дисковый spillover крупных ответов (`<профиль>/cache/spillover`, `<persisted-output>`), постоянный пул `McpPool` между ходами в REPL/owner/GUI/gateway с авто-переподключением упавших stdio-серверов (`ensure_healthy`) и обновлением истёкшей HTTP-сессии.
+- **Ограничения**: не перенесены `sampling`, `elicitation` и подписки `resources/subscribe`.
 
 ---
 
 ## 3. Программные вычисления на Python (`execute_code`)
 
-Инструмент `execute_code` поднимает опциональный процесс `python3` (из `VIRTUAL_ENV` / `CONDA_PREFIX` или `PATH`) и передаёт ячейки кода по сокетной паре (дескриптор 3). Модуль `hermes_tools` внутри скрипта возвращает вызовы обратно в Rust через обычную таблицу инструментов (с теми же одобрениями, `approvals.deny`, редактированием секретов и проверками путей).
+Инструмент `execute_code` поддерживает два бэкенда с общим RPC-мостом `hermes_tools`, который пересылает вызовы обратно в Rust через обычную таблицу инструментов (с теми же одобрениями, `approvals.deny`, редактированием секретов и проверками путей) и предоставляет нативные Rust-хелперы `xlsx_read`/`xlsx_write`, `docx_read`/`docx_write`, `pptx_read`/`pptx_write`, `pdf_read`:
 
-- **Границы доступа**: окружение фильтруется как в `terminal` — ключи моделей (`HERMES_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` и др.) не передаются. Каждая ячейка требует отдельного подтверждения `RunCode` (кроме `--yolo` / `approvals.mode: off`).
-- **Отсутствие интерпретатора**: при отсутствии `python3` в `PATH` и виртуальных окружениях инструмент не роняет процесс, а возвращает структурированный ответ:
-  `{"status": "error", "error": "No python3 was found on PATH (or in the active VIRTUAL_ENV / CONDA_PREFIX).", "tool_calls_made": 0, "duration_seconds": 0}`.
-- **Платформы**: только Unix (Linux и macOS).
+- **Системный CPython** (по умолчанию на Linux, macOS и Windows при наличии `python3` / `python.exe` в `VIRTUAL_ENV`, `CONDA_PREFIX` или `PATH`):
+  - на Unix — обмен по сокетной паре (дескриптор 3) в своей группе процессов;
+  - на Windows — обмен по локальному TCP `127.0.0.1` с 256-битным токеном (ограниченное чтение рукопожатия 4096 байт) и очисткой дерева процессов через Win32 Job Object.
+  - Каждая ячейка требует подтверждения `RunCode` (по политике `approvals.code`, кроме `--yolo` / `approvals.mode: off`).
+- **Встроенное песочное ядро RustPython** (`embedded_python.rs`):
+  - на Windows включено всегда — используется автоматически при отсутствии системного Python или при `HERMES_PYTHON_ENGINE=embedded`;
+  - на Linux и macOS вынесено за опциональную Cargo-фичу `--features embedded-python` (релизные и дефолтные сборки Linux/macOS собираются без RustPython для компактности бинарника). Если в сборке без этой фичи явно задать `HERMES_PYTHON_ENGINE=embedded` (или `rustpython`), инструмент возвращает явную ошибку (fail-closed) и не откатывается молча на системный `python3`.
+- **Границы доступа**: окружение фильтруется как в `terminal` — ключи моделей (`HERMES_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENROUTER_API_KEY` и др.) не передаются.
+- **Отсутствие интерпретатора**: при отсутствии системного Python (и без встроенного fallback) инструмент не роняет процесс, а возвращает структурированный ответ `{"status": "error", "error": "...", "tool_calls_made": 0, "duration_seconds": 0}`.
+- **Платформы**: Linux, macOS и Windows.
 
 ---
 
@@ -130,8 +138,8 @@ second = client.run_turn(
 | Скрипты, вызывающие `AIAgent.run_conversation` | Класс `AIAgent`, синхронные Python-колбэки событий | Замена через `--events-json` / SDK | Перейти на `hermes chat --events-json` или [hermes_sdk.py](../examples/extensions/hermes_sdk.py); при необходимости хранить историю в профиле через `--save-session` / `--resume` |
 | Хуки жизненного цикла (`plugins/`, `hooks/`: `pre_tool_call`, `post_turn` и др.) | Прямая мутация сообщений, аргументов и состояния `AIAgent` в памяти | Не поддержано | Перенести проверку/логику во внешний MCP-инструмент, политику `approvals.*` или обёртку поверх `--events-json` (хуки мутации внутри цикла хода в CLI не предусмотрены) |
 | Плагины памяти (`memory_provider`, `holographic`, `fact_store`) | Python-интерфейс `MemoryProvider`, прямое чтение контекста хода | Не поддержано | Оставаться на встроенной памяти `MEMORY.md`/`USER.md` или вынести внешнее хранилище фактов в MCP-сервер (с инструментами поиска/записи) |
-| Платформенные адаптеры (Telegram, Discord, Slack и др.) | `plugins/platforms/`, `gateway/` | Не поддержано (этап 6) | Перенос в Rust gateway на этапе 6 или подключение внешнего бота-моста через `hermes chat --events-json` / `hermes owner` |
-| Пользовательские провайдеры LLM (`providers/`) | Классы адаптеров и хуки модификации тела/сообщений | Частично (`providers:` / `custom_providers:`) | Для OpenAI/Anthropic/Responses-совместимых API описать маршрут в `providers:` (`base_url`, `extra_body`, `extra_headers`); провайдеры с переписыванием сообщений (NVIDIA, кастомный OAuth) требуют реализации в `hermes-runtime` или локального HTTP-прокси |
+| Платформенные адаптеры (Telegram, Discord, Slack и др.) | `plugins/platforms/`, `gateway/` | Частично (`hsr gateway run` HTTP/SSE API готов; адаптеры — этап 6) | Для HTTP/SSE-интеграций использовать `hsr gateway run`; платформенные адаптеры переносятся на этапе 6 (или подключаются внешним мостом поверх `hsr gateway run` / `--events-json` / `hsr owner`) |
+| Пользовательские провайдеры LLM (`providers/`) | Классы адаптеров и хуки модификации тела/сообщений | Частично (`providers:` / `custom_providers:`, NVIDIA NIM, Bedrock, Vertex и встроенный OAuth поддержаны) | Для OpenAI/Anthropic/Responses-совместимых API описать маршрут в `providers:` (`base_url`, `extra_body`, `extra_headers`); NVIDIA NIM и встроенные OAuth-провайдеры (`openai-codex`, `nous`, `xai-oauth`, `qwen-oauth`, `minimax-oauth`) работают из коробки; произвольные Python-классы адаптеров требуют реализации в `hermes-runtime` или локального HTTP-прокси |
 | Расширения CLI/TUI (`quick_commands`, кастомные slash-команды, `display.*`) | Внутренний цикл `cli.py` / Ink TUI | Не поддержано | Использовать внешние shell-алиасы или обёртку поверх CLI; для `quick_commands` и `inline_shell` требуется отдельное решение по политике подтверждений |
 
 ---
