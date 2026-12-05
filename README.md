@@ -213,6 +213,7 @@ HERMES_API_KEY=test target/debug/hsr chat --oneshot \
 - **Compatibility Matrix**: [compat/matrix.md](compat/matrix.md) — detailed feature parity status against upstream `NousResearch/hermes-agent`.
 - **Compatibility & Release Guide**: [compat/README.md](compat/README.md) — reference fixtures, installation, profile migration, and rollback procedures.
 - **Extensions & Python Integration**: [docs/extensions.md](docs/extensions.md) — Markdown skills, MCP servers, `execute_code`, and `--events-json` SDK usage.
+- **Docker & System Services**: [docs/deployment.md](docs/deployment.md) — multi-stage `Dockerfile`, `compose.yaml`, Linux `systemd` (user/system), macOS `launchd`, and Windows Scheduled Tasks.
 - **Windows Code Signing**: [docs/windows-code-signing.md](docs/windows-code-signing.md) — generating a self-signed Authenticode certificate on Linux, configuring GitHub Actions secrets, and installing the public `.cer` on Windows.
 - **Repository Guidelines**: [AGENTS.md](AGENTS.md) — build, style, testing, and security conventions.
 

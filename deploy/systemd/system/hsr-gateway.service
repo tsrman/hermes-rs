@@ -1,0 +1,35 @@
+[Unit]
+Description=Hermes Agent HTTP/SSE Gateway (hsr)
+Documentation=https://github.com/tsrman/hermes-rs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=hsr
+Group=hsr
+StateDirectory=hsr hsr/profile hsr/workspace
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/hsr/workspace
+Environment=HOME=/var/lib/hsr
+Environment=HSR_HOME=/var/lib/hsr/profile
+EnvironmentFile=/etc/hsr/gateway.env
+ExecStart=/usr/local/bin/hsr gateway run
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=30s
+KillSignal=SIGTERM
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

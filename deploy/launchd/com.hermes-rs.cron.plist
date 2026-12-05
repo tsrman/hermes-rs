@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.hermes-rs.cron</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/bin/hsr</string>
+        <string>cron</string>
+        <string>tick</string>
+    </array>
+    <key>StartInterval</key>
+    <integer>60</integer>
+    <key>ProcessType</key>
+    <string>Background</string>
+    <key>StandardOutPath</key>
+    <string>/tmp/hsr-cron.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/tmp/hsr-cron.err.log</string>
+</dict>
+</plist>

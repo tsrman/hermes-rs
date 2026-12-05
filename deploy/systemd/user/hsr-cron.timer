@@ -1,0 +1,13 @@
+[Unit]
+Description=Run Hermes Agent cron tick every minute
+Documentation=https://github.com/tsrman/hermes-rs
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=5s
+RandomizedDelaySec=5s
+Persistent=true
+Unit=hsr-cron.service
+
+[Install]
+WantedBy=timers.target

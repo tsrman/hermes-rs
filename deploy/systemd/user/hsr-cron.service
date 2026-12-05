@@ -1,0 +1,15 @@
+[Unit]
+Description=Hermes Agent Scheduled Jobs Tick (hsr cron tick)
+Documentation=https://github.com/tsrman/hermes-rs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h
+EnvironmentFile=-%h/.hsr/.env
+ExecStart=%h/.local/bin/hsr cron tick
+TimeoutStartSec=10min
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes

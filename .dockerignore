@@ -1,0 +1,17 @@
+.git
+.github
+.claude
+.env
+.hermes
+audit
+compat
+deploy
+docs
+examples
+target
+target-win
+crates/hermes-gui/target
+**/__pycache__
+**/*.pyc
+*.md
+!README.md

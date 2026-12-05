@@ -1,0 +1,133 @@
+name: Docker
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'compose.yaml'
+      - '.github/workflows/docker.yml'
+    tags:
+      - 'v[0-9]*'
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'compose.yaml'
+      - '.github/workflows/docker.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type != 'tag' && github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-smoke:
+    name: Build and smoke-test Docker image
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: hsr:smoke
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke-test CLI and gateway container
+        run: |
+          set -euo pipefail
+          docker run --rm --entrypoint hsr hsr:smoke --version
+
+          cid=$(docker run -d \
+            -p 127.0.0.1:18642:8642 \
+            -e API_SERVER_KEY=smoke-test-token-0123456789abcdef \
+            hsr:smoke)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18642/health | grep -q '"status":"ok"'; then
+              break
+            fi
+            sleep 0.5
+          done
+          curl -fsS http://127.0.0.1:18642/health | grep -q '"status":"ok"'
+
+          # Protected endpoint must reject unauthenticated requests with 401.
+          status=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+            -H 'Content-Type: application/json' \
+            -d '{"input":"ping"}' \
+            http://127.0.0.1:18642/v1/runs)
+          test "$status" = "401"
+
+          # Verify clean SIGTERM shutdown.
+          docker stop -t 10 "$cid"
+          code=$(docker inspect -f '{{.State.ExitCode}}' "$cid")
+          test "$code" = "0"
+
+  publish:
+    name: Publish multi-arch image to GHCR
+    needs: [build-and-smoke]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          repo_lc="${REPO,,}"
+          ver="${TAG#v}"
+          minor="${ver%.*}"
+          {
+            echo "tags<<EOF"
+            echo "ghcr.io/${repo_lc}:${TAG}"
+            echo "ghcr.io/${repo_lc}:${ver}"
+            echo "ghcr.io/${repo_lc}:${minor}"
+            echo "ghcr.io/${repo_lc}:latest"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
