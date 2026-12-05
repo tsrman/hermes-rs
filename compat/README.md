@@ -137,8 +137,8 @@ CLI оценивает размер запроса по байтам и отпр
 ## Поиск, правки и запуск команд
 
 - `search_files` ищет по регулярному выражению в UTF-8-файлах или по маске имени. Результаты содержат пути относительно рабочей папки. Поддерживаются `limit`, `offset`, контекст вокруг совпадений и подсчёт совпавших строк по файлам. При обходе пропускаются скрытые файлы, защищённые пути и символические ссылки.
-- `patch` заменяет точный фрагмент `old_string` на `new_string` в существующем файле до 64 КиБ. Для нескольких совпадений требуется `replace_all: true`. Действуют те же подтверждение и проверка исходной версии, что и для `write_file`. Rust CLI-бета поддерживает режим точной замены. Формат V4A, нечёткое сопоставление и автоматический линтинг остаются возможностями Python.
-- `terminal` доступен в интерактивном CLI на Linux и macOS при `terminal.backend: local`. При отсутствии настройки учитывается `TERMINAL_ENV` из окружения, затем из `.env` профиля. По умолчанию используется `local`. Перед однократным запуском CLI показывает команду и рабочую папку. Команда выполняется через `/bin/sh` с правами пользователя, в выбранной папке проекта и с минимальным окружением. Таймаут выполнения по умолчанию составляет 180 секунд, допустимый диапазон от 1 до 600 секунд. При завершении, таймауте или отмене CLI завершает оставшиеся процессы в группе команды.
+- `patch` заменяет фрагмент `old_string` на `new_string` в существующем файле до 1 МиБ с точным и нечётким сопоставлением (`fuzzy.rs`, 9 стратегий), проверкой синтаксиса JSON/YAML после правки и защитой от перезаписи бинарных файлов/SQLite sidecar. Для нескольких совпадений требуется `replace_all: true`. Действуют те же подтверждение и проверка исходной версии, что и для `write_file`. Формат V4A остаётся возможностью Python.
+- `terminal` доступен при `terminal.backend: local` (или `TERMINAL_ENV` из окружения / `.env` профиля; по умолчанию `local`). На Linux и macOS команда выполняется через `/bin/sh` с сохранением окружения/каталога между вызовами (`TERMINAL_LOCAL_PERSISTENT`), поддержкой `background=true`, `pty=true` и `process_manage`, с завершением всей группы процессов при таймауте/отмене. На Windows команда выполняется через `cmd.exe /D /C` с проверкой `workdir` и очисткой всего дерева процессов через Win32 Job Object. Таймаут выполнения по умолчанию составляет 180 секунд, допустимый диапазон от 1 до 600 секунд.
 
 После сборки `cargo build --locked -p hermes-cli` запустите `python3 -m unittest -v compat.test_file_tools` на Linux или macOS. Для проверки только запуска команд укажите `compat.test_file_tools.TerminalToolTest`. Чтобы проверить бинарник из архива, задайте его путь в `HERMES_TEST_BINARY`.
 
@@ -176,7 +176,7 @@ fallback_providers:
 
 ## Установка CLI из GitHub Releases
 
-Выберите цель из артефактов опубликованного тега и скачайте архив вместе с файлом SHA-256. `v0.7.0`, `v0.6.0`, `v0.5.4`, `v0.5.3`, `v0.5.2`, `v0.5.1`, `v0.5.0`, `v0.4.0`, `v0.3.1`, `v0.3.0` и `v0.2.0` включают все цели из таблицы. `v0.1.0` доступен для Linux x86_64 GNU и musl. Начиная с `v0.5.1` бинарник в архиве называется `hsr` (`hsr.exe`), а начиная с `v0.5.2` сами архивы называются `hsr-*` (в более ранних версиях — `hermes-*`).
+Выберите цель из артефактов опубликованного тега и скачайте архив вместе с файлом SHA-256. Все релизы от `v0.2.0` до актуального `v0.7.31` включают все цели из таблицы (`v0.1.0` доступен для Linux x86_64 GNU и musl). Начиная с `v0.5.1` бинарник в архиве называется `hsr` (`hsr.exe`), а начиная с `v0.5.2` сами архивы называются `hsr-*` (в более ранних версиях — `hermes-*`). Начиная с `v0.7.30` релизные бинарники Linux и macOS собираются без встроенного RustPython (используют системный `python3`), а Windows-сборка продолжает включать встроенный RustPython как fallback.
 
 | Система | Цель |
 | --- | --- |
@@ -189,7 +189,7 @@ fallback_providers:
 Для Linux и macOS используйте архив `.tar.gz`.
 
 ```bash
-tag=v0.7.0
+tag=v0.7.31
 target=x86_64-unknown-linux-gnu
 archive="hsr-${tag#v}-$target.tar.gz"
 url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
@@ -213,7 +213,7 @@ url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
 Для Windows используйте `.zip` и распакуйте его в PowerShell.
 
 ```powershell
-$Tag = 'v0.7.0'
+$Tag = 'v0.7.31'
 $Archive = "hsr-$($Tag.Substring(1))-x86_64-pc-windows-msvc.zip"
 $Url = "https://github.com/tsrman/hermes-rs/releases/download/$Tag"
 Invoke-WebRequest "$Url/$Archive" -OutFile $Archive
@@ -225,7 +225,7 @@ Expand-Archive -LiteralPath $Archive -DestinationPath $InstallDir
 & (Join-Path $InstallDir 'hsr.exe') --help
 ```
 
-Устанавливайте каждую версию в свой каталог. Для обновления или возврата запускайте бинарник нужной версии по его пути. Профиль выбирается отдельно через `HERMES_HOME` или `-p`. По умолчанию в Windows используется `%USERPROFILE%\.hermes`.
+Устанавливайте каждую версию в свой каталог. Для обновления или возврата запускайте бинарник нужной версии по его пути. Профиль выбирается отдельно через `HSR_HOME` / `HERMES_HOME` или `-p`. По умолчанию используется `~/.hsr` (в Windows — `%USERPROFILE%\.hsr`).
 
 Используйте отдельный профиль для [миграции](#предварительная-проверка-и-миграция-профиля) и [контрольного возврата на Python](#контрольный-возврат-на-python).
 
@@ -244,8 +244,8 @@ Workflow [Release CLI](../.github/workflows/release-cli.yml) проверяет 
 output="$(mktemp -d)"
 bash compat/package_cli_release.sh x86_64-unknown-linux-gnu "$output"
 bash compat/package_cli_release.sh x86_64-unknown-linux-musl "$output"
-python3 -m compat.smoke_cli_release "$output/hsr-0.7.0-x86_64-unknown-linux-gnu.tar.gz" debian:trixie-slim
-python3 -m compat.smoke_cli_release "$output/hsr-0.7.0-x86_64-unknown-linux-musl.tar.gz" alpine:3.24.2
+python3 -m compat.smoke_cli_release "$output/hsr-0.7.31-x86_64-unknown-linux-gnu.tar.gz" debian:trixie-slim
+python3 -m compat.smoke_cli_release "$output/hsr-0.7.31-x86_64-unknown-linux-musl.tar.gz" alpine:3.24.2
 ```
 
 Проверка запускает распакованный бинарник в контейнере без Python. Она проверяет отклонение недоверенного сертификата и успешный запрос к локальному HTTPS-имитатору после подключения тестового корня как системного хранилища. Затем проверяет сохранение сессии, `--resume` и поиск по истории.

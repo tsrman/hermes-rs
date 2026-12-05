@@ -6,12 +6,12 @@ This crate is a member of the root Cargo workspace (sharing the root `Cargo.lock
 
 ## Architecture
 
-- `hsr-gui` is a standalone binary that embeds `hermes-cli` (`owner` and `__embedded-python` subcommands) and connects to the shared local session owner (`hermes-runtime::local_owner`) without requiring a separate `hsr` binary.
+- `hsr-gui` is a standalone binary that embeds `hermes-cli` (`owner`, plus `__embedded-python` on Windows and Unix `--features embedded-python` builds; default Linux/macOS builds use system `python3`) and connects to the shared local session owner (`hermes-runtime::local_owner`) without requiring a separate `hsr` binary.
 - **Unix (Linux/macOS):** Unix domain socket `<profile>/rust-owner/owner.sock` with profile-scoped `owner.lock`.
 - **Windows:** Authenticated loopback TCP (`127.0.0.1:<port>` stored in `<profile>/rust-owner/owner.addr` with a 256-bit per-owner token).
 - Protocol v2 supports profile discovery, session list/search/delete, transcript loading, streaming turn execution with sequenced event replay (`SubscribeTurn { after_seq }`), cancellation, and interactive tool approval survival across UI reconnects.
 - Sessions created in `hsr-gui` are written to the same `<profile>/state.db` and can be resumed directly in `hsr chat --resume <id>`.
-- Built-in desktop features include Setup & Settings (OAuth login and bundled skills sync), project folder picker, file and clipboard image attachments, `@`/`/` autocomplete, extended Markdown (GFM tables, task lists, footnotes, callouts, `<details>`), native LaTeX math rendering, native Mermaid vector diagrams, and quote-in-reply (`Ctrl+Shift+Q`).
+- Built-in desktop features include Setup & Settings (OAuth login and bundled skills sync), project folder picker (with Windows verbatim `\\?\` path normalization), file and clipboard image attachments, `@`/`/` autocomplete, extended Markdown (GFM tables, task lists, footnotes, callouts, `<details>`), native LaTeX math rendering, native Mermaid vector diagrams, cross-block feed text selection, and quote-in-reply (`Ctrl+Shift+Q`).
 
 ## System Dependencies
 
