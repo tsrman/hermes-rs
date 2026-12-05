@@ -623,6 +623,7 @@ pub(crate) async fn run_gateway_turn<E, A, F>(
     request: ChatRequest,
     session_history: &mut hermes_runtime::turn::TurnHistory,
     db_session_id: &mut Option<String>,
+    caller_compaction: &mut Option<hermes_runtime::turn::CallerCompaction>,
     caller_history: Option<Vec<serde_json::Value>>,
     mcp_pool: &McpPool,
     cancel_flag: &std::sync::atomic::AtomicBool,
@@ -673,15 +674,24 @@ where
         Some(writer) => writer.take_history(),
         None => session_history.clone(),
     };
-    if let Some(messages) = caller_history.filter(|messages| !messages.is_empty()) {
-        // The caller's conversation replaces the stored one for this run.
-        history.replace_messages(messages);
+    let caller_seed = if let Some(messages) = caller_history.filter(|messages| !messages.is_empty())
+    {
+        // The caller's conversation replaces the stored one for this run, reusing any cached
+        // summary prefix whose digest still matches the leading raw messages (issue #36).
+        let seed = history.replace_messages_with_cache(messages, caller_compaction.as_ref());
+        if !seed.cache_hit() {
+            *caller_compaction = None;
+        }
         if let Some(writer) = writer.as_mut() {
             writer.use_caller_history();
         }
-    } else if let Some(writer) = writer.as_mut() {
-        writer.carry_history();
-    }
+        Some(seed)
+    } else {
+        if let Some(writer) = writer.as_mut() {
+            writer.carry_history();
+        }
+        None
+    };
 
     let model = request
         .model_override
@@ -804,7 +814,7 @@ where
     };
 
     let mut approve = approve;
-    let _ = until_cancelled(
+    let estimate_compaction = until_cancelled(
         cancel,
         history.compact(
             home,
@@ -820,6 +830,13 @@ where
         ),
     )
     .await;
+    if matches!(estimate_compaction, Some(CompactionOutcome::Applied)) {
+        if let Some(seed) = &caller_seed {
+            if let Some(updated) = history.caller_compaction(seed) {
+                *caller_compaction = Some(updated);
+            }
+        }
+    }
     let mut retried = false;
     let mut saw_iteration_limit = false;
     let mut iteration_summary = String::new();
@@ -883,6 +900,13 @@ where
             ),
         )
         .await;
+        if matches!(compaction, Some(CompactionOutcome::Applied)) {
+            if let Some(seed) = &caller_seed {
+                if let Some(updated) = history.caller_compaction(seed) {
+                    *caller_compaction = Some(updated);
+                }
+            }
+        }
         if !matches!(compaction, None | Some(CompactionOutcome::Applied)) {
             break result;
         }

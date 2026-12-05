@@ -11,7 +11,9 @@ use crate::compaction::{
     build_verbatim_user_section, merge_summary_into_tail_row, messages_bytes,
     plan_summary_placement, CompactedHistory, CompactionSettings, PersistedSummaryPlacement,
 };
-pub use crate::compaction::{CompactionBlockReason, CompactionGuard};
+pub use crate::compaction::{
+    CallerCompaction, CallerHistorySeed, CompactionBlockReason, CompactionGuard,
+};
 use crate::file_tools::FileWorkspace;
 use crate::mcp::McpClients;
 use crate::memory_tool::{MemorySettings, MemoryTurn};
@@ -150,6 +152,29 @@ impl TurnHistory {
     pub fn replace_messages(&mut self, messages: Vec<Value>) {
         self.messages = messages;
         self.compaction = None;
+    }
+
+    /// Continue from caller-supplied `conversation_history`, reusing a cached summary prefix
+    /// when the caller's leading messages still match its digest (issue #36).
+    pub fn replace_messages_with_cache(
+        &mut self,
+        messages: Vec<Value>,
+        cache: Option<&CallerCompaction>,
+    ) -> CallerHistorySeed {
+        let (effective, seed) = match cache {
+            Some(cached) => cached.apply(messages),
+            None => CallerHistorySeed::without_cache(messages),
+        };
+        self.messages = effective;
+        self.compaction = None;
+        seed
+    }
+
+    /// Build an updated `CallerCompaction` if `self.compact(...)` produced a compaction for
+    /// the caller history seeded by `seed`.
+    pub fn caller_compaction(&self, seed: &CallerHistorySeed) -> Option<CallerCompaction> {
+        let compaction = self.compaction.as_deref()?;
+        seed.record_compaction(&self.messages, compaction)
     }
 
     pub fn capture_prompt(
