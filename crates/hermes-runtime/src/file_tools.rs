@@ -53,6 +53,8 @@ pub enum ApprovalAction {
     RunCode,
     /// Changes to skills: `content` describes every operation.
     ManageSkills,
+    /// Invocation of an MCP tool on a server with `approval: writes|ask`.
+    McpCall,
     /// Questions for the person: `content` holds them as JSON and the reply is `Answered`.
     Clarify,
 }

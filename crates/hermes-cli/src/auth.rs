@@ -5,14 +5,15 @@ use std::path::Path;
 
 use clap::Subcommand;
 use hermes_runtime::providers::oauth_login::{
-    self, canonical_login_provider, LoginOptions, LoginPrompt, SUPPORTED_LOGIN_PROVIDERS,
+    self, canonical_login_provider, mcp_server_from_auth_target, LoginOptions, LoginPrompt,
+    SUPPORTED_LOGIN_PROVIDERS,
 };
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// Authenticate with an OAuth provider (openai-codex, nous, xai-oauth, qwen-oauth, minimax-oauth, anthropic).
+    /// Authenticate with an OAuth provider (openai-codex, nous, xai-oauth, qwen-oauth, minimax-oauth, anthropic, or mcp:<server>).
     Login {
-        /// Provider name (e.g. openai-codex, codex, nous, xai-oauth, qwen-oauth, minimax-oauth, anthropic).
+        /// Provider name (e.g. openai-codex, codex, nous, xai-oauth, qwen-oauth, minimax-oauth, anthropic, mcp:<server>).
         provider: String,
         /// Use headless RFC 8628 device-code login instead of a local browser callback.
         #[arg(long)]
@@ -97,13 +98,19 @@ pub async fn run(home: &Path, command: Option<Command>) -> Result<u8, String> {
             timeout,
             mut token,
         } => {
-            let Some(canonical) = canonical_login_provider(&provider) else {
-                return Err(format!(
-                    "Unsupported auth provider '{provider}'. Supported: {}",
-                    SUPPORTED_LOGIN_PROVIDERS.join(", ")
-                ));
+            let is_mcp = mcp_server_from_auth_target(&provider).is_some();
+            let canonical = if is_mcp {
+                None
+            } else {
+                let Some(c) = canonical_login_provider(&provider) else {
+                    return Err(format!(
+                        "Unsupported auth provider '{provider}'. Supported: {}, or mcp:<server>",
+                        SUPPORTED_LOGIN_PROVIDERS.join(", ")
+                    ));
+                };
+                Some(c)
             };
-            if canonical == "anthropic" && token.is_none() {
+            if canonical == Some("anthropic") && token.is_none() {
                 print!("Enter Anthropic OAuth/setup token or API key: ");
                 let _ = io::stdout().flush();
                 let mut line = String::new();

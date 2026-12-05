@@ -204,11 +204,16 @@ pub struct SessionGrants {
     pub skills: bool,
     pub all_code: bool,
     pub keys: HashSet<String>,
+    pub mcp_tools: HashSet<String>,
 }
 
 impl SessionGrants {
     pub fn is_empty(&self) -> bool {
-        !self.edits && !self.skills && !self.all_code && self.keys.is_empty()
+        !self.edits
+            && !self.skills
+            && !self.all_code
+            && self.keys.is_empty()
+            && self.mcp_tools.is_empty()
     }
 
     pub fn merge_from(&mut self, other: &SessionGrants) {
@@ -216,6 +221,7 @@ impl SessionGrants {
         self.skills |= other.skills;
         self.all_code |= other.all_code;
         self.keys.extend(other.keys.iter().cloned());
+        self.mcp_tools.extend(other.mcp_tools.iter().cloned());
     }
 }
 
@@ -228,6 +234,8 @@ struct Grants {
     keys: HashSet<String>,
     /// Python source the person allowed to run again, exactly as it was.
     code: HashSet<String>,
+    /// MCP tool names (`mcp__<server>__<tool>`) approved for this session.
+    mcp_tools: HashSet<String>,
 }
 
 static GLOBAL: std::sync::OnceLock<ApprovalPolicy> = std::sync::OnceLock::new();
@@ -440,6 +448,7 @@ impl ApprovalPolicy {
             skills: grants.skills,
             all_code: grants.all_code,
             keys: grants.keys.clone(),
+            mcp_tools: grants.mcp_tools.clone(),
         }
     }
 
@@ -452,6 +461,7 @@ impl ApprovalPolicy {
         grants.skills |= saved.skills;
         grants.all_code |= saved.all_code;
         grants.keys.extend(saved.keys.iter().cloned());
+        grants.mcp_tools.extend(saved.mcp_tools.iter().cloned());
     }
 
     pub fn settings(&self) -> &ApprovalSettings {
@@ -947,6 +957,13 @@ impl ApprovalPolicy {
                     Verdict::Ask
                 }
             }
+            ApprovalAction::McpCall => {
+                if self.approves_all() || grants.mcp_tools.contains(&request.target) {
+                    Verdict::Allow
+                } else {
+                    Verdict::Ask
+                }
+            }
             // Questions are always put to the person.
             ApprovalAction::Clarify => Verdict::Ask,
         }
@@ -982,6 +999,9 @@ impl ApprovalPolicy {
             }
             ApprovalAction::ManageSkills => {
                 grants.skills = true;
+            }
+            ApprovalAction::McpCall => {
+                grants.mcp_tools.insert(request.target.clone());
             }
             ApprovalAction::Clarify => {}
         }
@@ -1047,6 +1067,10 @@ impl ApprovalPolicy {
                     crate::config::set_config_value(dir, "approvals.skills", "off").err()
                 });
                 (vec!["approvals.skills=off".into()], error)
+            }
+            ApprovalAction::McpCall => {
+                self.remember(request);
+                (vec![request.target.clone()], None)
             }
             ApprovalAction::Clarify => (Vec::new(), None),
         }

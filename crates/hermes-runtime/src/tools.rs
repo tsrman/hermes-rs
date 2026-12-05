@@ -73,6 +73,8 @@ pub(crate) struct ToolEnv {
     /// The skill index's description width (`skills.index_desc_limit`), which the
     /// `skill_manage` description quotes; 0 means the default of 60.
     pub skill_desc_limit: usize,
+    /// Connected MCP tools for this turn, used for direct vs. deferred `tool_search` routing.
+    pub mcp_tools: Vec<crate::mcp::McpToolInfo>,
 }
 
 impl ToolEnv {
@@ -102,6 +104,10 @@ impl ToolEnv {
             policy: options.tools.clone(),
             skills: options.system_prompt_override.is_none(),
             skill_desc_limit: 0,
+            mcp_tools: options
+                .mcp
+                .map(crate::mcp::McpClients::tool_infos)
+                .unwrap_or_default(),
         }
     }
 }
@@ -689,18 +695,39 @@ pub(crate) fn offered_schemas(env: &ToolEnv) -> Vec<Value> {
         .collect()
 }
 
+/// The schemas of directly-offered MCP tools (those not deferred behind `tool_search`).
+pub(crate) fn offered_mcp_schemas(env: &ToolEnv) -> Vec<Value> {
+    env.mcp_tools
+        .iter()
+        .filter(|tool| {
+            !env.policy
+                .is_mcp_deferred(&tool.server, &tool.exposed, tool.defer)
+        })
+        .map(|tool| tool.schema.clone())
+        .collect()
+}
+
 /// The schemas of the tools the profile defers behind the bridge, as they would be listed if
-/// they were not deferred.
+/// they were not deferred (both built-ins and deferred MCP tools).
 pub(crate) fn deferred_schemas(env: &ToolEnv) -> Vec<Value> {
     let open = ToolEnv {
         policy: env.policy.without_deferral(),
         ..env.clone()
     };
-    TOOLS
+    let mut deferred: Vec<Value> = TOOLS
         .iter()
         .filter(|tool| env.policy.allows(tool.name) && env.policy.is_deferred(tool.name))
         .filter_map(|tool| (tool.offered)(&open))
-        .collect()
+        .collect();
+    for tool in &env.mcp_tools {
+        if env
+            .policy
+            .is_mcp_deferred(&tool.server, &tool.exposed, tool.defer)
+        {
+            deferred.push(tool.schema.clone());
+        }
+    }
+    deferred
 }
 
 /// Add the bridge tools, last, as the reference lists them.
@@ -784,6 +811,7 @@ mod tests {
             }),
             // The default configuration hides the todo tool, as the reference does.
             policy: ToolPolicy::from_config(&serde_yaml::Value::Null),
+            mcp_tools: Vec::new(),
         };
         let ours: Vec<String> = offered_schemas(&env)
             .iter()

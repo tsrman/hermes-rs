@@ -1375,6 +1375,26 @@ fn mcp_servers(
                             .collect()
                     })
                     .unwrap_or_default(),
+                defer: truthy(
+                    entry
+                        .get("defer")
+                        .or_else(|| entry.get("tools").and_then(|t| t.get("defer")))
+                        .unwrap_or(&serde_yaml::Value::Null),
+                    false,
+                ),
+                sampling: truthy(
+                    entry.get("sampling").unwrap_or(&serde_yaml::Value::Null),
+                    false,
+                ),
+                elicitation: truthy(
+                    entry.get("elicitation").unwrap_or(&serde_yaml::Value::Null),
+                    false,
+                ),
+                approval: entry
+                    .get("approval")
+                    .and_then(serde_yaml::Value::as_str)
+                    .map(crate::mcp::McpApprovalMode::parse)
+                    .unwrap_or_default(),
             })
         })
         .collect()

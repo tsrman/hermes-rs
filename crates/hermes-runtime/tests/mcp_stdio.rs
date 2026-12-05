@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use hermes_runtime::mcp::{McpClients, McpServerConfig};
@@ -17,16 +16,9 @@ fn config(name: &str, timeout_secs: u64) -> McpServerConfig {
         name: name.to_owned(),
         command: "python3".to_owned(),
         args: vec!["-I".to_owned(), script.to_string_lossy().into_owned()],
-        env: BTreeMap::new(),
-        url: None,
-        headers: BTreeMap::new(),
-        transport: None,
         timeout_secs: timeout_secs as f64,
         connect_timeout_secs: 10,
-        resources: true,
-        prompts: true,
-        include: None,
-        exclude: Vec::new(),
+        ..McpServerConfig::default()
     }
 }
 

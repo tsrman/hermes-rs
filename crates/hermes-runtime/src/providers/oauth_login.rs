@@ -110,6 +110,391 @@ pub fn canonical_login_provider(raw: &str) -> Option<&'static str> {
     resolve_oauth_provider(&lowered).map(|(p, _)| p)
 }
 
+/// Extract the MCP server name from an auth target of the form `mcp:<server>`.
+pub fn mcp_server_from_auth_target(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("mcp:")
+        .or_else(|| trimmed.strip_prefix("MCP:"))?;
+    let name = rest.trim();
+    (!name.is_empty()).then_some(name)
+}
+
+fn sanitize_mcp_oauth_filename(server_name: &str) -> String {
+    server_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+fn save_mcp_oauth_file(home: &Path, server_name: &str, payload: &Value) -> Result<PathBuf, String> {
+    let dir = home.join("mcp_oauth");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    let path = dir.join(format!("{}.json", sanitize_mcp_oauth_filename(server_name)));
+    let mut staged = tempfile::Builder::new()
+        .prefix(".mcp_oauth.")
+        .suffix(".tmp")
+        .tempfile_in(&dir)
+        .map_err(|e| format!("cannot stage MCP OAuth file: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = staged
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    let text = serde_json::to_string_pretty(payload)
+        .map_err(|e| format!("cannot serialize MCP OAuth payload: {e}"))?;
+    use std::io::Write;
+    staged
+        .write_all(text.as_bytes())
+        .map_err(|e| format!("cannot write MCP OAuth file: {e}"))?;
+    staged
+        .persist(&path)
+        .map_err(|e| format!("cannot save {}: {}", path.display(), e.error))?;
+    Ok(path)
+}
+
+/// Interactive OAuth 2.1 login for an MCP server (`hsr auth login mcp:<server>`), supporting
+/// RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic
+/// Client Registration, and PKCE S256 over a local loopback callback.
+async fn login_mcp_server<F>(
+    home: &Path,
+    server_name: &str,
+    opts: LoginOptions,
+    on_prompt: &mut F,
+) -> Result<LoginResult, String>
+where
+    F: FnMut(LoginPrompt),
+{
+    let server_url = match opts
+        .portal_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(url) => url.to_owned(),
+        None => {
+            let settings = crate::config::load_chat_settings(Some(home))?;
+            settings
+                .mcp_servers
+                .into_iter()
+                .find(|s| s.name == server_name)
+                .and_then(|s| s.url)
+                .filter(|u| !u.trim().is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "MCP server '{server_name}' has no HTTP/SSE url in config.yaml (or pass `--portal-url <url>`)."
+                    )
+                })?
+        }
+    };
+    let parsed_server = reqwest::Url::parse(&server_url)
+        .map_err(|e| format!("Invalid MCP server URL '{server_url}': {e}"))?;
+    if !matches!(parsed_server.scheme(), "http" | "https") {
+        return Err("MCP server URL must use http or https.".into());
+    }
+    let origin = parsed_server.origin().ascii_serialization();
+    let client = build_http_client(&server_url)?;
+
+    // 1. RFC 9728 Protected Resource Metadata discovery (optional).
+    let prm_url = format!("{origin}/.well-known/oauth-protected-resource");
+    let prm = match client
+        .get(&prm_url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp.json::<Value>().await.ok(),
+        _ => None,
+    };
+    let issuer = prm
+        .as_ref()
+        .and_then(|v| v["authorization_servers"].as_array())
+        .and_then(|arr| arr.first())
+        .and_then(Value::as_str)
+        .map(|s| s.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| origin.clone());
+
+    // 2. RFC 8414 Authorization Server Metadata (falling back to OIDC discovery).
+    let mut as_meta = None;
+    for suffix in [
+        "/.well-known/oauth-authorization-server",
+        "/.well-known/openid-configuration",
+    ] {
+        let url = format!("{issuer}{suffix}");
+        if let Ok(resp) = client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<Value>().await {
+                    if val["authorization_endpoint"].is_string()
+                        && val["token_endpoint"].is_string()
+                    {
+                        as_meta = Some(val);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let as_meta = as_meta.ok_or_else(|| {
+        format!(
+            "Failed discovering OAuth metadata for MCP server '{server_name}' at '{issuer}/.well-known/oauth-authorization-server'."
+        )
+    })?;
+    let authorize_url = as_meta["authorization_endpoint"]
+        .as_str()
+        .ok_or("OAuth metadata missing authorization_endpoint")?
+        .to_owned();
+    let token_url = as_meta["token_endpoint"]
+        .as_str()
+        .ok_or("OAuth metadata missing token_endpoint")?
+        .to_owned();
+
+    // 3. Bind callback listener first so RFC 7591 dynamic registration receives the exact port.
+    let bind_port = opts.port.unwrap_or(0);
+    let listener = TcpListener::bind(("127.0.0.1", bind_port))
+        .await
+        .map_err(|e| format!("Cannot bind local OAuth callback on 127.0.0.1:{bind_port}: {e}"))?;
+    let actual_port = listener
+        .local_addr()
+        .map_err(|e| format!("Cannot read OAuth callback port: {e}"))?
+        .port();
+    let redirect_uri = format!("http://localhost:{actual_port}/auth/callback");
+
+    // 4. Resolve client_id via explicit `--token` / `MCP_OAUTH_CLIENT_ID` or RFC 7591 DCR.
+    let mut client_id = opts
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            std::env::var("MCP_OAUTH_CLIENT_ID")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+        });
+    if client_id.is_none() {
+        if let Some(reg_url) = as_meta["registration_endpoint"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let reg_client = build_http_client(reg_url)?;
+            let reg_resp = reg_client
+                .post(reg_url)
+                .header("Accept", "application/json")
+                .json(&json!({
+                    "client_name": "hermes-rs",
+                    "redirect_uris": [&redirect_uri],
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "none",
+                }))
+                .send()
+                .await
+                .map_err(|e| format!("MCP OAuth dynamic client registration failed: {e}"))?;
+            if !reg_resp.status().is_success() {
+                return Err(format!(
+                    "MCP OAuth dynamic client registration failed (HTTP {})",
+                    reg_resp.status().as_u16()
+                ));
+            }
+            let reg_body: Value = reg_resp
+                .json()
+                .await
+                .map_err(|e| format!("Invalid DCR response JSON: {e}"))?;
+            client_id = reg_body["client_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+    }
+    let client_id = client_id.ok_or_else(|| {
+        "MCP OAuth server does not advertise registration_endpoint; pass `--token <client_id>` or set MCP_OAUTH_CLIENT_ID.".to_owned()
+    })?;
+
+    let scope = prm
+        .as_ref()
+        .and_then(|v| v["scopes_supported"].as_array())
+        .or_else(|| as_meta["scopes_supported"].as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .unwrap_or_default();
+
+    // 5. PKCE S256 browser flow over the already-bound callback listener.
+    let (verifier, challenge) = generate_pkce_pair()?;
+    let state = generate_state()?;
+    let mut auth_params: Vec<(&str, &str)> = vec![
+        ("response_type", "code"),
+        ("client_id", &client_id),
+        ("redirect_uri", &redirect_uri),
+        ("code_challenge", &challenge),
+        ("code_challenge_method", "S256"),
+        ("state", &state),
+        ("resource", &server_url),
+    ];
+    if !scope.is_empty() {
+        auth_params.push(("scope", &scope));
+    }
+    let full_url = reqwest::Url::parse_with_params(&authorize_url, &auth_params)
+        .map_err(|e| format!("Invalid OAuth authorize URL '{authorize_url}': {e}"))?
+        .to_string();
+    on_prompt(LoginPrompt::OpenUrl {
+        url: full_url.clone(),
+    });
+    if !opts.no_browser {
+        let _ = open_browser_best_effort(&full_url);
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(opts.timeout_secs.max(5));
+    let code = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "Timed out after {}s waiting for MCP OAuth callback.",
+                opts.timeout_secs
+            ));
+        }
+        let (mut stream, _) = tokio::time::timeout(remaining, listener.accept())
+            .await
+            .map_err(|_| {
+                format!(
+                    "Timed out after {}s waiting for MCP OAuth callback.",
+                    opts.timeout_secs
+                )
+            })?
+            .map_err(|e| format!("MCP OAuth callback accept failed: {e}"))?;
+        let mut buf = [0u8; 8192];
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buf))
+            .await
+            .unwrap_or(Ok(0))
+            .unwrap_or(0);
+        if n == 0 {
+            continue;
+        }
+        let req = String::from_utf8_lossy(&buf[..n]);
+        let path = req
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/");
+        if !path.starts_with("/auth/callback") {
+            let _ = write_html_response(&mut stream, 404, "Not Found").await;
+            continue;
+        }
+        let parsed = reqwest::Url::parse(&format!("http://localhost{path}"))
+            .map_err(|e| format!("Malformed callback URL: {e}"))?;
+        let mut got_code = None;
+        let mut got_state = None;
+        let mut got_error = None;
+        for (k, v) in parsed.query_pairs() {
+            match k.as_ref() {
+                "code" => got_code = Some(v.into_owned()),
+                "state" => got_state = Some(v.into_owned()),
+                "error" | "error_description" => {
+                    got_error = Some(match got_error {
+                        Some(prev) => format!("{prev}: {v}"),
+                        None => v.into_owned(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        if let Some(err) = got_error {
+            let _ = write_html_response(&mut stream, 400, "MCP authentication failed.").await;
+            return Err(format!("MCP OAuth server rejected login: {err}"));
+        }
+        if got_state.as_deref() != Some(state.as_str()) {
+            let _ = write_html_response(&mut stream, 400, "Invalid OAuth state.").await;
+            return Err("MCP OAuth callback state mismatch — refusing to exchange code.".into());
+        }
+        let Some(auth_code) = got_code.filter(|c| !c.is_empty()) else {
+            let _ = write_html_response(&mut stream, 400, "Missing authorization code.").await;
+            return Err("MCP OAuth callback missing authorization code.".into());
+        };
+        let _ = write_html_response(
+            &mut stream,
+            200,
+            "MCP authentication complete. You may close this tab and return to hsr.",
+        )
+        .await;
+        break auth_code;
+    };
+
+    let (status, payload) = post_form(
+        &token_url,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("redirect_uri", &redirect_uri),
+            ("client_id", &client_id),
+            ("code_verifier", &verifier),
+            ("resource", &server_url),
+        ],
+    )
+    .await?;
+    if !(200..300).contains(&status) {
+        return Err(format!(
+            "MCP OAuth token exchange failed (HTTP {status}): {payload}"
+        ));
+    }
+    let at = payload["access_token"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "MCP OAuth response missing access_token".to_owned())?;
+    let rt = payload["refresh_token"].as_str().unwrap_or_default().trim();
+    let now = now_unix_secs();
+    let expires_unix = payload["expires_in"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .map(|s| now + s);
+    let expires_at = expires_unix
+        .and_then(|u| chrono::DateTime::<chrono::Utc>::from_timestamp(u as i64, 0))
+        .map(|d| d.to_rfc3339())
+        .or_else(|| jwt_expiry_iso(at));
+    let mut record = json!({
+        "access_token": at,
+        "token_endpoint": token_url,
+        "client_id": client_id,
+        "server_url": server_url,
+    });
+    if !rt.is_empty() {
+        record["refresh_token"] = json!(rt);
+    }
+    if let Some(exp) = expires_unix {
+        record["expires_at"] = json!(exp);
+    }
+    let auth_path = save_mcp_oauth_file(home, server_name, &record)?;
+    Ok(LoginResult {
+        provider: format!("mcp:{server_name}"),
+        auth_path,
+        base_url: Some(server_url),
+        expires_at,
+    })
+}
+
 fn generate_random_bytes<const N: usize>() -> Result<[u8; N], String> {
     let mut bytes = [0u8; N];
     SystemRandom::new()
@@ -613,9 +998,12 @@ pub async fn login<F>(
 where
     F: FnMut(LoginPrompt),
 {
+    if let Some(server_name) = mcp_server_from_auth_target(&opts.provider).map(str::to_owned) {
+        return login_mcp_server(home, &server_name, opts, &mut on_prompt).await;
+    }
     let Some(canonical) = canonical_login_provider(&opts.provider) else {
         return Err(format!(
-            "Unsupported auth provider '{}'. Supported: {}",
+            "Unsupported auth provider '{}'. Supported: {}, or mcp:<server>",
             opts.provider,
             SUPPORTED_LOGIN_PROVIDERS.join(", ")
         ));
@@ -1200,42 +1588,145 @@ pub fn status(home: &Path) -> Vec<ProviderAuthStatus> {
         base_url: Some("https://api.anthropic.com".into()),
     });
 
+    // Stored MCP server OAuth credentials in `<home>/mcp_oauth/*.json`
+    let mcp_dir = home.join("mcp_oauth");
+    if let Ok(entries) = std::fs::read_dir(&mcp_dir) {
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+            .collect();
+        files.sort();
+        for path in files {
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Ok(raw) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+                continue;
+            };
+            let at = val["access_token"].as_str().unwrap_or_default().trim();
+            if at.is_empty() {
+                continue;
+            }
+            let rt = val["refresh_token"].as_str().unwrap_or_default().trim();
+            let exp_unix = val["expires_at"].as_f64();
+            let expires_at = exp_unix
+                .and_then(|u| chrono::DateTime::<chrono::Utc>::from_timestamp(u as i64, 0))
+                .map(|d| d.to_rfc3339())
+                .or_else(|| jwt_expiry_iso(at));
+            let expired = exp_unix.is_some_and(|u| u <= now + 60.0) || jwt_is_expiring(at, 60, now);
+            let base_url = val["server_url"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            out.push(ProviderAuthStatus {
+                provider: format!("mcp:{stem}"),
+                authenticated: true,
+                source: format!("mcp_oauth/{stem}.json"),
+                has_refresh_token: !rt.is_empty(),
+                expires_at,
+                expired,
+                base_url,
+            });
+        }
+    }
+
     out
 }
 
-/// Remove one OAuth provider (or all providers when `provider` is `None`) from `<home>/auth.json`.
+/// Remove one OAuth provider (or all providers when `provider` is `None`) from `<home>/auth.json`
+/// and `<home>/mcp_oauth/`.
 pub fn logout(home: &Path, provider: Option<&str>) -> Result<Vec<String>, String> {
-    let mut store = load_auth_store(home);
     let mut removed = Vec::new();
-    let Some(providers) = store.get_mut("providers").and_then(Value::as_object_mut) else {
-        return Ok(removed);
-    };
-    match provider {
-        None => {
-            removed = providers.keys().cloned().collect();
-            removed.sort();
-            providers.clear();
+    if let Some(server_name) = provider.and_then(mcp_server_from_auth_target) {
+        let file = home
+            .join("mcp_oauth")
+            .join(format!("{}.json", sanitize_mcp_oauth_filename(server_name)));
+        if file.is_file() {
+            std::fs::remove_file(&file)
+                .map_err(|e| format!("cannot remove {}: {e}", file.display()))?;
+            removed.push(format!("mcp:{server_name}"));
         }
-        Some(raw) => {
-            let canonical = canonical_login_provider(raw).ok_or_else(|| {
-                format!(
-                    "Unsupported auth provider '{raw}'. Supported: {}",
-                    SUPPORTED_LOGIN_PROVIDERS.join(", ")
-                )
-            })?;
-            if providers.remove(canonical).is_some() {
-                removed.push(canonical.to_owned());
+        let mut store = load_auth_store(home);
+        if let Some(mcp_map) = store.get_mut("mcp_oauth").and_then(Value::as_object_mut) {
+            if mcp_map.remove(server_name).is_some() {
+                save_auth_store(home, &store)?;
+                let label = format!("mcp:{server_name}");
+                if !removed.contains(&label) {
+                    removed.push(label);
+                }
+            }
+        }
+        return Ok(removed);
+    }
+
+    let mut store = load_auth_store(home);
+    let mut store_dirty = false;
+    if let Some(providers) = store.get_mut("providers").and_then(Value::as_object_mut) {
+        match provider {
+            None => {
+                let mut keys: Vec<String> = providers.keys().cloned().collect();
+                keys.sort();
+                if !keys.is_empty() {
+                    providers.clear();
+                    removed.extend(keys);
+                    store_dirty = true;
+                }
+            }
+            Some(raw) => {
+                let canonical = canonical_login_provider(raw).ok_or_else(|| {
+                    format!(
+                        "Unsupported auth provider '{raw}'. Supported: {}, or mcp:<server>",
+                        SUPPORTED_LOGIN_PROVIDERS.join(", ")
+                    )
+                })?;
+                if providers.remove(canonical).is_some() {
+                    removed.push(canonical.to_owned());
+                    store_dirty = true;
+                }
             }
         }
     }
-    if !removed.is_empty() {
+    if provider.is_none() {
+        let mcp_dir = home.join("mcp_oauth");
+        if let Ok(entries) = std::fs::read_dir(&mcp_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                        let _ = std::fs::remove_file(&path);
+                        removed.push(format!("mcp:{stem}"));
+                    }
+                }
+            }
+        }
+        if let Some(mcp_map) = store.get_mut("mcp_oauth").and_then(Value::as_object_mut) {
+            if !mcp_map.is_empty() {
+                mcp_map.clear();
+                store_dirty = true;
+            }
+        }
+    }
+    if store_dirty {
         save_auth_store(home, &store)?;
     }
     Ok(removed)
 }
 
-/// Explicitly resolve and refresh a stored OAuth provider credential.
+/// Explicitly resolve and refresh a stored OAuth provider (or `mcp:<server>`) credential.
 pub fn refresh(home: &Path, provider: &str) -> Result<String, String> {
+    if let Some(server_name) = mcp_server_from_auth_target(provider) {
+        return match crate::providers::oauth::resolve_mcp_oauth_token(home, server_name) {
+            Some(_) => Ok(format!("Credentials ready for mcp:{server_name}.")),
+            None => Err(format!(
+                "No stored MCP OAuth credentials found for mcp:{server_name}."
+            )),
+        };
+    }
     let Some((canonical, _)) = resolve_oauth_provider(provider) else {
         return Err(format!("Provider '{provider}' does not use OAuth refresh."));
     };

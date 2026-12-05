@@ -1066,6 +1066,7 @@ pub(super) fn render_modal(
                 ApprovalAction::RunCommand => "Run command",
                 ApprovalAction::RunCode => "Run Python code",
                 ApprovalAction::ManageSkills => "Change skills",
+                ApprovalAction::McpCall => "Run MCP tool",
                 ApprovalAction::Clarify => "Clarify",
             };
             let is_command = matches!(request.action, ApprovalAction::RunCommand);
