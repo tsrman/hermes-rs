@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use hermes_runtime::config::TelegramSettings;
 use hermes_runtime::mcp::McpPool;
+use hermes_runtime::stt::{guess_audio_mime, transcribe_bytes, SttSettings};
 use hermes_runtime::telegram::{
     markdown_to_telegram_html, resolve_home_channel, save_home_channel, truncate_chars,
     TelegramClient, TelegramTarget, TgCallbackQuery, TgInlineKeyboardButton, TgMessage, TgUpdate,
@@ -63,6 +64,7 @@ struct TelegramState {
     home: Option<PathBuf>,
     root: PathBuf,
     settings: TelegramSettings,
+    stt: SttSettings,
     client: TelegramClient,
     bot_id: i64,
     bot_username: Option<String>,
@@ -152,6 +154,7 @@ pub(crate) async fn serve_telegram(
     home: Option<PathBuf>,
     root: PathBuf,
     settings: TelegramSettings,
+    stt: SttSettings,
     mcp_pool: Arc<McpPool>,
     shutdown: Arc<Notify>,
 ) -> Result<(), String> {
@@ -179,6 +182,7 @@ pub(crate) async fn serve_telegram(
         home: home.clone(),
         root,
         settings: settings.clone(),
+        stt,
         client: client.clone(),
         bot_id: me.id,
         bot_username: me.username,
@@ -468,6 +472,34 @@ async fn handle_message(state: TelegramState, msg: TgMessage) {
             }
         }
     }
+    if let Some(voice) = msg.voice.as_ref() {
+        let mime = voice.mime_type.as_deref().unwrap_or("audio/ogg");
+        handle_inbound_audio(
+            &state,
+            &voice.file_id,
+            "voice.ogg",
+            mime,
+            "voice message",
+            &mut media_notes,
+        )
+        .await;
+    }
+    if let Some(audio) = msg.audio.as_ref() {
+        let fname = audio.file_name.as_deref().unwrap_or("audio.mp3");
+        let mime = audio
+            .mime_type
+            .as_deref()
+            .unwrap_or_else(|| guess_audio_mime(fname));
+        handle_inbound_audio(
+            &state,
+            &audio.file_id,
+            fname,
+            mime,
+            "audio clip",
+            &mut media_notes,
+        )
+        .await;
+    }
 
     if !media_notes.is_empty() {
         if prompt_text.is_empty() {
@@ -501,15 +533,75 @@ async fn handle_message(state: TelegramState, msg: TgMessage) {
     .await;
 }
 
-async fn download_media(
+async fn handle_inbound_audio(
     state: &TelegramState,
     file_id: &str,
-    preferred_name: Option<&str>,
-) -> Result<PathBuf, String> {
-    let (remote_path, bytes) = state
+    default_name: &str,
+    mime: &str,
+    label: &str,
+    media_notes: &mut Vec<String>,
+) {
+    let downloaded = state
         .client
         .download_file(file_id, TELEGRAM_MAX_DOWNLOAD_BYTES)
-        .await?;
+        .await;
+    let (remote_path, bytes) = match downloaded {
+        Ok(pair) => pair,
+        Err(err) => {
+            media_notes.push(format!("[Failed downloading {label}: {err}]"));
+            return;
+        }
+    };
+    let filename = Path::new(&remote_path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(default_name);
+
+    if state.stt.enabled && state.stt.is_configured() {
+        match transcribe_bytes(&state.stt, &bytes, filename, mime).await {
+            Ok(transcript) => {
+                media_notes.push(format!("[Voice transcript]: {transcript}"));
+                return;
+            }
+            Err(err) => {
+                if let Ok(saved) = save_media_bytes(state, filename, &bytes) {
+                    media_notes.push(format!(
+                        "[User sent a {label} saved at: {} (transcription failed: {err})]",
+                        saved.display()
+                    ));
+                } else {
+                    media_notes.push(format!(
+                        "[User sent a {label}, transcription failed: {err}]"
+                    ));
+                }
+                return;
+            }
+        }
+    }
+
+    match save_media_bytes(state, filename, &bytes) {
+        Ok(saved) => {
+            let hint = if state.stt.enabled {
+                "STT not configured; set GROQ_API_KEY, OPENAI_API_KEY, or stt.command"
+            } else {
+                "STT disabled via stt.enabled: false"
+            };
+            media_notes.push(format!(
+                "[User sent a {label} saved at: {} ({hint})]",
+                saved.display()
+            ));
+        }
+        Err(err) => {
+            media_notes.push(format!("[Failed saving {label}: {err}]"));
+        }
+    }
+}
+
+fn save_media_bytes(
+    state: &TelegramState,
+    raw_name: &str,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
     let media_dir = state
         .home
         .as_deref()
@@ -517,9 +609,6 @@ async fn download_media(
         .unwrap_or_else(|| std::env::temp_dir().join("hermes-telegram-media"));
     std::fs::create_dir_all(&media_dir)
         .map_err(|e| format!("failed creating media dir {}: {e}", media_dir.display()))?;
-    let raw_name = preferred_name
-        .or_else(|| Path::new(&remote_path).file_name().and_then(|s| s.to_str()))
-        .unwrap_or("attachment.bin");
     let safe_name: String = raw_name
         .chars()
         .map(|c| {
@@ -534,6 +623,21 @@ async fn download_media(
     let dest = media_dir.join(format!("tg_{seq}_{safe_name}"));
     std::fs::write(&dest, bytes).map_err(|e| format!("failed writing {}: {e}", dest.display()))?;
     Ok(dest)
+}
+
+async fn download_media(
+    state: &TelegramState,
+    file_id: &str,
+    preferred_name: Option<&str>,
+) -> Result<PathBuf, String> {
+    let (remote_path, bytes) = state
+        .client
+        .download_file(file_id, TELEGRAM_MAX_DOWNLOAD_BYTES)
+        .await?;
+    let raw_name = preferred_name
+        .or_else(|| Path::new(&remote_path).file_name().and_then(|s| s.to_str()))
+        .unwrap_or("attachment.bin");
+    save_media_bytes(state, raw_name, &bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1233,9 +1337,17 @@ mod tests {
                 };
                 let counter = Arc::clone(&llm_calls_srv);
                 tokio::spawn(async move {
-                    let Some((_path, body)) = read_simple_http(&mut stream).await else {
+                    let Some((path, body)) = read_simple_http(&mut stream).await else {
                         return;
                     };
+                    if path.ends_with("/audio/transcriptions") {
+                        write_simple_json(
+                            &mut stream,
+                            &serde_json::json!({"text": "Check server uptime"}),
+                        )
+                        .await;
+                        return;
+                    }
                     let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                     let n = counter.fetch_add(1, Ordering::SeqCst);
                     let last_user = req["messages"]
@@ -1257,6 +1369,24 @@ mod tests {
                         );
                         let _ = stream.write_all(head.as_bytes()).await;
                         let _ = stream.write_all(sse.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    } else if path.ends_with("/getFile") {
+                        write_simple_json(
+                            &mut stream,
+                            &serde_json::json!({
+                                "ok": true,
+                                "result": {"file_id": "voice_file_1", "file_path": "voice/voice_1.ogg", "file_size": 12}
+                            }),
+                        )
+                        .await;
+                    } else if path.contains("/file/bot") {
+                        let audio = b"OGG_TEST_BIN";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/ogg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            audio.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(audio).await;
                         let _ = stream.flush().await;
                     } else {
                         write_simple_json(
@@ -1338,6 +1468,16 @@ mod tests {
                     "text": "@hermes_test_bot /sethome"
                 }
             }),
+            // Authorized user sends a voice note -> downloaded, transcribed via STT, answered by agent.
+            serde_json::json!({
+                "update_id": 7,
+                "message": {
+                    "message_id": 16,
+                    "from": {"id": 101, "is_bot": false, "first_name": "Admin"},
+                    "chat": {"id": 101, "type": "private"},
+                    "voice": {"file_id": "voice_file_1", "duration": 3, "mime_type": "audio/ogg", "file_size": 12}
+                }
+            }),
         ])));
         let sent_messages = Arc::new(StdMutex::new(Vec::<Value>::new()));
         let updates_srv = Arc::clone(&queued_updates);
@@ -1394,6 +1534,24 @@ mod tests {
                             }),
                         )
                         .await;
+                    } else if path.ends_with("/getFile") {
+                        write_simple_json(
+                            &mut stream,
+                            &serde_json::json!({
+                                "ok": true,
+                                "result": {"file_id": "voice_file_1", "file_path": "voice/voice_1.ogg", "file_size": 12}
+                            }),
+                        )
+                        .await;
+                    } else if path.contains("/file/bot") {
+                        let audio = b"OGG_TEST_BIN";
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: audio/ogg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            audio.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(audio).await;
+                        let _ = stream.flush().await;
                     } else {
                         write_simple_json(
                             &mut stream,
@@ -1438,19 +1596,27 @@ mod tests {
             stream_edits: false,
         };
 
+        let mut stt_settings = SttSettings::default();
+        stt_settings.enabled = true;
+        stt_settings.provider = "custom".to_owned();
+        stt_settings.model = Some("whisper-1".to_owned());
+        stt_settings.base_url = Some(format!("http://{llm_addr}/v1"));
+        stt_settings.api_key = Some("dummy".to_owned());
+
         let shutdown = Arc::new(Notify::new());
         let bot_task = tokio::spawn(serve_telegram(
             Some(tmp.clone()),
             tmp.clone(),
             tg_settings.clone(),
+            stt_settings,
             Arc::new(McpPool::new()),
             Arc::clone(&shutdown),
         ));
 
-        // Wait until all 5 expected replies arrive.
+        // Wait until all 6 expected replies arrive.
         let deadline = Instant::now() + Duration::from_secs(10);
         while Instant::now() < deadline {
-            if sent_messages.lock().unwrap().len() >= 5 {
+            if sent_messages.lock().unwrap().len() >= 6 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1461,11 +1627,11 @@ mod tests {
         // Verify exact behaviors.
         assert_eq!(
             llm_calls.load(Ordering::SeqCst),
-            1,
-            "Only the @mentioned authorized group message should invoke the LLM"
+            2,
+            "Only the @mentioned group message and the transcribed voice note should invoke the LLM"
         );
         let msgs = sent_messages.lock().unwrap().clone();
-        assert_eq!(msgs.len(), 5, "expected 5 outbound messages: {msgs:?}");
+        assert_eq!(msgs.len(), 6, "expected 6 outbound messages: {msgs:?}");
         assert!(
             msgs.iter().any(|m| m["chat_id"] == 999
                 && m["text"].as_str().unwrap_or("").contains("Unauthorized")),
@@ -1479,11 +1645,16 @@ mod tests {
         );
         assert!(
             msgs.iter().any(|m| m["chat_id"] == -100555
+                && m["text"].as_str().unwrap_or("").contains("hello group")),
+            "group @mention should be stripped and answered: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m["chat_id"] == 101
                 && m["text"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("Agent reply #0: hello group")),
-            "group @mention should be stripped and answered: {msgs:?}"
+                    .contains("Check server uptime")),
+            "voice note should be transcribed via STT and answered: {msgs:?}"
         );
         assert!(
             msgs.iter()

@@ -230,6 +230,7 @@ pub struct ChatSettings {
     pub vision: crate::vision_tool::VisionSettings,
     pub image_gen: crate::image_gen::ImageGenSettings,
     pub tts: crate::tts_tool::TtsSettings,
+    pub stt: crate::stt::SttSettings,
     pub x_search: crate::x_search::XSearchSettings,
     pub tools: ToolPolicy,
     /// `agent.image_input_mode: "text"` — keep tool-returned images as text metadata instead of
@@ -239,6 +240,10 @@ pub struct ChatSettings {
     pub api_server: ApiServerSettings,
     /// `platforms.telegram` Telegram Bot gateway & cron delivery settings.
     pub telegram: TelegramSettings,
+    /// `platforms.discord` Discord Bot gateway & cron delivery settings.
+    pub discord: DiscordSettings,
+    /// `platforms.slack` Slack Socket Mode gateway & cron delivery settings.
+    pub slack: SlackSettings,
     pub vertex: crate::providers::vertex::VertexSettings,
     pub bedrock: crate::providers::bedrock::BedrockSettings,
     openai_api_key: Option<String>,
@@ -696,6 +701,392 @@ impl TelegramSettings {
     }
 }
 
+/// `platforms.discord`: Discord Bot gateway & cron delivery settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscordSettings {
+    pub enabled: bool,
+    pub enabled_explicit: Option<bool>,
+    pub bot_token: Option<String>,
+    pub allowed_users: Vec<String>,
+    pub admin_users: Vec<String>,
+    pub allow_all_users: bool,
+    pub home_channel: Option<String>,
+    pub require_mention: bool,
+    pub free_response_channels: Vec<String>,
+    pub api_base_url: String,
+    pub gateway_url: Option<String>,
+}
+
+impl Default for DiscordSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            enabled_explicit: None,
+            bot_token: None,
+            allowed_users: Vec::new(),
+            admin_users: Vec::new(),
+            allow_all_users: false,
+            home_channel: None,
+            require_mention: true,
+            free_response_channels: Vec::new(),
+            api_base_url: "https://discord.com/api/v10".to_owned(),
+            gateway_url: None,
+        }
+    }
+}
+
+impl DiscordSettings {
+    pub fn from_config(config: &serde_yaml::Value, secrets: &HashMap<String, String>) -> Self {
+        let section = config
+            .get("platforms")
+            .and_then(|p| p.get("discord"))
+            .unwrap_or(&serde_yaml::Value::Null);
+        let extra = section.get("extra").unwrap_or(&serde_yaml::Value::Null);
+        let str_opt = |key: &str| {
+            extra
+                .get(key)
+                .or_else(|| section.get(key))
+                .and_then(|v| {
+                    v.as_str()
+                        .map(|s| expand_env(s, secrets).trim().to_owned())
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                })
+                .filter(|s| !s.is_empty())
+        };
+        let env_opt = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| secrets.get(name).filter(|s| !s.trim().is_empty()).cloned())
+        };
+        let parse_str_list = |keys: &[&str], env_names: &[&str]| -> Vec<String> {
+            let mut out = Vec::new();
+            for key in keys {
+                match extra.get(*key).or_else(|| section.get(*key)) {
+                    Some(serde_yaml::Value::Sequence(items)) => {
+                        for item in items {
+                            if let Some(s) = item.as_str() {
+                                for part in expand_env(s, secrets).split(',') {
+                                    let t = part.trim();
+                                    if !t.is_empty() {
+                                        out.push(t.to_owned());
+                                    }
+                                }
+                            } else if let Some(n) = item.as_u64() {
+                                out.push(n.to_string());
+                            }
+                        }
+                    }
+                    Some(serde_yaml::Value::String(s)) => {
+                        for part in expand_env(s, secrets).split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                out.push(t.to_owned());
+                            }
+                        }
+                    }
+                    Some(serde_yaml::Value::Number(n)) => {
+                        if let Some(u) = n.as_u64() {
+                            out.push(u.to_string());
+                        }
+                    }
+                    _ => {}
+                }
+                if !out.is_empty() {
+                    break;
+                }
+            }
+            if out.is_empty() {
+                for env_name in env_names {
+                    if let Some(val) = env_opt(env_name) {
+                        for part in val.split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                out.push(t.to_owned());
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        break;
+                    }
+                }
+            }
+            out.sort();
+            out.dedup();
+            out
+        };
+
+        let bot_token = str_opt("bot_token")
+            .or_else(|| str_opt("token"))
+            .or_else(|| env_opt("DISCORD_BOT_TOKEN"));
+        let enabled_explicit = section
+            .get("enabled")
+            .filter(|v| !v.is_null())
+            .map(|v| truthy(v, false));
+        let enabled_env =
+            env_opt("DISCORD_ENABLED").map(|v| truthy(&serde_yaml::Value::String(v), false));
+        let enabled = enabled_explicit
+            .or(enabled_env)
+            .unwrap_or_else(|| bot_token.is_some());
+        let allowed_users =
+            parse_str_list(&["allowed_users", "allow_from"], &["DISCORD_ALLOWED_USERS"]);
+        let admin_users = parse_str_list(
+            &["allow_admin_from", "admin_users"],
+            &["DISCORD_ADMIN_USERS", "DISCORD_ALLOW_ADMIN_FROM"],
+        );
+        let allow_all_users = extra
+            .get("allow_all_users")
+            .or_else(|| section.get("allow_all_users"))
+            .filter(|v| !v.is_null())
+            .map(|v| truthy(v, false))
+            .or_else(|| {
+                env_opt("DISCORD_ALLOW_ALL_USERS")
+                    .map(|v| truthy(&serde_yaml::Value::String(v), false))
+            })
+            .unwrap_or(false);
+        let home_channel = str_opt("home_channel").or_else(|| env_opt("DISCORD_HOME_CHANNEL"));
+        let require_mention = extra
+            .get("require_mention")
+            .or_else(|| section.get("require_mention"))
+            .filter(|v| !v.is_null())
+            .map(|v| truthy(v, true))
+            .or_else(|| {
+                env_opt("DISCORD_REQUIRE_MENTION")
+                    .map(|v| truthy(&serde_yaml::Value::String(v), true))
+            })
+            .unwrap_or(true);
+        let free_response_channels = parse_str_list(
+            &["free_response_channels"],
+            &["DISCORD_FREE_RESPONSE_CHANNELS"],
+        );
+        let api_base_url = str_opt("api_base_url")
+            .or_else(|| env_opt("DISCORD_API_BASE_URL"))
+            .unwrap_or_else(|| "https://discord.com/api/v10".to_owned())
+            .trim_end_matches('/')
+            .to_owned();
+        let gateway_url = str_opt("gateway_url").or_else(|| env_opt("DISCORD_GATEWAY_URL"));
+
+        Self {
+            enabled,
+            enabled_explicit,
+            bot_token,
+            allowed_users,
+            admin_users,
+            allow_all_users,
+            home_channel,
+            require_mention,
+            free_response_channels,
+            api_base_url,
+            gateway_url,
+        }
+    }
+
+    pub fn is_user_allowed(&self, user_id: &str) -> bool {
+        if self.allowed_users.is_empty() {
+            return self.allow_all_users;
+        }
+        self.allowed_users.iter().any(|u| u == user_id)
+    }
+
+    pub fn is_user_admin(&self, user_id: &str) -> bool {
+        if !self.is_user_allowed(user_id) {
+            return false;
+        }
+        if self.admin_users.is_empty() {
+            return true;
+        }
+        self.admin_users.iter().any(|u| u == user_id)
+    }
+}
+
+/// `platforms.slack`: Slack Socket Mode gateway & cron delivery settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlackSettings {
+    pub enabled: bool,
+    pub enabled_explicit: Option<bool>,
+    pub bot_token: Option<String>,
+    pub app_token: Option<String>,
+    pub allowed_users: Vec<String>,
+    pub admin_users: Vec<String>,
+    pub allow_all_users: bool,
+    pub home_channel: Option<String>,
+    pub require_mention: bool,
+    pub free_response_channels: Vec<String>,
+    pub api_base_url: String,
+}
+
+impl Default for SlackSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            enabled_explicit: None,
+            bot_token: None,
+            app_token: None,
+            allowed_users: Vec::new(),
+            admin_users: Vec::new(),
+            allow_all_users: false,
+            home_channel: None,
+            require_mention: true,
+            free_response_channels: Vec::new(),
+            api_base_url: "https://slack.com/api".to_owned(),
+        }
+    }
+}
+
+impl SlackSettings {
+    pub fn from_config(config: &serde_yaml::Value, secrets: &HashMap<String, String>) -> Self {
+        let section = config
+            .get("platforms")
+            .and_then(|p| p.get("slack"))
+            .unwrap_or(&serde_yaml::Value::Null);
+        let extra = section.get("extra").unwrap_or(&serde_yaml::Value::Null);
+        let str_opt = |key: &str| {
+            extra
+                .get(key)
+                .or_else(|| section.get(key))
+                .and_then(serde_yaml::Value::as_str)
+                .map(|s| expand_env(s, secrets).trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let env_opt = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| secrets.get(name).filter(|s| !s.trim().is_empty()).cloned())
+        };
+        let parse_str_list = |keys: &[&str], env_names: &[&str]| -> Vec<String> {
+            let mut out = Vec::new();
+            for key in keys {
+                match extra.get(*key).or_else(|| section.get(*key)) {
+                    Some(serde_yaml::Value::Sequence(items)) => {
+                        for item in items {
+                            if let Some(s) = item.as_str() {
+                                for part in expand_env(s, secrets).split(',') {
+                                    let t = part.trim();
+                                    if !t.is_empty() {
+                                        out.push(t.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(serde_yaml::Value::String(s)) => {
+                        for part in expand_env(s, secrets).split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                out.push(t.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !out.is_empty() {
+                    break;
+                }
+            }
+            if out.is_empty() {
+                for env_name in env_names {
+                    if let Some(val) = env_opt(env_name) {
+                        for part in val.split(',') {
+                            let t = part.trim();
+                            if !t.is_empty() {
+                                out.push(t.to_owned());
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        break;
+                    }
+                }
+            }
+            out.sort();
+            out.dedup();
+            out
+        };
+
+        let bot_token = str_opt("bot_token")
+            .or_else(|| str_opt("token"))
+            .or_else(|| env_opt("SLACK_BOT_TOKEN"));
+        let app_token = str_opt("app_token").or_else(|| env_opt("SLACK_APP_TOKEN"));
+        let enabled_explicit = section
+            .get("enabled")
+            .filter(|v| !v.is_null())
+            .map(|v| truthy(v, false));
+        let enabled_env =
+            env_opt("SLACK_ENABLED").map(|v| truthy(&serde_yaml::Value::String(v), false));
+        let enabled = enabled_explicit
+            .or(enabled_env)
+            .unwrap_or_else(|| bot_token.is_some() && app_token.is_some());
+        let allowed_users =
+            parse_str_list(&["allowed_users", "allow_from"], &["SLACK_ALLOWED_USERS"]);
+        let admin_users = parse_str_list(
+            &["allow_admin_from", "admin_users"],
+            &["SLACK_ADMIN_USERS", "SLACK_ALLOW_ADMIN_FROM"],
+        );
+        let allow_all_users = extra
+            .get("allow_all_users")
+            .or_else(|| section.get("allow_all_users"))
+            .filter(|v| !v.is_null())
+            .map(|v| truthy(v, false))
+            .or_else(|| {
+                env_opt("SLACK_ALLOW_ALL_USERS")
+                    .map(|v| truthy(&serde_yaml::Value::String(v), false))
+            })
+            .unwrap_or(false);
+        let home_channel = str_opt("home_channel").or_else(|| env_opt("SLACK_HOME_CHANNEL"));
+        let require_mention = extra
+            .get("require_mention")
+            .or_else(|| section.get("require_mention"))
+            .filter(|v| !v.is_null())
+            .map(|v| truthy(v, true))
+            .or_else(|| {
+                env_opt("SLACK_REQUIRE_MENTION")
+                    .map(|v| truthy(&serde_yaml::Value::String(v), true))
+            })
+            .unwrap_or(true);
+        let free_response_channels = parse_str_list(
+            &["free_response_channels"],
+            &["SLACK_FREE_RESPONSE_CHANNELS"],
+        );
+        let api_base_url = str_opt("api_base_url")
+            .or_else(|| env_opt("SLACK_API_BASE_URL"))
+            .unwrap_or_else(|| "https://slack.com/api".to_owned())
+            .trim_end_matches('/')
+            .to_owned();
+
+        Self {
+            enabled,
+            enabled_explicit,
+            bot_token,
+            app_token,
+            allowed_users,
+            admin_users,
+            allow_all_users,
+            home_channel,
+            require_mention,
+            free_response_channels,
+            api_base_url,
+        }
+    }
+
+    pub fn is_user_allowed(&self, user_id: &str) -> bool {
+        if self.allowed_users.is_empty() {
+            return self.allow_all_users;
+        }
+        self.allowed_users.iter().any(|u| u == user_id)
+    }
+
+    pub fn is_user_admin(&self, user_id: &str) -> bool {
+        if !self.is_user_allowed(user_id) {
+            return false;
+        }
+        if self.admin_users.is_empty() {
+            return true;
+        }
+        self.admin_users.iter().any(|u| u == user_id)
+    }
+}
+
 /// `auxiliary.<task>` as written: which model and endpoint a side task uses.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AuxiliaryRoute {
@@ -806,11 +1197,14 @@ impl Default for ChatSettings {
             vision: crate::vision_tool::VisionSettings::default(),
             image_gen: crate::image_gen::ImageGenSettings::default(),
             tts: crate::tts_tool::TtsSettings::default(),
+            stt: crate::stt::SttSettings::default(),
             x_search: crate::x_search::XSearchSettings::default(),
             tools: ToolPolicy::allow_all(),
             image_input_mode_text: false,
             api_server: ApiServerSettings::default(),
             telegram: TelegramSettings::default(),
+            discord: DiscordSettings::default(),
+            slack: SlackSettings::default(),
             vertex: crate::providers::vertex::VertexSettings::default(),
             bedrock: crate::providers::bedrock::BedrockSettings::default(),
             openai_api_key: None,
@@ -1334,6 +1728,7 @@ pub fn load_chat_settings(home: Option<&Path>) -> Result<ChatSettings, String> {
         settings.web.allow_private_urls,
     );
     settings.tts = crate::tts_tool::TtsSettings::from_config(&config, &secrets);
+    settings.stt = crate::stt::SttSettings::from_config(&config, &secrets);
     settings.x_search =
         crate::x_search::XSearchSettings::from_config(&config, &secrets, Some(home));
     settings.tools = ToolPolicy::from_config(&config);
@@ -1344,6 +1739,8 @@ pub fn load_chat_settings(home: Option<&Path>) -> Result<ChatSettings, String> {
         .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("text"));
     settings.api_server = ApiServerSettings::from_config(&config, &secrets);
     settings.telegram = TelegramSettings::from_config(&config, &secrets);
+    settings.discord = DiscordSettings::from_config(&config, &secrets);
+    settings.slack = SlackSettings::from_config(&config, &secrets);
     settings.clarify_timeout_secs = clarify_timeout(&config);
     settings.prompt.memory_tool = settings.tools.allows("memory");
     settings.terminal_env = crate::terminal::TerminalSettings::from_config(&config);
@@ -1775,7 +2172,7 @@ fn parse_mcp_approval(
 /// Replace `${NAME}` and `${env:NAME}` from the profile `.env` or the process environment.
 /// Unknown names, other secret sources (`${vault:X}`) and an empty name stay as written, so a
 /// missing secret is visible in the failure.
-fn expand_env(text: &str, secrets: &HashMap<String, String>) -> String {
+pub(crate) fn expand_env(text: &str, secrets: &HashMap<String, String>) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("${") {

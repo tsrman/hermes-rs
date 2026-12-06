@@ -105,10 +105,14 @@ pub fn unsupported_reason(job: &Value) -> Option<String> {
         return Some("has no prompt".into());
     }
     let deliver = job["deliver"].as_str().unwrap_or("local");
-    let supported_deliver =
-        deliver == "local" || crate::telegram::parse_telegram_delivery_spec(deliver).is_ok();
+    let supported_deliver = deliver == "local"
+        || crate::telegram::parse_telegram_delivery_spec(deliver).is_ok()
+        || crate::discord::parse_discord_delivery_spec(deliver).is_ok()
+        || crate::slack::parse_slack_delivery_spec(deliver).is_ok();
     (!supported_deliver).then(|| {
-        format!("delivers to '{deliver}', and only local or telegram delivery is supported")
+        format!(
+            "delivers to '{deliver}', and only local, telegram, discord, or slack delivery is supported"
+        )
     })
 }
 
@@ -873,11 +877,19 @@ mod tests {
             unsupported_reason(&json!({"prompt": "p", "deliver": "telegram:-100123456:7"})),
             None
         );
+        assert_eq!(
+            unsupported_reason(&json!({"prompt": "p", "deliver": "discord:555001"})),
+            None
+        );
+        assert_eq!(
+            unsupported_reason(&json!({"prompt": "p", "deliver": "slack:C999001"})),
+            None
+        );
         for (field, value, needle) in [
             ("context_from", json!("other"), "context_from"),
             ("provider", json!("openrouter"), "provider override"),
             ("enabled_toolsets", json!(["web"]), "enabled_toolsets"),
-            ("deliver", json!("discord"), "local or telegram delivery"),
+            ("deliver", json!("email"), "delivery is supported"),
         ] {
             let mut job = plain.clone();
             job[field] = value;

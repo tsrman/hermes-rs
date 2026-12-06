@@ -563,6 +563,7 @@ pub(crate) fn prepare_gateway_request(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare_platform_request(
     home: Option<&Path>,
     root: &Path,
@@ -571,6 +572,29 @@ pub(crate) fn prepare_platform_request(
     session_id: String,
     instructions: Option<String>,
     model_override: Option<String>,
+) -> Result<ChatRequest, String> {
+    prepare_platform_request_with_yolo(
+        home,
+        root,
+        platform,
+        input,
+        session_id,
+        instructions,
+        model_override,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prepare_platform_request_with_yolo(
+    home: Option<&Path>,
+    root: &Path,
+    platform: &str,
+    input: String,
+    session_id: String,
+    instructions: Option<String>,
+    model_override: Option<String>,
+    yolo: bool,
 ) -> Result<ChatRequest, String> {
     let args = ChatArgs {
         query: Some(input),
@@ -582,7 +606,7 @@ pub(crate) fn prepare_platform_request(
         base_url: None,
         model: model_override,
         api_key: None,
-        yolo: false,
+        yolo,
         debug_log: None,
         events_json: false,
         ui: None,

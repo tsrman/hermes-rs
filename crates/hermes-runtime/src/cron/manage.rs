@@ -141,20 +141,36 @@ pub fn random_hex(bytes: usize) -> Result<String, String> {
     Ok(raw.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Delivery supports `local`, `telegram`, and `telegram:<chat_id>[:<thread_id>]`.
+/// Delivery supports `local`, `telegram[:<chat_id>[:<thread_id>]]`, `discord[:<channel_id>]`, and `slack[:<channel_id>]`.
 fn validate_delivery_target(value: &str, flag: &str) -> Result<Option<String>, String> {
     let text = py_strip(value);
     match text {
         "" => Ok(None),
         "local" => Ok(Some("local".to_owned())),
-        other => match crate::telegram::parse_telegram_delivery_spec(other) {
-            Ok(None) => Ok(Some("telegram".to_owned())),
-            Ok(Some(target)) => Ok(Some(format!("telegram:{}", target.display()))),
-            Err(_) => Err(format!(
-                "{flag} {} is not supported: use 'local', 'telegram', or 'telegram:<chat_id>[:<thread_id>]'",
+        other => {
+            if let Ok(parsed) = crate::telegram::parse_telegram_delivery_spec(other) {
+                return Ok(Some(match parsed {
+                    None => "telegram".to_owned(),
+                    Some(target) => format!("telegram:{}", target.display()),
+                }));
+            }
+            if let Ok(parsed) = crate::discord::parse_discord_delivery_spec(other) {
+                return Ok(Some(match parsed {
+                    None => "discord".to_owned(),
+                    Some(ch) => format!("discord:{ch}"),
+                }));
+            }
+            if let Ok(parsed) = crate::slack::parse_slack_delivery_spec(other) {
+                return Ok(Some(match parsed {
+                    None => "slack".to_owned(),
+                    Some(ch) => format!("slack:{ch}"),
+                }));
+            }
+            Err(format!(
+                "{flag} {} is not supported: use 'local', 'telegram[:<chat_id>[:<thread_id>]]', 'discord[:<channel_id>]', or 'slack[:<channel_id>]'",
                 py_repr(other)
-            )),
-        },
+            ))
+        }
     }
 }
 
