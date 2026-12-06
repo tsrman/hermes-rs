@@ -43,6 +43,22 @@ jobs:
           cargo build --locked -p hermes-cli
           python3 -m unittest discover -s compat -p 'test_*.py'
 
+  cli-linux-embedded-python:
+    name: CLI & runtime (Linux, embedded-python)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy
+          rustup default "$RUST_VERSION"
+      - name: Check clippy and Rust tests with embedded-python feature
+        run: |
+          cargo clippy -p hermes-runtime -p hermes-cli --all-targets --locked --features hermes-runtime/embedded-python,hermes-cli/embedded-python -- -D warnings
+          cargo test -p hermes-runtime -p hermes-cli --locked --features hermes-runtime/embedded-python,hermes-cli/embedded-python
+
   cli-windows:
     name: CLI & runtime (Windows)
     runs-on: windows-2025

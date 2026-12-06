@@ -100,25 +100,72 @@ fn enabled() -> bool {
     true
 }
 
-/// Per-server approval policy for MCP tool calls (`mcp_servers.<name>.approval`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+/// Per-server approval policy for MCP tool calls (`mcp_servers.<name>.approval` / `trust`).
+/// Ordered from least strict (`Off`) to strictest (`Ask`) so combining `trust` and `approval`
+/// always selects the stricter gate (fail-closed).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum McpApprovalMode {
-    /// No interactive approval prompt (default, preserves backwards compatibility).
+    /// No interactive approval prompt (default when neither `trust` nor `approval` is set).
     #[default]
     Off,
-    /// Require approval for tools without `annotations.readOnlyHint == true`.
+    /// Require approval for tools without `annotations.readOnlyHint == true` (matches `trust: untrusted`).
     Writes,
     /// Require approval for every tool call on this server.
     Ask,
 }
 
 impl McpApprovalMode {
-    pub fn parse(raw: &str) -> Self {
+    /// Parse `mcp_servers.<name>.approval` string fail-closed: unrecognized values return
+    /// `Err(Self::Writes)` so a typo can never silently disable the approval gate.
+    pub fn parse_strict(raw: &str) -> Result<Self, Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "writes" | "write" | "mutating" => Self::Writes,
-            "ask" | "always" | "all" | "on" | "true" => Self::Ask,
-            _ => Self::Off,
+            "off" | "false" | "none" | "0" | "no" => Ok(Self::Off),
+            "writes" | "write" | "mutating" | "untrusted" => Ok(Self::Writes),
+            "ask" | "always" | "all" | "on" | "true" | "1" | "yes" => Ok(Self::Ask),
+            _ => Err(Self::Writes),
+        }
+    }
+
+    /// Parse `mcp_servers.<name>.trust` (`full` | `untrusted`) fail-closed: matches the
+    /// reference rule (`tools/mcp_tool.py`) where any unrecognized value defaults to `untrusted`.
+    pub fn parse_trust(raw: &str) -> Result<Self, Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "full" => Ok(Self::Off),
+            "untrusted" => Ok(Self::Writes),
+            _ => Err(Self::Writes),
+        }
+    }
+}
+
+/// Per-server `sampling` settings (`mcp_servers.<name>.sampling` bool or mapping).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct McpSamplingConfig {
+    /// Opt-in flag (default `false` — safer than upstream default `true`).
+    #[serde(default)]
+    pub enabled: bool,
+    /// Optional per-minute rate limit (`max_rpm`).
+    #[serde(default)]
+    pub max_rpm: Option<u32>,
+    /// Optional per-request timeout in seconds (`timeout`).
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Optional ceiling on `maxTokens` (`max_tokens_cap`, still clamped to `MAX_SAMPLING_TOKENS`).
+    #[serde(default)]
+    pub max_tokens_cap: Option<u64>,
+    /// Optional model name override for sampling on the active provider (`model`).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Optional allowlist of models permitted for sampling (`allowed_models`).
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
+}
+
+impl McpSamplingConfig {
+    pub fn from_enabled(enabled: bool) -> Self {
+        Self {
+            enabled,
+            ..Self::default()
         }
     }
 }
@@ -170,13 +217,13 @@ pub struct McpServerConfig {
     /// `defer: true` hides this server's tools behind `tool_search` / `tool_describe` / `tool_call`.
     #[serde(default)]
     pub defer: bool,
-    /// `sampling: true` advertises MCP `sampling` capability and permits bounded `sampling/createMessage`.
+    /// `sampling`: opt-in MCP `sampling/createMessage` settings (bool or mapping).
     #[serde(default)]
-    pub sampling: bool,
-    /// `elicitation: true` advertises MCP `elicitation` capability and permits `elicitation/create`.
+    pub sampling: McpSamplingConfig,
+    /// `elicitation`: opt-in MCP `elicitation/create` capability (bool or `{enabled: bool}`).
     #[serde(default)]
     pub elicitation: bool,
-    /// `approval`: per-server interactive approval mode (`off`, `writes`, `ask`).
+    /// `approval` / `trust`: per-server interactive approval mode (`off`, `writes`, `ask`).
     #[serde(default)]
     pub approval: McpApprovalMode,
 }
@@ -198,7 +245,7 @@ impl Default for McpServerConfig {
             include: None,
             exclude: Vec::new(),
             defer: false,
-            sampling: false,
+            sampling: McpSamplingConfig::default(),
             elicitation: false,
             approval: McpApprovalMode::Off,
         }
@@ -453,10 +500,11 @@ struct CircuitState {
 /// Shared runtime state for one MCP server across its transport and background readers.
 struct ServerRuntime {
     server_name: String,
-    sampling_enabled: bool,
+    sampling: McpSamplingConfig,
     elicitation_enabled: bool,
     tools_dirty: AtomicBool,
     resource_updates: StdMutex<VecDeque<String>>,
+    sampling_timestamps: StdMutex<VecDeque<Instant>>,
     circuit: StdMutex<CircuitState>,
     active_callbacks: StdMutex<Option<Arc<McpCallCallbacks>>>,
 }
@@ -465,13 +513,37 @@ impl ServerRuntime {
     fn from_config(config: &McpServerConfig) -> Arc<Self> {
         Arc::new(Self {
             server_name: config.name.clone(),
-            sampling_enabled: config.sampling,
+            sampling: config.sampling.clone(),
             elicitation_enabled: config.elicitation,
             tools_dirty: AtomicBool::new(false),
             resource_updates: StdMutex::new(VecDeque::new()),
+            sampling_timestamps: StdMutex::new(VecDeque::new()),
             circuit: StdMutex::new(CircuitState::default()),
             active_callbacks: StdMutex::new(None),
         })
+    }
+
+    fn check_sampling_rpm(&self) -> Result<(), u32> {
+        let Some(rpm) = self.sampling.max_rpm else {
+            return Ok(());
+        };
+        let now = Instant::now();
+        let window = Duration::from_secs(60);
+        let mut times = self
+            .sampling_timestamps
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        while times
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= window)
+        {
+            times.pop_front();
+        }
+        if times.len() >= rpm as usize {
+            return Err(rpm);
+        }
+        times.push_back(now);
+        Ok(())
     }
 
     fn install_callbacks(self: &Arc<Self>, callbacks: Arc<McpCallCallbacks>) -> CallbackGuard {
@@ -631,7 +703,7 @@ async fn handle_server_message(runtime: &ServerRuntime, message: &Value) -> Opti
 
     let request_id = request_id.expect("checked above").clone();
     match method {
-        "sampling/createMessage" if runtime.sampling_enabled => {
+        "sampling/createMessage" if runtime.sampling.enabled => {
             let Some(cb) = runtime.current_callbacks() else {
                 return Some(json!({
                     "jsonrpc": "2.0",
@@ -654,6 +726,16 @@ async fn handle_server_message(runtime: &ServerRuntime, message: &Value) -> Opti
                     "error": {
                         "code": -32000,
                         "message": format!("sampling limit exceeded (max {MAX_SAMPLING_CALLS_PER_TOOL} calls per tool invocation)")
+                    }
+                }));
+            }
+            if let Err(rpm) = runtime.check_sampling_rpm() {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {
+                        "code": -32000,
+                        "message": format!("sampling rate limit exceeded (max_rpm={rpm})")
                     }
                 }));
             }
@@ -1651,7 +1733,7 @@ async fn handshake(
 ) -> Result<Discovered, String> {
     let connect_limit = Duration::from_secs(config.connect_timeout_secs);
     let mut capabilities = Map::new();
-    if config.sampling {
+    if config.sampling.enabled {
         capabilities.insert("sampling".into(), json!({}));
     }
     if config.elicitation {
@@ -1963,6 +2045,17 @@ impl McpClients {
             tool.read_only,
             server.config.approval,
         ))
+    }
+
+    /// Lookup sampling configuration for the server owning exposed MCP tool `name`.
+    pub fn sampling_config(&self, name: &str) -> McpSamplingConfig {
+        let tools = self.tools.read().unwrap_or_else(PoisonError::into_inner);
+        tools
+            .iter()
+            .find(|t| t.exposed == name)
+            .and_then(|tool| self.servers.get(tool.server))
+            .map(|server| server.config.sampling.clone())
+            .unwrap_or_default()
     }
 
     pub fn owns(&self, name: &str) -> bool {

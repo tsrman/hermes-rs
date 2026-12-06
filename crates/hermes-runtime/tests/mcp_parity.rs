@@ -4,7 +4,8 @@ use std::sync::{Arc, Mutex};
 use hermes_runtime::approval_policy::{ApprovalPolicy, ApprovalSettings};
 use hermes_runtime::config::load_chat_settings;
 use hermes_runtime::mcp::{
-    McpApprovalMode, McpCallCallbacks, McpClients, McpServerConfig, MAX_SAMPLING_CALLS_PER_TOOL,
+    McpApprovalMode, McpCallCallbacks, McpClients, McpSamplingConfig, McpServerConfig,
+    MAX_SAMPLING_CALLS_PER_TOOL,
 };
 use hermes_runtime::providers::oauth_login::{self, LoginOptions, LoginPrompt};
 use hermes_runtime::providers::{OpenAiProvider, Provider};
@@ -221,7 +222,7 @@ fn parity_server_config(
         args: vec!["-I".to_owned(), script.to_string_lossy().into_owned()],
         timeout_secs,
         connect_timeout_secs: 10,
-        sampling,
+        sampling: McpSamplingConfig::from_enabled(sampling),
         elicitation,
         defer,
         approval,
@@ -811,4 +812,292 @@ async fn mcp_oauth_interactive_login_dcr_pkce_status_refresh_and_logout() {
     let removed = oauth_login::logout(home.path(), Some("mcp:docs")).unwrap();
     assert_eq!(removed, vec!["mcp:docs".to_owned()]);
     assert!(!result.auth_path.exists());
+}
+
+#[test]
+fn mcp_config_parses_sampling_elicitation_dicts_trust_and_fail_closed_approval() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("config.yaml"),
+        r#"
+mcp_servers:
+  disabled_dicts:
+    command: python3
+    sampling:
+      enabled: false
+    elicitation:
+      enabled: false
+  configured_sampling:
+    command: python3
+    sampling:
+      max_rpm: 2
+      timeout: 15
+      max_tokens_cap: 512
+      model: custom-sampler
+      allowed_models:
+        - custom-sampler
+        - backup-sampler
+    elicitation:
+      enabled: true
+  trust_full:
+    command: python3
+    trust: full
+  trust_untrusted:
+    command: python3
+    trust: untrusted
+  trust_typo:
+    command: python3
+    trust: fulll
+  approval_bool_true:
+    command: python3
+    approval: true
+  approval_bool_false:
+    command: python3
+    approval: false
+  approval_typo:
+    command: python3
+    approval: writse
+  trust_beats_off:
+    command: python3
+    trust: untrusted
+    approval: off
+"#,
+    )
+    .unwrap();
+    let settings = load_chat_settings(Some(dir.path())).unwrap();
+    let find = |name: &str| {
+        settings
+            .mcp_servers
+            .iter()
+            .find(|s| s.name == name)
+            .unwrap_or_else(|| panic!("missing server {name}"))
+    };
+
+    // C1: `{enabled: false}` must NOT enable sampling or elicitation.
+    let disabled = find("disabled_dicts");
+    assert!(!disabled.sampling.enabled);
+    assert!(!disabled.elicitation);
+
+    // C1: mapping without `enabled` defaults to enabled and populates rate/token/model caps.
+    let configured = find("configured_sampling");
+    assert!(configured.sampling.enabled);
+    assert_eq!(configured.sampling.max_rpm, Some(2));
+    assert_eq!(configured.sampling.timeout_secs, Some(15));
+    assert_eq!(configured.sampling.max_tokens_cap, Some(512));
+    assert_eq!(configured.sampling.model.as_deref(), Some("custom-sampler"));
+    assert_eq!(
+        configured.sampling.allowed_models,
+        vec!["custom-sampler".to_owned(), "backup-sampler".to_owned()]
+    );
+    assert!(configured.elicitation);
+
+    // C2: `trust` follows reference fail-closed semantics; `approval` handles YAML bools & typos fail-closed.
+    assert_eq!(find("trust_full").approval, McpApprovalMode::Off);
+    assert_eq!(find("trust_untrusted").approval, McpApprovalMode::Writes);
+    assert_eq!(find("trust_typo").approval, McpApprovalMode::Writes);
+    assert_eq!(find("approval_bool_true").approval, McpApprovalMode::Ask);
+    assert_eq!(find("approval_bool_false").approval, McpApprovalMode::Off);
+    assert_eq!(find("approval_typo").approval, McpApprovalMode::Writes);
+    assert_eq!(find("trust_beats_off").approval, McpApprovalMode::Writes);
+}
+
+#[tokio::test]
+async fn mcp_sampling_enforces_max_rpm_rate_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = parity_server_config(
+        "rpm",
+        dir.path(),
+        10.0,
+        true,
+        false,
+        false,
+        McpApprovalMode::Off,
+    );
+    cfg.sampling.max_rpm = Some(1);
+    let (clients, _) = McpClients::start(&[cfg]).await;
+    let (samp_tx, mut samp_rx) =
+        mpsc::unbounded_channel::<(Value, oneshot::Sender<Result<Value, String>>)>();
+    let driver = tokio::spawn(async move {
+        while let Some((_params, reply_tx)) = samp_rx.recv().await {
+            let _ = reply_tx.send(Ok(json!({
+                "role": "assistant",
+                "content": {"type": "text", "text": "ok"},
+                "model": "m",
+                "stopReason": "endTurn"
+            })));
+        }
+    });
+    let out = parsed(
+        clients
+            .call_with_callbacks(
+                "mcp__rpm__ask_sampling",
+                r#"{"count":2}"#,
+                "r1",
+                McpCallCallbacks::new(None, Some(samp_tx), None),
+            )
+            .await,
+    );
+    driver.abort();
+    let replies: Value = serde_json::from_str(out["result"].as_str().unwrap()).unwrap();
+    assert_eq!(replies[0]["result"]["content"]["text"], "ok");
+    assert_eq!(replies[1]["error"]["code"], -32000);
+    assert!(
+        replies[1]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("max_rpm=1"),
+        "{replies}"
+    );
+    clients.shutdown().await;
+}
+
+#[tokio::test]
+async fn mcp_oauth_rejects_non_https_issuer_mismatch_and_forged_callback_error() {
+    let home = tempfile::tempdir().unwrap();
+
+    // H3a: reject non-HTTPS non-loopback server URLs.
+    let mut http_opts = LoginOptions::for_provider("mcp:remote");
+    http_opts.no_browser = true;
+    http_opts.portal_url = Some("http://mcp.example.com/mcp".into());
+    let err = oauth_login::login(home.path(), http_opts, |_| {})
+        .await
+        .unwrap_err();
+    assert!(err.contains("must use https://"), "{err}");
+
+    // H3b: reject mismatched `issuer` in RFC 8414 metadata.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let bad_meta_srv = tokio::spawn(async move {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (status, body) = if path == "/.well-known/oauth-authorization-server" {
+                (
+                    200,
+                    json!({
+                        "issuer": "https://evil.example.com",
+                        "authorization_endpoint": "https://evil.example.com/auth",
+                        "token_endpoint": "https://evil.example.com/token",
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".to_owned())
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let mut bad_opts = LoginOptions::for_provider("mcp:badiss");
+    bad_opts.no_browser = true;
+    bad_opts.portal_url = Some(format!("{origin}/mcp"));
+    let iss_err = oauth_login::login(home.path(), bad_opts, |_| {})
+        .await
+        .unwrap_err();
+    bad_meta_srv.abort();
+    assert!(iss_err.contains("issuer mismatch"), "{iss_err}");
+
+    // H3c: a forged `?error=access_denied&state=wrong` callback must NOT abort a valid login.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("http://127.0.0.1:{port}");
+    let origin_srv = origin.clone();
+    let good_srv = tokio::spawn(async move {
+        for _ in 0..8 {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).await.unwrap_or(0);
+            if n == 0 {
+                continue;
+            }
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("/");
+            let (status, body) = match path {
+                "/.well-known/oauth-authorization-server" => (
+                    200,
+                    json!({
+                        "issuer": origin_srv,
+                        "authorization_endpoint": format!("{origin_srv}/authorize"),
+                        "token_endpoint": format!("{origin_srv}/token"),
+                        "registration_endpoint": format!("{origin_srv}/register"),
+                    })
+                    .to_string(),
+                ),
+                "/register" => (201, json!({"client_id": "dcr-1"}).to_string()),
+                "/token" => (
+                    200,
+                    json!({"access_token": "tok_after_forged_err", "expires_in": 3600}).to_string(),
+                ),
+                _ => (404, "{}".to_owned()),
+            };
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+        }
+    });
+    let mut opts = LoginOptions::for_provider("mcp:statecheck");
+    opts.no_browser = true;
+    opts.portal_url = Some(format!("{origin}/mcp"));
+    opts.timeout_secs = 15;
+    let res = oauth_login::login(home.path(), opts, |prompt| {
+        if let LoginPrompt::OpenUrl { url } = prompt {
+            let parsed = reqwest::Url::parse(&url).unwrap();
+            let mut redirect_uri = String::new();
+            let mut state = String::new();
+            for (k, v) in parsed.query_pairs() {
+                if k == "redirect_uri" {
+                    redirect_uri = v.into_owned();
+                } else if k == "state" {
+                    state = v.into_owned();
+                }
+            }
+            tokio::spawn(async move {
+                let c = reqwest::Client::builder().no_proxy().build().unwrap();
+                // Send forged error with wrong state first: must get 400 and keep waiting.
+                let bad = c
+                    .get(format!("{redirect_uri}?error=access_denied&state=wrong"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(bad.status().as_u16(), 400);
+                // Now send legitimate callback with real state: must succeed.
+                let ok = c
+                    .get(format!("{redirect_uri}?code=good_code&state={state}"))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(ok.status().as_u16(), 200);
+            });
+        }
+    })
+    .await
+    .unwrap();
+    good_srv.abort();
+    assert_eq!(res.provider, "mcp:statecheck");
 }

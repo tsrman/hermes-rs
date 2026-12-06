@@ -34,6 +34,7 @@
 
 ## Журнал
 
+- 2026-12-06: влиты PR #39 (документация), PR #40 (Docker/Compose/systemd/launchd/Windows Scheduled Tasks + CI Docker smoke/GHCR), PR #41 (полный паритет MCP: отложенные инструменты в `tool_search`, `sampling`, `elicitation`, `notifications/progress`, `resources/subscribe`, `notifications/tools/list_changed`, circuit breaker, per-server approval, интерактивный `hsr auth login mcp:<сервер>`) и закрыты все замечания аудита `audit/audit-2026-12-06.md` (С1: словарь `sampling`/`elicitation` + `max_rpm`/`timeout`/`max_tokens_cap`/`model`/`allowed_models`; С2: `trust: full|untrusted` и fail-closed `approval`; Н1: доки; Н2: Linux CI-джоб с `embedded-python`; Н3: TLS/`issuer`/`state`-до-`error` в MCP OAuth; Н4: `conhost.exe --headless` в Windows-задачах).
 - 2026-12-05: выпущены синхронизированные релизы **`v0.7.31`** и **`gui-v0.7.31`** (`de93ca0`, PR #37/#38, закрыт Issue #36):
   - сессионный кэш сжатия внешней истории `CallerCompaction` + `CallerHistorySeed` в `hsr gateway run` (`SessionTurnState.caller_compaction`, канонический SHA-256 префикс `conversation_history`): повторно использует уже сжатый префикс на следующих ходах без повторного вызова суммаризатора, сворачивает последующие сжатия (`Standalone` и `MergedIntoTail`) и сбрасывается при правке или усечении истории.
 - 2026-12-05: выпущены синхронизированные релизы **`v0.7.30`** и **`gui-v0.7.30`** (`3d20d98`, PR #34/#35):
