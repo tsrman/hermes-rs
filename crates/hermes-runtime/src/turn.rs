@@ -149,6 +149,10 @@ impl TurnHistory {
 
     /// Continue from the conversation a caller keeps itself (`conversation_history` of
     /// `POST /v1/runs`) instead of the stored one.
+    pub fn messages(&self) -> &[Value] {
+        &self.messages
+    }
+
     pub fn replace_messages(&mut self, messages: Vec<Value>) {
         self.messages = messages;
         self.compaction = None;

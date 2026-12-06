@@ -3,6 +3,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use hermes_runtime::config::{profile_home, set_config_value};
 
+mod acp;
 mod approval;
 mod auth;
 mod browser;
@@ -81,6 +82,8 @@ enum Command {
         #[command(subcommand)]
         command: gateway::Command,
     },
+    /// Run the Agent Client Protocol (ACP) JSON-RPC 2.0 server over stdio (for Zed, JetBrains, etc.).
+    Acp(acp::AcpArgs),
     /// Run the local session owner for the selected profile.
     Owner,
 }
@@ -299,6 +302,7 @@ async fn run() -> Result<u8, String> {
             outcome
         }
         Command::Gateway { command } => gateway::run(home, command).await,
+        Command::Acp(args) => acp::run(home, args).await,
         Command::Owner => {
             owner::serve(home.ok_or("profile root is unavailable")?).await?;
             Ok(0)
