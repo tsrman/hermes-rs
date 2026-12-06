@@ -222,7 +222,9 @@ impl SttSettings {
                     .base_url
                     .clone()
                     .ok_or_else(|| "STT provider 'custom' requires stt.base_url".to_owned())?;
-                let key = self.api_key.clone().or_else(|| self.openai_api_key.clone());
+                // Never forward OPENAI_API_KEY to a third-party custom STT endpoint;
+                // only use an explicitly configured `stt.api_key`.
+                let key = self.api_key.clone();
                 let model = self.model.clone().unwrap_or_else(|| "whisper-1".to_owned());
                 Ok((base, key, model))
             }
@@ -606,5 +608,69 @@ mod tests {
             .unwrap();
             assert_eq!(out, "hello from local cmd");
         }
+    }
+
+    #[tokio::test]
+    async fn stt_custom_provider_does_not_leak_openai_api_key() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).await.unwrap();
+                let mut cl = 0usize;
+                let mut saw_auth = false;
+                loop {
+                    let mut h = String::new();
+                    reader.read_line(&mut h).await.unwrap();
+                    if h == "\r\n" || h.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = h.split_once(':') {
+                        if k.trim().eq_ignore_ascii_case("content-length") {
+                            cl = v.trim().parse().unwrap_or(0);
+                        }
+                        if k.trim().eq_ignore_ascii_case("authorization") {
+                            saw_auth = true;
+                        }
+                    }
+                }
+                assert!(
+                    !saw_auth,
+                    "custom STT endpoint must not receive OPENAI_API_KEY when stt.api_key is unset"
+                );
+                let mut body = vec![0u8; cl];
+                reader.read_exact(&mut body).await.unwrap();
+                let reply = r#"{"text":"ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+                stream.flush().await.unwrap();
+            }
+        });
+
+        for provider in ["custom", "auto"] {
+            let settings = SttSettings {
+                enabled: true,
+                provider: provider.to_owned(),
+                model: Some("whisper-1".to_owned()),
+                base_url: Some(format!("http://{addr}/v1")),
+                api_key: None,
+                groq_api_key: Some("gsk-secret".to_owned()),
+                openai_api_key: Some("sk-openai-secret".to_owned()),
+                language: None,
+                command: Vec::new(),
+                timeout_secs: 15,
+            };
+            let transcript = transcribe_bytes(&settings, b"OGG", "voice.ogg", "audio/ogg")
+                .await
+                .unwrap();
+            assert_eq!(transcript, "ok");
+        }
+        srv.await.unwrap();
     }
 }

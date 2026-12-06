@@ -695,7 +695,7 @@ impl TelegramSettings {
             return false;
         }
         if self.admin_users.is_empty() {
-            return true;
+            return !self.allow_all_users;
         }
         self.admin_users.contains(&user_id)
     }
@@ -893,7 +893,7 @@ impl DiscordSettings {
             return false;
         }
         if self.admin_users.is_empty() {
-            return true;
+            return !self.allow_all_users;
         }
         self.admin_users.iter().any(|u| u == user_id)
     }
@@ -1081,7 +1081,7 @@ impl SlackSettings {
             return false;
         }
         if self.admin_users.is_empty() {
-            return true;
+            return !self.allow_all_users;
         }
         self.admin_users.iter().any(|u| u == user_id)
     }
@@ -3187,5 +3187,45 @@ mod mcp_timeout_tests {
         let policy = load_tool_policy(Some(dir.path()), "api_server").unwrap();
         assert!(policy.allows("clarify"));
         assert!(policy.allows("terminal"));
+    }
+
+    #[test]
+    fn allow_all_users_without_admin_users_does_not_grant_admin() {
+        let mut tg = TelegramSettings {
+            allow_all_users: true,
+            ..Default::default()
+        };
+        assert!(tg.is_user_allowed(42));
+        assert!(!tg.is_user_admin(42));
+        tg.admin_users = vec![100];
+        assert!(tg.is_user_admin(100));
+        assert!(!tg.is_user_admin(42));
+        // Closed allowlist without explicit admin_users still grants admin to listed owners.
+        let tg_closed = TelegramSettings {
+            allowed_users: vec![7],
+            ..Default::default()
+        };
+        assert!(tg_closed.is_user_admin(7));
+        assert!(!tg_closed.is_user_admin(8));
+
+        let mut dc = DiscordSettings {
+            allow_all_users: true,
+            ..Default::default()
+        };
+        assert!(dc.is_user_allowed("u1"));
+        assert!(!dc.is_user_admin("u1"));
+        dc.admin_users = vec!["u_admin".to_owned()];
+        assert!(dc.is_user_admin("u_admin"));
+        assert!(!dc.is_user_admin("u1"));
+
+        let mut sl = SlackSettings {
+            allow_all_users: true,
+            ..Default::default()
+        };
+        assert!(sl.is_user_allowed("U1"));
+        assert!(!sl.is_user_admin("U1"));
+        sl.admin_users = vec!["U_ADMIN".to_owned()];
+        assert!(sl.is_user_admin("U_ADMIN"));
+        assert!(!sl.is_user_admin("U1"));
     }
 }

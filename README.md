@@ -166,7 +166,8 @@ An entry applies only when its `base_url` equals the active base URL (a trailing
 | `hsr profile <check\|migrate>` | Inspect a profile directory and prepare a verified migration copy (Linux). |
 | `hsr cron <list\|add\|edit\|pause\|resume\|run\|cancel\|remove\|status\|runs\|incidents\|notepad\|doctor\|tick\|preview>` | Manage and execute local scheduled jobs in the shared `cron/jobs.json` / `executions.db` / `notepad.db` format. |
 | `hsr config set <key> <value>` | Update nested keys in the selected profile's `config.yaml`. |
-| `hsr gateway run [--host] [--port] [--key]` | Run the local HTTP/SSE Runs API server (`127.0.0.1:8642` by default: `/health`, `/v1/runs`, `/events`, `/stop`, `/clarify`, caller-history compaction prefix cache). |
+| `hsr gateway run [--host] [--port] [--key] [--only api\|telegram\|discord\|slack]` | Run the unified gateway: HTTP/SSE Runs API, OpenAI-compatible `/v1/{models,chat/completions,responses}`, built-in Web Dashboard (`/` / `/dashboard`, scoped to gateway/platform sessions), and Telegram/Discord/Slack bots with STT voice support. |
+| `hsr acp [--cwd] [--yolo]` | Run the JSON-RPC 2.0 stdio Agent Client Protocol (ACP) server for editors (Zed, JetBrains, VS Code, Neovim). |
 | `hsr owner` | Run the local session authority daemon for the selected profile (Unix socket / Windows loopback TCP). |
 
 Inside interactive `hsr chat`, available slash commands include `/help`, `/new`, `/sessions`, `/resume`, `/model`, `/compress` (`/compact`), `/yolo`, `/retry`, `/ui [inline|tui|plain]`, `/browser`, `/skills`, `/<skill>`, `/clear`, `/reset`, `/undo`, `/copy`, and `/exit`, alongside `@` context refs (`@file`, `@folder`, `@diff`, `@staged`, `@git`, `@url`) and local `!<cmd>`.

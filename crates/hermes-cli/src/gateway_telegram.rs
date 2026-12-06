@@ -8,7 +8,7 @@
 //!   `/model [name|reset]`, `/compress [focus]`, `/sethome`
 //! - Throttled live streaming edits (`editMessageText`) + `typing` chat action heartbeat
 //! - Inline keyboard callbacks for `clarify` and interactive tool `approval`
-//! - Inbound photo & document downloads saved under `<profile>/cache/telegram_media/`
+//! - Inbound photo & document downloads saved under `<profile>/cache/images/` and `<profile>/cache/documents/`
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -445,10 +445,10 @@ async fn handle_message(state: TelegramState, msg: TgMessage) {
     // Download inbound photo or document if present.
     let mut media_notes = Vec::new();
     if let Some(photo) = msg.photo.last() {
-        match download_media(&state, &photo.file_id, None).await {
+        match download_media(&state, MediaCacheDir::Images, &photo.file_id, None).await {
             Ok(saved) => {
                 media_notes.push(format!(
-                    "[User attached a photo saved at: {} — inspect it with vision_analyze or read_file]",
+                    "[User attached a photo saved at: {} — inspect it with vision_analyze]",
                     saved.display()
                 ));
             }
@@ -458,7 +458,14 @@ async fn handle_message(state: TelegramState, msg: TgMessage) {
         }
     }
     if let Some(doc) = msg.document.as_ref() {
-        match download_media(&state, &doc.file_id, doc.file_name.as_deref()).await {
+        match download_media(
+            &state,
+            MediaCacheDir::Documents,
+            &doc.file_id,
+            doc.file_name.as_deref(),
+        )
+        .await
+        {
             Ok(saved) => {
                 let name = doc.file_name.as_deref().unwrap_or("document");
                 media_notes.push(format!(
@@ -564,7 +571,9 @@ async fn handle_inbound_audio(
                 return;
             }
             Err(err) => {
-                if let Ok(saved) = save_media_bytes(state, filename, &bytes) {
+                if let Ok(saved) =
+                    save_media_bytes(state, MediaCacheDir::Documents, filename, &bytes)
+                {
                     media_notes.push(format!(
                         "[User sent a {label} saved at: {} (transcription failed: {err})]",
                         saved.display()
@@ -579,7 +588,7 @@ async fn handle_inbound_audio(
         }
     }
 
-    match save_media_bytes(state, filename, &bytes) {
+    match save_media_bytes(state, MediaCacheDir::Documents, filename, &bytes) {
         Ok(saved) => {
             let hint = if state.stt.enabled {
                 "STT not configured; set GROQ_API_KEY, OPENAI_API_KEY, or stt.command"
@@ -597,16 +606,36 @@ async fn handle_inbound_audio(
     }
 }
 
+#[derive(Clone, Copy)]
+enum MediaCacheDir {
+    Documents,
+    Images,
+}
+
+impl MediaCacheDir {
+    fn subdir(self) -> &'static str {
+        match self {
+            Self::Documents => "documents",
+            Self::Images => "images",
+        }
+    }
+}
+
 fn save_media_bytes(
     state: &TelegramState,
+    dir: MediaCacheDir,
     raw_name: &str,
     bytes: &[u8],
 ) -> Result<PathBuf, String> {
     let media_dir = state
         .home
         .as_deref()
-        .map(|h| h.join("cache").join("telegram_media"))
-        .unwrap_or_else(|| std::env::temp_dir().join("hermes-telegram-media"));
+        .map(|h| h.join("cache").join(dir.subdir()))
+        .unwrap_or_else(|| {
+            std::env::temp_dir()
+                .join("hermes-telegram-media")
+                .join(dir.subdir())
+        });
     std::fs::create_dir_all(&media_dir)
         .map_err(|e| format!("failed creating media dir {}: {e}", media_dir.display()))?;
     let safe_name: String = raw_name
@@ -627,6 +656,7 @@ fn save_media_bytes(
 
 async fn download_media(
     state: &TelegramState,
+    dir: MediaCacheDir,
     file_id: &str,
     preferred_name: Option<&str>,
 ) -> Result<PathBuf, String> {
@@ -637,7 +667,7 @@ async fn download_media(
     let raw_name = preferred_name
         .or_else(|| Path::new(&remote_path).file_name().and_then(|s| s.to_str()))
         .unwrap_or("attachment.bin");
-    save_media_bytes(state, raw_name, &bytes)
+    save_media_bytes(state, dir, raw_name, &bytes)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1694,5 +1724,420 @@ mod tests {
         tg_task.abort();
         llm_task.abort();
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn telegram_attached_document_and_photo_are_readable_by_agent() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let doc_tool_read_ok = Arc::new(AtomicBool::new(false));
+        let photo_path_ok = Arc::new(AtomicBool::new(false));
+        let doc_flag = Arc::clone(&doc_tool_read_ok);
+        let photo_flag = Arc::clone(&photo_path_ok);
+
+        // 1. Mock OpenAI server:
+        //    - When user message references an attached document path, invoke `read_file` on it.
+        //    - When tool result arrives with the document body, reply with DOC_VERIFIED.
+        //    - When user message references an attached photo path, verify it is under cache/images.
+        let llm_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let doc_flag = Arc::clone(&doc_flag);
+                let photo_flag = Arc::clone(&photo_flag);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut cl = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                cl = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; cl];
+                    let _ = reader.read_exact(&mut body).await;
+                    let json: Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let msgs = json["messages"].as_array().cloned().unwrap_or_default();
+
+                    let has_multimodal_png = msgs
+                        .last()
+                        .and_then(|m| m["content"].as_array())
+                        .is_some_and(|parts| {
+                            parts.iter().any(|p| {
+                                p["image_url"]["url"]
+                                    .as_str()
+                                    .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+                            })
+                        });
+                    let has_tool_result =
+                        has_multimodal_png || msgs.last().is_some_and(|m| m["role"] == "tool");
+                    let last_user = msgs
+                        .iter()
+                        .rev()
+                        .find(|m| m["role"] == "user" && m["content"].is_string())
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or("")
+                        .to_owned();
+
+                    let sse = if has_tool_result {
+                        let tool_out = msgs
+                            .iter()
+                            .rev()
+                            .find(|m| m["role"] == "tool")
+                            .and_then(|m| m["content"].as_str())
+                            .unwrap_or("");
+                        let reply = if has_multimodal_png
+                            && tool_out.contains("\"success\":true")
+                            && tool_out.contains("image/png")
+                        {
+                            photo_flag.store(true, Ordering::SeqCst);
+                            "PHOTO_VERIFIED: true".to_owned()
+                        } else if tool_out.contains("SECRET_DOCUMENT_LINE_42") {
+                            doc_flag.store(true, Ordering::SeqCst);
+                            "DOC_VERIFIED: true".to_owned()
+                        } else {
+                            format!("TOOL_UNEXPECTED: {tool_out}")
+                        };
+                        let chunk = serde_json::json!({
+                            "id": "chatcmpl-tool-2",
+                            "object": "chat.completion.chunk",
+                            "choices": [{"index": 0, "delta": {"content": reply}, "finish_reason": null}]
+                        });
+                        let done = serde_json::json!({
+                            "id": "chatcmpl-tool-2",
+                            "object": "chat.completion.chunk",
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]
+                        });
+                        format!("data: {chunk}\n\ndata: {done}\n\ndata: [DONE]\n\n")
+                    } else if let Some(rest) = last_user.split("saved at: ").nth(1) {
+                        let saved_path = rest
+                            .split([']', '\n'])
+                            .next()
+                            .unwrap_or("")
+                            .split(" — ")
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        if last_user.contains("attached file 'notes.txt'") {
+                            assert!(
+                                saved_path.contains("cache/documents")
+                                    || saved_path.contains("cache\\documents"),
+                                "document must be saved in cache/documents, got: {saved_path}"
+                            );
+                            let args = serde_json::json!({"path": saved_path}).to_string();
+                            let tc = serde_json::json!({
+                                "id": "chatcmpl-doc-1",
+                                "object": "chat.completion.chunk",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "id": "call_read_doc_1",
+                                            "type": "function",
+                                            "function": {"name": "read_file", "arguments": args}
+                                        }]
+                                    },
+                                    "finish_reason": null
+                                }]
+                            });
+                            let done = serde_json::json!({
+                                "id": "chatcmpl-doc-1",
+                                "object": "chat.completion.chunk",
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+                            });
+                            format!("data: {tc}\n\ndata: {done}\n\ndata: [DONE]\n\n")
+                        } else {
+                            assert!(
+                                saved_path.contains("cache/images")
+                                    || saved_path.contains("cache\\images"),
+                                "photo must be saved in cache/images, got: {saved_path}"
+                            );
+                            let args = serde_json::json!({
+                                "image_url": saved_path,
+                                "question": "Describe this photo"
+                            })
+                            .to_string();
+                            let tc = serde_json::json!({
+                                "id": "chatcmpl-photo-1",
+                                "object": "chat.completion.chunk",
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {
+                                        "tool_calls": [{
+                                            "index": 0,
+                                            "id": "call_vision_1",
+                                            "type": "function",
+                                            "function": {"name": "vision_analyze", "arguments": args}
+                                        }]
+                                    },
+                                    "finish_reason": null
+                                }]
+                            });
+                            let done = serde_json::json!({
+                                "id": "chatcmpl-photo-1",
+                                "object": "chat.completion.chunk",
+                                "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]
+                            });
+                            format!("data: {tc}\n\ndata: {done}\n\ndata: [DONE]\n\n")
+                        }
+                    } else {
+                        let chunk = serde_json::json!({
+                            "id": "chatcmpl-fallback",
+                            "object": "chat.completion.chunk",
+                            "choices": [{"index": 0, "delta": {"content": "UNEXPECTED"}, "finish_reason": "stop"}]
+                        });
+                        format!("data: {chunk}\n\ndata: [DONE]\n\n")
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                        sse.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        // 2. Mock Telegram Bot API server delivering a document and a photo.
+        let tg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tg_addr = tg_listener.local_addr().unwrap();
+        let sent_messages: Arc<StdMutex<Vec<Value>>> = Arc::new(StdMutex::new(Vec::new()));
+        let sent_clone = Arc::clone(&sent_messages);
+        let delivered = Arc::new(AtomicBool::new(false));
+        let delivered_clone = Arc::clone(&delivered);
+        let token = "222222:DOC_TEST_TOKEN";
+        let tg_task = tokio::spawn(async move {
+            let mut next_mid = 200i64;
+            loop {
+                let Ok((mut stream, _)) = tg_listener.accept().await else {
+                    break;
+                };
+                let sent = Arc::clone(&sent_clone);
+                let delivered = Arc::clone(&delivered_clone);
+                next_mid += 1;
+                let mid = next_mid;
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let path = req_line.split_whitespace().nth(1).unwrap_or("").to_owned();
+                    let mut cl = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                cl = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; cl];
+                    let _ = reader.read_exact(&mut body).await;
+                    let req_json: Value = serde_json::from_slice(&body).unwrap_or_default();
+
+                    if path.ends_with("/getMe") {
+                        write_simple_json(
+                            &mut stream,
+                            &serde_json::json!({
+                                "ok": true,
+                                "result": {"id": 888, "is_bot": true, "first_name": "HermesDoc", "username": "hermesdocbot"}
+                            }),
+                        )
+                        .await;
+                    } else if path.ends_with("/getUpdates") {
+                        if !delivered.swap(true, Ordering::SeqCst) {
+                            write_simple_json(
+                                &mut stream,
+                                &serde_json::json!({
+                                    "ok": true,
+                                    "result": [
+                                        {
+                                            "update_id": 1001,
+                                            "message": {
+                                                "message_id": 1,
+                                                "from": {"id": 101, "is_bot": false, "first_name": "Owner"},
+                                                "chat": {"id": 101, "type": "private"},
+                                                "caption": "Read this document",
+                                                "document": {"file_id": "doc_1", "file_name": "notes.txt", "mime_type": "text/plain"}
+                                            }
+                                        },
+                                        {
+                                            "update_id": 1002,
+                                            "message": {
+                                                "message_id": 2,
+                                                "from": {"id": 101, "is_bot": false, "first_name": "Owner"},
+                                                "chat": {"id": 101, "type": "private"},
+                                                "caption": "Inspect this photo",
+                                                "photo": [{"file_id": "photo_1", "width": 1, "height": 1}]
+                                            }
+                                        }
+                                    ]
+                                }),
+                            )
+                            .await;
+                        } else {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                            write_simple_json(
+                                &mut stream,
+                                &serde_json::json!({"ok": true, "result": []}),
+                            )
+                            .await;
+                        }
+                    } else if path.ends_with("/getFile") {
+                        let fid = req_json["file_id"].as_str().unwrap_or("");
+                        let fpath = if fid == "doc_1" {
+                            "documents/notes.txt"
+                        } else {
+                            "photos/sample.png"
+                        };
+                        write_simple_json(
+                            &mut stream,
+                            &serde_json::json!({
+                                "ok": true,
+                                "result": {"file_id": fid, "file_path": fpath, "file_size": 24}
+                            }),
+                        )
+                        .await;
+                    } else if path.contains("/file/bot") {
+                        let bytes: &[u8] = if path.contains("notes.txt") {
+                            b"SECRET_DOCUMENT_LINE_42\n"
+                        } else {
+                            // Minimal 1x1 PNG header
+                            b"\x89PNG\r\n\x1a\n"
+                        };
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            bytes.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(bytes).await;
+                        let _ = stream.flush().await;
+                    } else if path.ends_with("/sendMessage") {
+                        sent.lock().unwrap().push(req_json);
+                        write_simple_json(
+                            &mut stream,
+                            &serde_json::json!({"ok": true, "result": {"message_id": mid}}),
+                        )
+                        .await;
+                    } else {
+                        write_simple_json(
+                            &mut stream,
+                            &serde_json::json!({"ok": true, "result": true}),
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+
+        // 3. Profile dir and SEPARATE workspace dir so profile protection is actively exercised.
+        let base = std::env::temp_dir().join(format!(
+            "hsr-tg-media-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let home_dir = base.join("profile");
+        let work_dir = base.join("workspace");
+        std::fs::create_dir_all(&home_dir).unwrap();
+        std::fs::create_dir_all(&work_dir).unwrap();
+        std::fs::write(
+            home_dir.join("config.yaml"),
+            format!(
+                "model:\n  default: mock-model\n  base_url: http://{llm_addr}/v1\n  api_key: dummy\n"
+            ),
+        )
+        .unwrap();
+
+        let tg_settings = TelegramSettings {
+            enabled: true,
+            enabled_explicit: Some(true),
+            bot_token: Some(token.to_owned()),
+            allowed_users: vec![101],
+            admin_users: vec![101],
+            allow_all_users: false,
+            home_channel: None,
+            require_mention: true,
+            free_response_channels: Vec::new(),
+            api_base_url: format!("http://{tg_addr}"),
+            poll_timeout_secs: 1,
+            stream_edits: false,
+        };
+
+        let shutdown = Arc::new(Notify::new());
+        let bot_task = tokio::spawn(serve_telegram(
+            Some(home_dir.clone()),
+            work_dir.clone(),
+            tg_settings,
+            SttSettings::default(),
+            Arc::new(McpPool::new()),
+            Arc::clone(&shutdown),
+        ));
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if sent_messages.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        shutdown.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(5), bot_task).await;
+
+        let msgs = sent_messages.lock().unwrap().clone();
+        assert!(
+            doc_tool_read_ok.load(Ordering::SeqCst),
+            "read_file must succeed on Telegram document cached in <profile>/cache/documents; replies: {msgs:?}"
+        );
+        assert!(
+            photo_path_ok.load(Ordering::SeqCst),
+            "vision_analyze must succeed on Telegram photo cached in <profile>/cache/images; replies: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("DOC_VERIFIED: true")),
+            "expected DOC_VERIFIED: true reply, got: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("PHOTO_VERIFIED: true")),
+            "expected PHOTO_VERIFIED: true reply, got: {msgs:?}"
+        );
+
+        // Verify the cached photo resides in <profile>/cache/images (readable by vision_analyze).
+        let image_files: Vec<PathBuf> = std::fs::read_dir(home_dir.join("cache").join("images"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .collect();
+        assert_eq!(image_files.len(), 1, "expected 1 cached image");
+
+        tg_task.abort();
+        llm_task.abort();
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

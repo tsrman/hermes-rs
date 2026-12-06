@@ -4510,6 +4510,89 @@ mod tests {
             "hello approved"
         );
 
+        // 5. Web Dashboard session isolation (H1):
+        //    - Seed a local `cli` session into the same profile's `state.db`.
+        //    - `/v1/dashboard/sessions` must list gateway (`api_server`) sessions and hide `cli`.
+        //    - `/v1/dashboard/sessions/{cli_id}` must return 404, while `{api_id}` returns 200.
+        let cli_req = chat::prepare_platform_request(
+            Some(&home),
+            &root,
+            "cli",
+            "private cli prompt".to_owned(),
+            "cli-local-1".to_owned(),
+            None,
+            None,
+        )
+        .unwrap();
+        let mut cli_hist = hermes_runtime::turn::TurnHistory::default();
+        let mut cli_db_id: Option<String> = None;
+        let mut cli_compaction = None;
+        let cli_cancel = AtomicBool::new(false);
+        let cli_pool = McpPool::new();
+        let _ = chat::run_gateway_turn(
+            Some(&home),
+            cli_req,
+            &mut cli_hist,
+            &mut cli_db_id,
+            &mut cli_compaction,
+            None,
+            &cli_pool,
+            &cli_cancel,
+            |_| {},
+            |_| async { hermes_runtime::turn::ApprovalDecision::Denied },
+        )
+        .await
+        .unwrap();
+        let cli_session_id = cli_db_id.expect("CLI turn should persist a state.db session");
+
+        let (st, dash_sessions) = http_json(
+            gw_addr,
+            "GET",
+            "/v1/dashboard/sessions",
+            Some(api_key),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{dash_sessions}");
+        let listed = dash_sessions["sessions"].as_array().unwrap();
+        assert!(
+            !listed.is_empty(),
+            "expected gateway sessions in dashboard list"
+        );
+        assert!(
+            listed.iter().all(|s| s["source"] == "api_server"),
+            "dashboard must only expose gateway/platform sessions: {listed:?}"
+        );
+        assert!(
+            listed.iter().all(|s| s["id"] != cli_session_id),
+            "local CLI session must not appear in /v1/dashboard/sessions: {listed:?}"
+        );
+
+        let api_session_id = listed[0]["id"].as_str().unwrap().to_owned();
+        let (st_api, api_transcript) = http_json(
+            gw_addr,
+            "GET",
+            &format!("/v1/dashboard/sessions/{api_session_id}"),
+            Some(api_key),
+            None,
+        )
+        .await;
+        assert_eq!(st_api, 200, "{api_transcript}");
+        assert_eq!(api_transcript["session"]["source"], "api_server");
+
+        let (st_cli, _) = http_json(
+            gw_addr,
+            "GET",
+            &format!("/v1/dashboard/sessions/{cli_session_id}"),
+            Some(api_key),
+            None,
+        )
+        .await;
+        assert_eq!(
+            st_cli, 404,
+            "local CLI session transcript must not be readable via dashboard API"
+        );
+
         gw_task.abort();
         llm_task.abort();
     }

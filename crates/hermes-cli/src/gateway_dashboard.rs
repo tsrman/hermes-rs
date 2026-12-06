@@ -1,8 +1,8 @@
 //! Built-in Web Dashboard served by `hsr gateway run`:
 //! - `GET /` and `GET /dashboard` — static single-file dark-mode SPA (unauthenticated, zero secrets)
 //! - `GET /v1/dashboard/status` — authenticated profile, platform, MCP, and cron overview
-//! - `GET /v1/dashboard/sessions` — authenticated recent SQLite sessions list
-//! - `GET /v1/dashboard/sessions/{id}` — authenticated session transcript viewer
+//! - `GET /v1/dashboard/sessions` — authenticated recent gateway/platform SQLite sessions list
+//! - `GET /v1/dashboard/sessions/{id}` — authenticated gateway/platform session transcript viewer
 
 use hermes_runtime::config::load_chat_settings;
 use hermes_runtime::storage::{SessionStore as DbSessionStore, TranscriptOptions};
@@ -10,6 +10,14 @@ use serde_json::{json, Value};
 use tokio::net::TcpStream;
 
 use crate::gateway::{flush_timeout, write_all_timeout, write_json_cors, GatewayState};
+
+/// Session origins visible via the HTTP dashboard API. Local CLI/GUI, ACP, cron, and
+/// subagent sessions remain isolated from `API_SERVER_KEY` callers.
+const GATEWAY_SESSION_SOURCES: &[&str] = &["api_server", "telegram", "discord", "slack"];
+
+fn is_gateway_session_source(source: &str) -> bool {
+    GATEWAY_SESSION_SOURCES.contains(&source)
+}
 
 const DASHBOARD_HTML: &str = r#"<!doctype html>
 <html lang="en">
@@ -101,7 +109,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
   updateLabel();
 
   const authHeaders = () => ({ 'Authorization': 'Bearer ' + (sessionStorage.getItem('hsr_api_key') || ''), 'Content-Type': 'application/json' });
-  const esc = (s) => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+  const esc = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
   document.getElementById('save-key').onclick = () => {
     sessionStorage.setItem('hsr_api_key', keyInput.value.trim());
@@ -194,7 +202,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     for (const s of (data.sessions || [])) {
       const div = document.createElement('div');
       div.className = 'item';
-      div.innerHTML = '<div><b>' + esc(s.id) + '</b></div><div class="muted">' + esc(s.model || '') + ' · ' + esc(s.message_count) + ' msgs</div><div>' + esc(s.title || s.preview || '') + '</div>';
+      div.innerHTML = '<div><b>' + esc(s.id) + '</b></div><div class="muted">' + esc(s.source || '') + ' · ' + esc(s.model || '') + ' · ' + esc(s.message_count) + ' msgs</div><div>' + esc(s.title || s.preview || '') + '</div>';
       div.onclick = () => loadTranscript(s.id);
       list.appendChild(div);
     }
@@ -335,7 +343,7 @@ pub(crate) async fn handle_dashboard_sessions(
         let Ok(store) = DbSessionStore::open_read_only(&home) else {
             return json!({"sessions": []});
         };
-        let Ok(rows) = store.recent(50, None) else {
+        let Ok(rows) = store.recent_for_sources(50, GATEWAY_SESSION_SOURCES) else {
             return json!({"sessions": []});
         };
         let items: Vec<Value> = rows
@@ -343,6 +351,7 @@ pub(crate) async fn handle_dashboard_sessions(
             .map(|s| {
                 json!({
                     "id": s.id,
+                    "source": s.source,
                     "title": s.title,
                     "preview": s.preview,
                     "model": s.model,
@@ -385,6 +394,9 @@ pub(crate) async fn handle_dashboard_session_show(
                 },
             )
             .ok()?;
+        if !is_gateway_session_source(&transcript.session.source) {
+            return None;
+        }
         serde_json::to_value(transcript).ok()
     })
     .await
