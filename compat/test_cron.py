@@ -252,8 +252,8 @@ class CronWriteTest(CronCliTest):
         refused = [
             (("--pin",), "--pin"), (("--provider", "nous"), "--provider"),
             (("--reasoning-effort", "high"), "--reasoning-effort"),
-            (("--continuity",), "--continuity"), (("--deliver", "slack"), "--deliver"),
-            (("--failure-deliver", "discord"), "--failure-deliver"),
+            (("--continuity",), "--continuity"), (("--deliver", "email"), "--deliver"),
+            (("--failure-deliver", "email"), "--failure-deliver"),
         ]
         for flags, name in refused:
             for command in (("add", "30m", "Prompt"), ("edit", "job")):
@@ -496,7 +496,7 @@ class CronTickTest(unittest.TestCase):
         half_paused = self.job("half", interval, next_run_at=self.when(-1), paused_at="2026-01-01T00:00:00+00:00")
         self.write(self.job("off", interval, next_run_at=self.when(-1), enabled=False), unsupported, half_paused,
                    self.job("done", interval, next_run_at=self.when(-1), state="completed"),
-                   self.job("mail", interval, next_run_at=self.when(-1), deliver="discord"))
+                   self.job("mail", interval, next_run_at=self.when(-1), deliver="email"))
         report = self.tick()
         self.assertEqual(report["ran"], [])
         self.assertEqual({item["id"] for item in report["unsupported"]}, {"chained", "mail"})

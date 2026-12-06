@@ -73,7 +73,7 @@ pub struct RunArgs {
     /// Override Bearer API key (defaults to `platforms.api_server.extra.key`).
     #[arg(long, hide_env_values = true)]
     pub key: Option<String>,
-    /// Run only one gateway platform (`api` or `telegram`); omit to run all enabled platforms.
+    /// Run only one gateway platform (`api`, `telegram`, `discord`, or `slack`); omit to run all enabled platforms.
     #[arg(long)]
     pub only: Option<String>,
 }
@@ -730,6 +730,8 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
     let settings = load_chat_settings(home)?;
     let api: ApiServerSettings = settings.api_server.clone();
     let tg = settings.telegram.clone();
+    let dc = settings.discord.clone();
+    let sl = settings.slack.clone();
     let stt = settings.stt.clone();
     let only = args
         .only
@@ -737,28 +739,44 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
         .map(|s| s.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
     if let Some(ref mode) = only {
-        if !matches!(mode.as_str(), "api" | "telegram") {
+        if !matches!(mode.as_str(), "api" | "telegram" | "discord" | "slack") {
             return Err(format!(
-                "invalid --only value '{mode}' (expected 'api' or 'telegram')"
+                "invalid --only value '{mode}' (expected 'api', 'telegram', 'discord', or 'slack')"
             ));
         }
     }
 
     let tg_available = tg.enabled && tg.bot_token.is_some() && tg.enabled_explicit != Some(false);
+    let dc_available = dc.enabled && dc.bot_token.is_some() && dc.enabled_explicit != Some(false);
+    let sl_available = sl.enabled
+        && sl.bot_token.is_some()
+        && sl.app_token.is_some()
+        && sl.enabled_explicit != Some(false);
     let api_cli_requested = args.host.is_some() || args.port.is_some() || args.key.is_some();
     let api_configured = api.enabled || api.key.is_some() || api_cli_requested;
 
     let want_telegram = match only.as_deref() {
         Some("telegram") => true,
-        Some("api") => false,
-        _ => tg_available,
+        Some(_) => false,
+        None => tg_available,
     };
+    let want_discord = match only.as_deref() {
+        Some("discord") => true,
+        Some(_) => false,
+        None => dc_available,
+    };
+    let want_slack = match only.as_deref() {
+        Some("slack") => true,
+        Some(_) => false,
+        None => sl_available,
+    };
+    let any_messaging = want_telegram || want_discord || want_slack;
     let want_api = match only.as_deref() {
         Some("api") => true,
-        Some("telegram") => false,
-        _ => {
+        Some(_) => false,
+        None => {
             if api.enabled_explicit == Some(false) {
-                if want_telegram && !api_cli_requested {
+                if any_messaging && !api_cli_requested {
                     false
                 } else {
                     return Err(
@@ -767,7 +785,7 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
                     );
                 }
             } else {
-                api_configured || !want_telegram
+                api_configured || !any_messaging
             }
         }
     };
@@ -790,10 +808,33 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
                 .to_owned(),
         );
     }
+    if want_discord && dc.enabled_explicit == Some(false) {
+        return Err(
+            "platforms.discord.enabled is false in config.yaml; enable it before running `hsr gateway run`"
+                .to_owned(),
+        );
+    }
+    if want_discord && dc.bot_token.is_none() {
+        return Err(
+            "Discord gateway requires DISCORD_BOT_TOKEN (or platforms.discord.token in config.yaml)"
+                .to_owned(),
+        );
+    }
+    if want_slack && sl.enabled_explicit == Some(false) {
+        return Err(
+            "platforms.slack.enabled is false in config.yaml; enable it before running `hsr gateway run`"
+                .to_owned(),
+        );
+    }
+    if want_slack && (sl.bot_token.is_none() || sl.app_token.is_none()) {
+        return Err(
+            "Slack gateway requires SLACK_BOT_TOKEN and SLACK_APP_TOKEN (Socket Mode)".to_owned(),
+        );
+    }
 
     let root = std::env::current_dir().map_err(|e| format!("failed reading cwd: {e}"))?;
 
-    // Warm MCP servers in the background so `/health` and Telegram answer promptly while connections initialize.
+    // Warm MCP servers in the background so `/health` and messaging bots answer promptly.
     let mcp_pool = Arc::new(McpPool::new());
     if !settings.mcp_servers.is_empty() {
         let pool = Arc::clone(&mcp_pool);
@@ -810,20 +851,58 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
 
     let shutdown = Arc::new(Notify::new());
 
-    if !want_api && want_telegram {
+    if !want_api && any_messaging {
         let sig_shutdown = Arc::clone(&shutdown);
         tokio::spawn(wait_for_shutdown_signal(sig_shutdown));
-        let res = crate::gateway_telegram::serve_telegram(
-            home.map(Path::to_path_buf),
-            root,
-            tg,
-            stt,
-            Arc::clone(&mcp_pool),
-            shutdown,
-        )
-        .await;
+        let mut handles = Vec::new();
+        if want_telegram {
+            let h = home.map(Path::to_path_buf);
+            let r = root.clone();
+            let p = Arc::clone(&mcp_pool);
+            let s = Arc::clone(&shutdown);
+            handles.push(tokio::spawn(async move {
+                crate::gateway_telegram::serve_telegram(h, r, tg, stt, p, s).await
+            }));
+        }
+        if want_discord {
+            let h = home.map(Path::to_path_buf);
+            let r = root.clone();
+            let p = Arc::clone(&mcp_pool);
+            let s = Arc::clone(&shutdown);
+            handles.push(tokio::spawn(async move {
+                crate::gateway_discord::serve_discord(h, r, dc, p, s).await
+            }));
+        }
+        if want_slack {
+            let h = home.map(Path::to_path_buf);
+            let r = root.clone();
+            let p = Arc::clone(&mcp_pool);
+            let s = Arc::clone(&shutdown);
+            handles.push(tokio::spawn(async move {
+                crate::gateway_slack::serve_slack(h, r, sl, p, s).await
+            }));
+        }
+        let mut first_err: Option<String> = None;
+        for h in handles {
+            match h.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e.to_string());
+                    }
+                }
+            }
+        }
         mcp_pool.shutdown().await;
-        return res;
+        return match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        };
     }
 
     let host = args.host.unwrap_or(api.host);
@@ -848,14 +927,15 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
         .await
         .map_err(|e| format!("failed binding gateway API server on {addr}: {e}"))?;
     let bound = listener.local_addr().map(|a| a.to_string()).unwrap_or(addr);
-    eprintln!("Hermes gateway API server listening on http://{bound}");
+    eprintln!("Hermes gateway API server & dashboard listening on http://{bound}");
 
-    let tg_handle = if want_telegram {
+    let mut bg_handles = Vec::new();
+    if want_telegram {
         let tg_home = home.map(Path::to_path_buf);
         let tg_root = root.clone();
         let tg_pool = Arc::clone(&mcp_pool);
         let tg_shutdown = Arc::clone(&shutdown);
-        Some(tokio::spawn(async move {
+        bg_handles.push(tokio::spawn(async move {
             if let Err(err) = crate::gateway_telegram::serve_telegram(
                 tg_home,
                 tg_root,
@@ -868,10 +948,35 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
             {
                 eprintln!("Telegram gateway stopped with error: {err}");
             }
-        }))
-    } else {
-        None
-    };
+        }));
+    }
+    if want_discord {
+        let dc_home = home.map(Path::to_path_buf);
+        let dc_root = root.clone();
+        let dc_pool = Arc::clone(&mcp_pool);
+        let dc_shutdown = Arc::clone(&shutdown);
+        bg_handles.push(tokio::spawn(async move {
+            if let Err(err) =
+                crate::gateway_discord::serve_discord(dc_home, dc_root, dc, dc_pool, dc_shutdown)
+                    .await
+            {
+                eprintln!("Discord gateway stopped with error: {err}");
+            }
+        }));
+    }
+    if want_slack {
+        let sl_home = home.map(Path::to_path_buf);
+        let sl_root = root.clone();
+        let sl_pool = Arc::clone(&mcp_pool);
+        let sl_shutdown = Arc::clone(&shutdown);
+        bg_handles.push(tokio::spawn(async move {
+            if let Err(err) =
+                crate::gateway_slack::serve_slack(sl_home, sl_root, sl, sl_pool, sl_shutdown).await
+            {
+                eprintln!("Slack gateway stopped with error: {err}");
+            }
+        }));
+    }
 
     let outcome = serve_on_listener_full(
         listener,
@@ -890,7 +995,7 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
     .await;
 
     shutdown.notify_waiters();
-    if let Some(handle) = tg_handle {
+    for handle in bg_handles {
         let _ = handle.await;
     }
     outcome
@@ -1674,6 +1779,10 @@ async fn handle_http_connection(
         let mut raw = reader.into_inner();
         return write_json_cors(&mut raw, 200, "OK", &json!({"status": "ok"}), cors).await;
     }
+    if method == "GET" && (path == "/" || path == "/dashboard") {
+        let mut raw = reader.into_inner();
+        return crate::gateway_dashboard::handle_dashboard_html(&mut raw).await;
+    }
 
     if !check_auth(&headers, &state.api_key) {
         let raw = reader.into_inner();
@@ -1759,6 +1868,21 @@ async fn handle_http_connection(
     };
 
     let mut raw = reader.into_inner();
+
+    if method == "GET" && path == "/v1/dashboard/status" {
+        return crate::gateway_dashboard::handle_dashboard_status(&mut raw, cors, &state).await;
+    }
+    if method == "GET" && path == "/v1/dashboard/sessions" {
+        return crate::gateway_dashboard::handle_dashboard_sessions(&mut raw, cors, &state).await;
+    }
+    if let Some(sid) = path.strip_prefix("/v1/dashboard/sessions/") {
+        if method == "GET" && !sid.is_empty() && !sid.contains('/') {
+            return crate::gateway_dashboard::handle_dashboard_session_show(
+                &mut raw, sid, cors, &state,
+            )
+            .await;
+        }
+    }
 
     if method == "GET" && path == "/v1/models" {
         return crate::gateway_openai::handle_list_models(&mut raw, cors, &state).await;
@@ -4163,6 +4287,28 @@ mod tests {
             Duration::from_secs(30),
             Arc::new(Notify::new()),
         ));
+
+        // 0. Web Dashboard HTML (unauthenticated, strict CSP) + authenticated dashboard API.
+        let dash_html = raw_http_exchange(
+            gw_addr,
+            b"GET /dashboard HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(dash_html.starts_with("HTTP/1.1 200 OK"), "{dash_html}");
+        assert!(
+            dash_html.contains("Content-Security-Policy:"),
+            "{dash_html}"
+        );
+        assert!(
+            dash_html.contains("Hermes Agent (hsr) Dashboard"),
+            "{dash_html}"
+        );
+
+        let (st, dash_status) =
+            http_json(gw_addr, "GET", "/v1/dashboard/status", Some(api_key), None).await;
+        assert_eq!(st, 200, "{dash_status}");
+        assert_eq!(dash_status["model_name"], "hermes-custom");
+        assert_eq!(dash_status["platforms"]["api_server"], true);
 
         // 1. GET /v1/models and GET /v1/models/{id}
         let (st, models) = http_json(gw_addr, "GET", "/v1/models", Some(api_key), None).await;

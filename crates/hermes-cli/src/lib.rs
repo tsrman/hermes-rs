@@ -10,7 +10,10 @@ mod browser;
 mod chat;
 mod cron;
 mod gateway;
+mod gateway_dashboard;
+mod gateway_discord;
 mod gateway_openai;
+mod gateway_slack;
 mod gateway_telegram;
 mod owner;
 #[cfg(target_os = "linux")]

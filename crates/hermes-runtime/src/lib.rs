@@ -16,6 +16,7 @@ pub mod cron;
 pub mod cronjob_tool;
 pub mod delegation;
 mod difflib;
+pub mod discord;
 mod doc_extract;
 #[cfg(any(windows, feature = "embedded-python"))]
 pub mod embedded_python;
@@ -54,6 +55,7 @@ mod skill_lint;
 mod skill_manage;
 mod skills;
 pub mod skills_sync;
+pub mod slack;
 pub mod stall_guards;
 pub mod storage;
 pub mod stt;

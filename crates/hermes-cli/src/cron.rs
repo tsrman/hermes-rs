@@ -1305,15 +1305,19 @@ async fn deliver_cron_result(
             .or_else(|| record["deliver"].as_str())
             .unwrap_or("local")
     };
-    if deliver_spec == "local"
-        || hermes_runtime::telegram::parse_telegram_delivery_spec(deliver_spec).is_err()
-    {
+    let platform = if hermes_runtime::telegram::parse_telegram_delivery_spec(deliver_spec).is_ok() {
+        "telegram"
+    } else if hermes_runtime::discord::parse_discord_delivery_spec(deliver_spec).is_ok() {
+        "discord"
+    } else if hermes_runtime::slack::parse_slack_delivery_spec(deliver_spec).is_ok() {
+        "slack"
+    } else {
         return ("local".to_owned(), None);
-    }
+    };
     // Extract body after markdown header block (if wrapped) to check for `[SILENT]`.
     let body = extract_cron_body(document);
     if success && body.trim() == "[SILENT]" {
-        return ("telegram:silent".to_owned(), None);
+        return (format!("{platform}:silent"), None);
     }
     let job_name = record["name"]
         .as_str()
@@ -1331,24 +1335,47 @@ async fn deliver_cron_result(
         format!("**Cron failed: {job_name}**\n\n{detail}")
     };
     let settings = match hermes_runtime::config::load_chat_settings(Some(home)) {
-        Ok(s) => s.telegram,
+        Ok(s) => s,
         Err(err) => {
             return (
-                "telegram:failed".to_owned(),
-                Some(format!("failed loading telegram settings: {err}")),
+                format!("{platform}:failed"),
+                Some(format!("failed loading {platform} settings: {err}")),
             )
         }
     };
-    match hermes_runtime::telegram::deliver_cron_message(
-        Some(home),
-        &settings,
-        deliver_spec,
-        &message,
-    )
-    .await
-    {
-        Ok(_) => ("telegram:delivered".to_owned(), None),
-        Err(err) => ("telegram:failed".to_owned(), Some(err)),
+    let res = match platform {
+        "telegram" => {
+            hermes_runtime::telegram::deliver_cron_message(
+                Some(home),
+                &settings.telegram,
+                deliver_spec,
+                &message,
+            )
+            .await
+        }
+        "discord" => {
+            hermes_runtime::discord::deliver_cron_message(
+                Some(home),
+                &settings.discord,
+                deliver_spec,
+                &message,
+            )
+            .await
+        }
+        "slack" => {
+            hermes_runtime::slack::deliver_cron_message(
+                Some(home),
+                &settings.slack,
+                deliver_spec,
+                &message,
+            )
+            .await
+        }
+        _ => unreachable!(),
+    };
+    match res {
+        Ok(_) => (format!("{platform}:delivered"), None),
+        Err(err) => (format!("{platform}:failed"), Some(err)),
     }
 }
 
