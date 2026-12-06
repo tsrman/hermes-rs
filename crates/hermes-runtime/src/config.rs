@@ -1324,6 +1324,7 @@ fn mcp_servers(
                 .and_then(serde_yaml::Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
+            let approval = parse_mcp_approval(&name, entry.get("trust"), entry.get("approval"));
             Some(McpServerConfig {
                 name,
                 command,
@@ -1382,22 +1383,125 @@ fn mcp_servers(
                         .unwrap_or(&serde_yaml::Value::Null),
                     false,
                 ),
-                sampling: truthy(
-                    entry.get("sampling").unwrap_or(&serde_yaml::Value::Null),
-                    false,
-                ),
-                elicitation: truthy(
-                    entry.get("elicitation").unwrap_or(&serde_yaml::Value::Null),
-                    false,
-                ),
-                approval: entry
-                    .get("approval")
-                    .and_then(serde_yaml::Value::as_str)
-                    .map(crate::mcp::McpApprovalMode::parse)
-                    .unwrap_or_default(),
+                sampling: parse_mcp_sampling(entry.get("sampling")),
+                elicitation: parse_mcp_toggle_or_map(entry.get("elicitation")),
+                approval,
             })
         })
         .collect()
+}
+
+/// Parse `mcp_servers.<name>.elicitation`: accepts a bool/string or a mapping `{enabled: bool}`
+/// (matching the reference dict shape; missing `enabled` inside a mapping defaults to `true`,
+/// while an absent key defaults to `false`).
+fn parse_mcp_toggle_or_map(raw: Option<&serde_yaml::Value>) -> bool {
+    match raw {
+        None | Some(serde_yaml::Value::Null) => false,
+        Some(serde_yaml::Value::Mapping(map)) => truthy(
+            map.get(serde_yaml::Value::String("enabled".into()))
+                .unwrap_or(&serde_yaml::Value::Null),
+            true,
+        ),
+        Some(other) => truthy(other, false),
+    }
+}
+
+/// Parse `mcp_servers.<name>.sampling`: accepts a bool/string or the reference mapping
+/// `{enabled, max_rpm, timeout, max_tokens_cap, model, allowed_models}`.
+fn parse_mcp_sampling(raw: Option<&serde_yaml::Value>) -> crate::mcp::McpSamplingConfig {
+    let mut cfg = crate::mcp::McpSamplingConfig::default();
+    match raw {
+        None | Some(serde_yaml::Value::Null) => {}
+        Some(serde_yaml::Value::Mapping(map)) => {
+            let get = |k: &str| map.get(serde_yaml::Value::String(k.into()));
+            cfg.enabled = truthy(get("enabled").unwrap_or(&serde_yaml::Value::Null), true);
+            cfg.max_rpm = get("max_rpm")
+                .and_then(serde_yaml::Value::as_u64)
+                .filter(|v| *v > 0)
+                .and_then(|v| u32::try_from(v).ok());
+            cfg.timeout_secs = get("timeout")
+                .and_then(serde_yaml::Value::as_u64)
+                .filter(|v| *v > 0);
+            cfg.max_tokens_cap = get("max_tokens_cap")
+                .and_then(serde_yaml::Value::as_u64)
+                .filter(|v| *v > 0)
+                .map(|v| v.min(crate::mcp::MAX_SAMPLING_TOKENS));
+            cfg.model = get("model")
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            cfg.allowed_models = get("allowed_models")
+                .and_then(serde_yaml::Value::as_sequence)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(serde_yaml::Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        Some(other) => {
+            cfg.enabled = truthy(other, false);
+        }
+    }
+    cfg
+}
+
+/// Parse `mcp_servers.<name>.trust` (reference: `full | untrusted`, fail-closed) and
+/// `mcp_servers.<name>.approval` (`off | writes | ask | bool`, fail-closed). When both are set,
+/// the stricter gate wins.
+fn parse_mcp_approval(
+    server_name: &str,
+    trust: Option<&serde_yaml::Value>,
+    approval: Option<&serde_yaml::Value>,
+) -> crate::mcp::McpApprovalMode {
+    use crate::mcp::McpApprovalMode;
+
+    let trust_mode = match trust {
+        None | Some(serde_yaml::Value::Null) => McpApprovalMode::Off,
+        Some(serde_yaml::Value::String(raw)) => match McpApprovalMode::parse_trust(raw) {
+            Ok(mode) => mode,
+            Err(fallback) => {
+                eprintln!(
+                    "Warning: unrecognized mcp_servers.{server_name}.trust value {raw:?}; defaulting to untrusted (writes approval)"
+                );
+                fallback
+            }
+        },
+        Some(other) => {
+            eprintln!(
+                "Warning: invalid mcp_servers.{server_name}.trust value {other:?}; defaulting to untrusted (writes approval)"
+            );
+            McpApprovalMode::Writes
+        }
+    };
+
+    let approval_mode = match approval {
+        None | Some(serde_yaml::Value::Null) => McpApprovalMode::Off,
+        Some(serde_yaml::Value::Bool(false)) => McpApprovalMode::Off,
+        Some(serde_yaml::Value::Bool(true)) => McpApprovalMode::Ask,
+        Some(serde_yaml::Value::String(raw)) => match McpApprovalMode::parse_strict(raw) {
+            Ok(mode) => mode,
+            Err(fallback) => {
+                eprintln!(
+                    "Warning: unrecognized mcp_servers.{server_name}.approval value {raw:?}; failing closed to writes approval"
+                );
+                fallback
+            }
+        },
+        Some(other) => {
+            eprintln!(
+                "Warning: invalid mcp_servers.{server_name}.approval value {other:?}; failing closed to writes approval"
+            );
+            McpApprovalMode::Writes
+        }
+    };
+
+    trust_mode.max(approval_mode)
 }
 
 /// Replace `${NAME}` and `${env:NAME}` from the profile `.env` or the process environment.

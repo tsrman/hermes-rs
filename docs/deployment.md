@@ -153,7 +153,7 @@ launchctl bootout "gui/$(id -u)" ~/Library/LaunchAgents/com.hermes-rs.gateway.pl
 
 ## 4. Windows (`Scheduled Tasks`)
 
-Скрипты [install-services.ps1](../deploy/windows/install-services.ps1) и [uninstall-services.ps1](../deploy/windows/uninstall-services.ps1) регистрируют штатные задачи Планировщика Windows без сторонних обёрток:
+Скрипты [install-services.ps1](../deploy/windows/install-services.ps1) и [uninstall-services.ps1](../deploy/windows/uninstall-services.ps1) регистрируют штатные задачи Планировщика Windows без сторонних обёрток. По умолчанию `hsr.exe` запускается скрыто через `conhost.exe --headless` (без открытого или мигающего окна консоли на `cron tick`; для отладки с видимым окном передайте `-Visible`):
 
 - `HermesRs-Gateway` — `hsr.exe gateway run` при входе пользователя (автоперезапуск при сбое)
 - `HermesRs-Owner` — `hsr.exe owner` при входе пользователя

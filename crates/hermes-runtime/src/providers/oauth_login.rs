@@ -166,9 +166,30 @@ fn save_mcp_oauth_file(home: &Path, server_name: &str, payload: &Value) -> Resul
     Ok(path)
 }
 
+fn is_loopback_oauth_host(url: &reqwest::Url) -> bool {
+    url.host_str().is_some_and(|h| {
+        let clean = h.trim_start_matches('[').trim_end_matches(']');
+        clean.eq_ignore_ascii_case("localhost") || clean == "127.0.0.1" || clean == "::1"
+    })
+}
+
+/// Enforce OAuth 2.1 TLS requirement: `https://` is required for every MCP OAuth URL except
+/// loopback (`localhost`, `127.0.0.1`, `[::1]`) for local development and tests.
+fn validate_mcp_oauth_url(label: &str, raw: &str) -> Result<reqwest::Url, String> {
+    let parsed = reqwest::Url::parse(raw)
+        .map_err(|e| format!("Invalid MCP OAuth {label} URL '{raw}': {e}"))?;
+    match parsed.scheme() {
+        "https" => Ok(parsed),
+        "http" if is_loopback_oauth_host(&parsed) => Ok(parsed),
+        _ => Err(format!(
+            "MCP OAuth {label} URL must use https:// (http:// is allowed only for loopback): '{raw}'"
+        )),
+    }
+}
+
 /// Interactive OAuth 2.1 login for an MCP server (`hsr auth login mcp:<server>`), supporting
-/// RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata, RFC 7591 Dynamic
-/// Client Registration, and PKCE S256 over a local loopback callback.
+/// RFC 9728 Protected Resource Metadata, RFC 8414 Authorization Server Metadata (with issuer
+/// validation), RFC 7591 Dynamic Client Registration, and PKCE S256 over a local loopback callback.
 async fn login_mcp_server<F>(
     home: &Path,
     server_name: &str,
@@ -200,11 +221,7 @@ where
                 })?
         }
     };
-    let parsed_server = reqwest::Url::parse(&server_url)
-        .map_err(|e| format!("Invalid MCP server URL '{server_url}': {e}"))?;
-    if !matches!(parsed_server.scheme(), "http" | "https") {
-        return Err("MCP server URL must use http or https.".into());
-    }
+    let parsed_server = validate_mcp_oauth_url("server", &server_url)?;
     let origin = parsed_server.origin().ascii_serialization();
     let client = build_http_client(&server_url)?;
 
@@ -226,6 +243,7 @@ where
         .and_then(Value::as_str)
         .map(|s| s.trim_end_matches('/').to_owned())
         .unwrap_or_else(|| origin.clone());
+    validate_mcp_oauth_url("issuer", &issuer)?;
 
     // 2. RFC 8414 Authorization Server Metadata (falling back to OIDC discovery).
     let mut as_meta = None;
@@ -257,14 +275,27 @@ where
             "Failed discovering OAuth metadata for MCP server '{server_name}' at '{issuer}/.well-known/oauth-authorization-server'."
         )
     })?;
+    // RFC 8414 Section 3.3: advertised `issuer` MUST exactly match the expected issuer URL.
+    let meta_issuer = as_meta["issuer"]
+        .as_str()
+        .map(|s| s.trim_end_matches('/'))
+        .filter(|s| !s.is_empty())
+        .ok_or("OAuth metadata missing required 'issuer' field (RFC 8414)")?;
+    if meta_issuer != issuer.trim_end_matches('/') {
+        return Err(format!(
+            "OAuth metadata issuer mismatch (RFC 8414): expected '{issuer}', got '{meta_issuer}'"
+        ));
+    }
     let authorize_url = as_meta["authorization_endpoint"]
         .as_str()
         .ok_or("OAuth metadata missing authorization_endpoint")?
         .to_owned();
+    validate_mcp_oauth_url("authorization_endpoint", &authorize_url)?;
     let token_url = as_meta["token_endpoint"]
         .as_str()
         .ok_or("OAuth metadata missing token_endpoint")?
         .to_owned();
+    validate_mcp_oauth_url("token_endpoint", &token_url)?;
 
     // 3. Bind callback listener first so RFC 7591 dynamic registration receives the exact port.
     let bind_port = opts.port.unwrap_or(0);
@@ -295,6 +326,7 @@ where
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
+            validate_mcp_oauth_url("registration_endpoint", reg_url)?;
             let reg_client = build_http_client(reg_url)?;
             let reg_resp = reg_client
                 .post(reg_url)
@@ -421,13 +453,15 @@ where
                 _ => {}
             }
         }
+        // Validate `state` BEFORE inspecting `error` or `code` so an unauthenticated local
+        // process cannot abort a legitimate login flow with a forged `?error=...` request.
+        if got_state.as_deref() != Some(state.as_str()) {
+            let _ = write_html_response(&mut stream, 400, "Invalid OAuth state.").await;
+            continue;
+        }
         if let Some(err) = got_error {
             let _ = write_html_response(&mut stream, 400, "MCP authentication failed.").await;
             return Err(format!("MCP OAuth server rejected login: {err}"));
-        }
-        if got_state.as_deref() != Some(state.as_str()) {
-            let _ = write_html_response(&mut stream, 400, "Invalid OAuth state.").await;
-            return Err("MCP OAuth callback state mismatch — refusing to exchange code.".into());
         }
         let Some(auth_code) = got_code.filter(|c| !c.is_empty()) else {
             let _ = write_html_response(&mut stream, 400, "Missing authorization code.").await;

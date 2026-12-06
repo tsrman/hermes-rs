@@ -198,6 +198,8 @@ class LaunchdAndWindowsArtifactsTest(unittest.TestCase):
         uninstall = (REPO_ROOT / "deploy/windows/uninstall-services.ps1").read_text(encoding="utf-8")
         for needle in (
             "Register-ScheduledTask",
+            "conhost.exe",
+            "--headless",
             "gateway run",
             "owner",
             "cron tick",

@@ -27,7 +27,10 @@ param(
     [string]$WorkDir = $env:USERPROFILE,
 
     [Parameter()]
-    [switch]$StartNow
+    [switch]$StartNow,
+
+    [Parameter()]
+    [switch]$Visible
 )
 
 Set-StrictMode -Version Latest
@@ -63,11 +66,27 @@ if (-not [string]::IsNullOrWhiteSpace($Profile)) {
 $targets = if ($Service -eq 'all') { @('gateway', 'owner', 'cron') } else { @($Service) }
 $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
 
+# Launch console `hsr.exe` headlessly via conhost.exe by default so background tasks and
+# 1-minute `cron tick` invocations do not flash or hold open a visible console window.
+function New-HsrTaskAction {
+    param(
+        [string]$HsrArgs
+    )
+    if ($Visible) {
+        return New-ScheduledTaskAction -Execute $BinaryPath -Argument $HsrArgs -WorkingDirectory $WorkDir
+    }
+    return New-ScheduledTaskAction `
+        -Execute 'conhost.exe' `
+        -Argument "--headless `"$BinaryPath`" $HsrArgs" `
+        -WorkingDirectory $WorkDir
+}
+
 foreach ($target in $targets) {
     switch ($target) {
         'gateway' {
             $taskName = "HermesRs-Gateway$taskSuffix"
-            $action = New-ScheduledTaskAction -Execute $BinaryPath -Argument "${profilePrefix}gateway run" -WorkingDirectory $WorkDir
+            $hsrArgs = "${profilePrefix}gateway run"
+            $action = New-HsrTaskAction -HsrArgs $hsrArgs
             $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
             $settings = New-ScheduledTaskSettingsSet `
                 -AllowStartIfOnBatteries `
@@ -80,7 +99,8 @@ foreach ($target in $targets) {
         }
         'owner' {
             $taskName = "HermesRs-Owner$taskSuffix"
-            $action = New-ScheduledTaskAction -Execute $BinaryPath -Argument "${profilePrefix}owner" -WorkingDirectory $WorkDir
+            $hsrArgs = "${profilePrefix}owner"
+            $action = New-HsrTaskAction -HsrArgs $hsrArgs
             $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
             $settings = New-ScheduledTaskSettingsSet `
                 -AllowStartIfOnBatteries `
@@ -93,7 +113,8 @@ foreach ($target in $targets) {
         }
         'cron' {
             $taskName = "HermesRs-Cron$taskSuffix"
-            $action = New-ScheduledTaskAction -Execute $BinaryPath -Argument "${profilePrefix}cron tick" -WorkingDirectory $WorkDir
+            $hsrArgs = "${profilePrefix}cron tick"
+            $action = New-HsrTaskAction -HsrArgs $hsrArgs
             $trigger = New-ScheduledTaskTrigger `
                 -Once `
                 -At (Get-Date).AddMinutes(1) `
@@ -110,7 +131,7 @@ foreach ($target in $targets) {
     }
 
     Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description $desc -Force | Out-Null
-    Write-Host "Registered scheduled task '$taskName' -> $BinaryPath $($action.Arguments)"
+    Write-Host "Registered scheduled task '$taskName' -> $BinaryPath $hsrArgs"
 
     if ($StartNow) {
         Start-ScheduledTask -TaskName $taskName

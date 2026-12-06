@@ -728,8 +728,13 @@ fn apply_ephemeral_prompt(base: &str, ephemeral: Option<&str>) -> String {
 }
 
 /// Execute a bounded `sampling/createMessage` request from an opt-in MCP server using the
-/// active turn's model route (with zero tools to prevent recursive tool execution).
-async fn handle_mcp_sampling(params: Value, route: &ModelRoute) -> Result<Value, String> {
+/// active turn's model route (with zero tools to prevent recursive tool execution), enforcing
+/// per-server `max_tokens_cap`, `timeout_secs`, `model`, and `allowed_models`.
+async fn handle_mcp_sampling(
+    params: Value,
+    route: &ModelRoute,
+    cfg: &crate::mcp::McpSamplingConfig,
+) -> Result<Value, String> {
     let mut messages = Vec::new();
     if let Some(system) = params
         .get("systemPrompt")
@@ -775,13 +780,29 @@ async fn handle_mcp_sampling(params: Value, route: &ModelRoute) -> Result<Value,
     if messages.iter().all(|m| m["role"] == "system") {
         return Err("sampling/createMessage had no valid user/assistant messages".into());
     }
+    let model = cfg.model.as_deref().unwrap_or(route.model.as_str());
+    if !cfg.allowed_models.is_empty() {
+        let allowed = cfg
+            .allowed_models
+            .iter()
+            .any(|m| m.eq_ignore_ascii_case(model));
+        if !allowed {
+            return Err(format!(
+                "sampling model '{model}' is not in mcp_servers.<name>.sampling.allowed_models"
+            ));
+        }
+    }
+    let cap = cfg
+        .max_tokens_cap
+        .unwrap_or(crate::mcp::MAX_SAMPLING_TOKENS)
+        .clamp(1, crate::mcp::MAX_SAMPLING_TOKENS);
     let max_tokens = params
         .get("maxTokens")
         .and_then(Value::as_u64)
         .unwrap_or(1024)
-        .clamp(1, crate::mcp::MAX_SAMPLING_TOKENS);
+        .clamp(1, cap);
     let mut request = json!({
-        "model": route.model,
+        "model": model,
         "messages": messages,
         "max_tokens": max_tokens,
         "stream": true,
@@ -799,11 +820,17 @@ async fn handle_mcp_sampling(params: Value, route: &ModelRoute) -> Result<Value,
             request["stop"] = json!(stop_list);
         }
     }
-    let completion = route
-        .provider
-        .complete_plain(&request, |_| {})
-        .await
-        .map_err(|e| format!("sampling provider call failed: {e:?}"))?;
+    let call_fut = route.provider.complete_plain(&request, |_| {});
+    let completion = if let Some(secs) = cfg.timeout_secs {
+        tokio::time::timeout(std::time::Duration::from_secs(secs), call_fut)
+            .await
+            .map_err(|_| format!("sampling provider call timed out after {secs}s"))?
+            .map_err(|e| format!("sampling provider call failed: {e:?}"))?
+    } else {
+        call_fut
+            .await
+            .map_err(|e| format!("sampling provider call failed: {e:?}"))?
+    };
     let text = crate::redact::redact_derived_text(&completion.content);
     Ok(json!({
         "role": "assistant",
@@ -811,7 +838,7 @@ async fn handle_mcp_sampling(params: Value, route: &ModelRoute) -> Result<Value,
             "type": "text",
             "text": text,
         },
-        "model": route.model,
+        "model": model,
         "stopReason": "endTurn",
     }))
 }
@@ -1670,6 +1697,7 @@ where
                                         Value,
                                         tokio::sync::oneshot::Sender<Result<Value, String>>,
                                     )>();
+                                let sampling_cfg = mcp.sampling_config(&name);
                                 let callbacks = crate::mcp::McpCallCallbacks::new(
                                     Some(out_tx),
                                     Some(sampling_tx),
@@ -1689,7 +1717,7 @@ where
                                             }
                                         }
                                         Some((params, reply_tx)) = sampling_rx.recv() => {
-                                            let res = handle_mcp_sampling(params, route).await;
+                                            let res = handle_mcp_sampling(params, route, &sampling_cfg).await;
                                             let _ = reply_tx.send(res);
                                         }
                                         Some((params, reply_tx)) = elicit_rx.recv() => {
