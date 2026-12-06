@@ -40,6 +40,7 @@ const MAX_TRAILER_LINES: usize = 32;
 const MAX_RETAINED_RUNS: usize = 128;
 const MAX_PENDING_RUNS: usize = 128;
 const MAX_RETAINED_SESSIONS: usize = 128;
+const MAX_RETAINED_RESPONSES: usize = 256;
 const MAX_EVENTS_PER_RUN: usize = 2000;
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 /// Enough slots that a burst of real clients never fills them, and that under a flood the oldest
@@ -53,7 +54,7 @@ const EARLY_DRAIN_MAX_BYTES: usize = MAX_HTTP_BODY_BYTES;
 const EARLY_DRAIN_TIMEOUT_MS: u64 = 1000;
 const MAX_EARLY_DRAINS: usize = 64;
 const ACCEPT_ERROR_BACKOFF_MS: u64 = 50;
-const SSE_KEEPALIVE_SECS: u64 = 15;
+pub(crate) const SSE_KEEPALIVE_SECS: u64 = 15;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -72,6 +73,9 @@ pub struct RunArgs {
     /// Override Bearer API key (defaults to `platforms.api_server.extra.key`).
     #[arg(long, hide_env_values = true)]
     pub key: Option<String>,
+    /// Run only one gateway platform (`api` or `telegram`); omit to run all enabled platforms.
+    #[arg(long)]
+    pub only: Option<String>,
 }
 
 struct PreAuthEntry {
@@ -154,23 +158,63 @@ impl PreAuthTracker {
 }
 
 #[derive(Clone)]
-struct GatewayState {
-    home: Option<PathBuf>,
-    root: PathBuf,
+pub(crate) struct GatewayState {
+    pub(crate) home: Option<PathBuf>,
+    pub(crate) root: PathBuf,
     api_key: String,
+    pub(crate) model_name: String,
     allowed_host: String,
     allowed_hosts: Vec<String>,
     cors_origins: Vec<String>,
     header_timeout: Duration,
     body_timeout: Duration,
-    mcp_pool: Arc<McpPool>,
+    pub(crate) mcp_pool: Arc<McpPool>,
     runs: Arc<StdMutex<RunStore>>,
-    sessions: Arc<StdMutex<SessionStore>>,
+    pub(crate) sessions: Arc<StdMutex<SessionStore>>,
+    responses: Arc<StdMutex<ResponseSessionStore>>,
     pre_auth: Arc<PreAuthTracker>,
     connections: Arc<Semaphore>,
     drains: Arc<Semaphore>,
-    run_semaphore: Arc<Semaphore>,
-    counter: Arc<AtomicU64>,
+    pub(crate) run_semaphore: Arc<Semaphore>,
+    pub(crate) counter: Arc<AtomicU64>,
+}
+
+impl GatewayState {
+    pub(crate) fn record_response_session(&self, response_id: String, session_id: String) {
+        let mut store = self.responses.lock().unwrap_or_else(|p| p.into_inner());
+        store.insert(response_id, session_id);
+    }
+
+    pub(crate) fn lookup_response_session(&self, response_id: &str) -> Option<String> {
+        let store = self.responses.lock().unwrap_or_else(|p| p.into_inner());
+        store.by_id.get(response_id).cloned()
+    }
+}
+
+struct ResponseSessionStore {
+    by_id: HashMap<String, String>,
+    order: VecDeque<String>,
+}
+
+impl ResponseSessionStore {
+    fn new() -> Self {
+        Self {
+            by_id: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, response_id: String, session_id: String) {
+        if !self.by_id.contains_key(&response_id) {
+            self.order.push_back(response_id.clone());
+        }
+        self.by_id.insert(response_id, session_id);
+        while self.order.len() > MAX_RETAINED_RESPONSES {
+            if let Some(evicted) = self.order.pop_front() {
+                self.by_id.remove(&evicted);
+            }
+        }
+    }
 }
 
 struct RunStore {
@@ -219,7 +263,7 @@ impl RunStore {
     }
 }
 
-struct SessionStore {
+pub(crate) struct SessionStore {
     by_id: HashMap<String, Arc<SessionEntry>>,
     /// `<profile>/cache/gateway_sessions`: one file per gateway session, naming its session in
     /// `state.db`, so a client that returns after an eviction or a restart finds its history.
@@ -228,7 +272,7 @@ struct SessionStore {
 }
 
 impl SessionStore {
-    fn from_profile(home: Option<&Path>) -> Self {
+    pub(crate) fn from_profile(home: Option<&Path>) -> Self {
         Self {
             by_id: HashMap::new(),
             links: home.map(|home| home.join("cache").join("gateway_sessions")),
@@ -236,7 +280,7 @@ impl SessionStore {
         }
     }
 
-    fn get_or_create(&mut self, session_id: &str) -> Arc<SessionEntry> {
+    pub(crate) fn get_or_create(&mut self, session_id: &str) -> Arc<SessionEntry> {
         self.touch_seq = self.touch_seq.wrapping_add(1);
         let now_seq = self.touch_seq;
         if let Some(existing) = self.by_id.get(session_id) {
@@ -289,7 +333,11 @@ fn read_session_link(links: &Path, session_id: &str) -> Option<String> {
     (owner == session_id && !db_id.is_empty()).then_some(db_id)
 }
 
-fn write_session_link(links: &Path, session_id: &str, db_id: &str) -> std::io::Result<()> {
+pub(crate) fn write_session_link(
+    links: &Path,
+    session_id: &str,
+    db_id: &str,
+) -> std::io::Result<()> {
     use std::io::Write;
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -323,23 +371,28 @@ fn write_session_link(links: &Path, session_id: &str, db_id: &str) -> std::io::R
     written
 }
 
-struct SessionEntry {
-    lock: AsyncMutex<()>,
-    state: StdMutex<SessionTurnState>,
+pub(crate) struct SessionEntry {
+    pub(crate) lock: AsyncMutex<()>,
+    pub(crate) state: StdMutex<SessionTurnState>,
     last_used: AtomicU64,
 }
 
 #[derive(Default)]
-struct SessionTurnState {
-    history: TurnHistory,
-    db_session_id: Option<String>,
-    caller_compaction: Option<CallerCompaction>,
+pub(crate) struct SessionTurnState {
+    pub(crate) history: TurnHistory,
+    pub(crate) db_session_id: Option<String>,
+    pub(crate) caller_compaction: Option<CallerCompaction>,
 }
 
 struct PendingClarify {
     prompt_id: String,
     generation: u64,
     tx: oneshot::Sender<String>,
+}
+
+struct PendingApproval {
+    approval_id: String,
+    tx: oneshot::Sender<ApprovalDecision>,
 }
 
 struct RunInner {
@@ -351,6 +404,8 @@ struct RunInner {
     event_base: usize,
     pending_clarify: Option<PendingClarify>,
     clarify_generation: u64,
+    pending_approval: Option<PendingApproval>,
+    approval_generation: u64,
 }
 
 impl RunInner {
@@ -366,6 +421,7 @@ impl RunInner {
 struct RunEntry {
     run_id: String,
     session_id: String,
+    interactive_approvals: bool,
     cancel: Arc<AtomicBool>,
     fetched_terminal: AtomicBool,
     notify: Notify,
@@ -373,10 +429,11 @@ struct RunEntry {
 }
 
 impl RunEntry {
-    fn new(run_id: String, session_id: String) -> Self {
+    fn new(run_id: String, session_id: String, interactive_approvals: bool) -> Self {
         Self {
             run_id,
             session_id,
+            interactive_approvals,
             cancel: Arc::new(AtomicBool::new(false)),
             fetched_terminal: AtomicBool::new(false),
             notify: Notify::new(),
@@ -389,6 +446,8 @@ impl RunEntry {
                 event_base: 0,
                 pending_clarify: None,
                 clarify_generation: 0,
+                pending_approval: None,
+                approval_generation: 0,
             }),
         }
     }
@@ -442,6 +501,15 @@ impl RunEntry {
                     "prompt_id": pid,
                 }));
             }
+            if let Some(pending) = guard.pending_approval.take() {
+                guard.push_bounded_event(json!({
+                    "event": "approval.settled",
+                    "run_id": self.run_id,
+                    "approval_id": pending.approval_id,
+                    "decision": "deny",
+                }));
+                drop(pending.tx);
+            }
             guard.status = status;
             guard.output = output;
             guard.input_tokens = input_tokens;
@@ -479,6 +547,15 @@ impl RunEntry {
                 }));
                 drop(pending.tx);
             }
+            if let Some(pending) = guard.pending_approval.take() {
+                guard.push_bounded_event(json!({
+                    "event": "approval.settled",
+                    "run_id": self.run_id,
+                    "approval_id": pending.approval_id,
+                    "decision": "deny",
+                }));
+                drop(pending.tx);
+            }
             if !is_terminal_status(guard.status) {
                 guard.status = "stopping";
             }
@@ -511,6 +588,37 @@ impl RunEntry {
         };
         self.notify.notify_waiters();
         tx.send(answer).is_ok()
+    }
+
+    fn submit_approval(
+        &self,
+        approval_id: Option<&str>,
+        decision_label: &str,
+        decision: ApprovalDecision,
+    ) -> bool {
+        let tx = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            let matches = guard
+                .pending_approval
+                .as_ref()
+                .is_some_and(|p| approval_id.is_none_or(|id| p.approval_id == id));
+            if !matches {
+                return false;
+            }
+            let pending = guard.pending_approval.take().unwrap();
+            guard.push_bounded_event(json!({
+                "event": "approval.settled",
+                "run_id": self.run_id,
+                "approval_id": pending.approval_id,
+                "decision": decision_label,
+            }));
+            if guard.status == "waiting_for_approval" {
+                guard.status = "running";
+            }
+            pending.tx
+        };
+        self.notify.notify_waiters();
+        tx.send(decision).is_ok()
     }
 }
 
@@ -621,12 +729,101 @@ fn validate_api_key(raw: Option<&str>) -> Result<String, String> {
 pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
     let settings = load_chat_settings(home)?;
     let api: ApiServerSettings = settings.api_server.clone();
-    if api.enabled_explicit == Some(false) {
+    let tg = settings.telegram.clone();
+    let only = args
+        .only
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    if let Some(ref mode) = only {
+        if !matches!(mode.as_str(), "api" | "telegram") {
+            return Err(format!(
+                "invalid --only value '{mode}' (expected 'api' or 'telegram')"
+            ));
+        }
+    }
+
+    let tg_available = tg.enabled && tg.bot_token.is_some() && tg.enabled_explicit != Some(false);
+    let api_cli_requested = args.host.is_some() || args.port.is_some() || args.key.is_some();
+    let api_configured = api.enabled || api.key.is_some() || api_cli_requested;
+
+    let want_telegram = match only.as_deref() {
+        Some("telegram") => true,
+        Some("api") => false,
+        _ => tg_available,
+    };
+    let want_api = match only.as_deref() {
+        Some("api") => true,
+        Some("telegram") => false,
+        _ => {
+            if api.enabled_explicit == Some(false) {
+                if want_telegram && !api_cli_requested {
+                    false
+                } else {
+                    return Err(
+                        "platforms.api_server.enabled is false in config.yaml; enable it before running `hsr gateway run`"
+                            .to_owned(),
+                    );
+                }
+            } else {
+                api_configured || !want_telegram
+            }
+        }
+    };
+
+    if want_api && api.enabled_explicit == Some(false) {
         return Err(
             "platforms.api_server.enabled is false in config.yaml; enable it before running `hsr gateway run`"
                 .to_owned(),
         );
     }
+    if want_telegram && tg.enabled_explicit == Some(false) {
+        return Err(
+            "platforms.telegram.enabled is false in config.yaml; enable it before running `hsr gateway run`"
+                .to_owned(),
+        );
+    }
+    if want_telegram && tg.bot_token.is_none() {
+        return Err(
+            "Telegram gateway requires TELEGRAM_BOT_TOKEN (or platforms.telegram.token in config.yaml)"
+                .to_owned(),
+        );
+    }
+
+    let root = std::env::current_dir().map_err(|e| format!("failed reading cwd: {e}"))?;
+
+    // Warm MCP servers in the background so `/health` and Telegram answer promptly while connections initialize.
+    let mcp_pool = Arc::new(McpPool::new());
+    if !settings.mcp_servers.is_empty() {
+        let pool = Arc::clone(&mcp_pool);
+        let servers = settings.mcp_servers.clone();
+        let home_owned = home.map(Path::to_path_buf);
+        let limit = settings.mcp_result_size_chars;
+        tokio::spawn(async move {
+            let (_, warnings) = pool.acquire(&servers, home_owned, limit).await;
+            for warning in warnings {
+                eprintln!("MCP startup warning: {warning}");
+            }
+        });
+    }
+
+    let shutdown = Arc::new(Notify::new());
+
+    if !want_api && want_telegram {
+        let sig_shutdown = Arc::clone(&shutdown);
+        tokio::spawn(wait_for_shutdown_signal(sig_shutdown));
+        let res = crate::gateway_telegram::serve_telegram(
+            home.map(Path::to_path_buf),
+            root,
+            tg,
+            Arc::clone(&mcp_pool),
+            shutdown,
+        )
+        .await;
+        mcp_pool.shutdown().await;
+        return res;
+    }
+
     let host = args.host.unwrap_or(api.host);
     let port = args.port.unwrap_or(api.port);
     let api_key = match args.key {
@@ -643,7 +840,6 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
         }
         None => validate_api_key(api.key.as_deref())?,
     };
-    let root = std::env::current_dir().map_err(|e| format!("failed reading cwd: {e}"))?;
 
     let addr = format!("{host}:{port}");
     let listener = TcpListener::bind(&addr)
@@ -652,36 +848,68 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
     let bound = listener.local_addr().map(|a| a.to_string()).unwrap_or(addr);
     eprintln!("Hermes gateway API server listening on http://{bound}");
 
-    // Warm MCP servers in the background so `/health` answers promptly while connections initialize.
-    let mcp_pool = Arc::new(McpPool::new());
-    if !settings.mcp_servers.is_empty() {
-        let pool = Arc::clone(&mcp_pool);
-        let servers = settings.mcp_servers.clone();
-        let home_owned = home.map(Path::to_path_buf);
-        let limit = settings.mcp_result_size_chars;
-        tokio::spawn(async move {
-            let (_, warnings) = pool.acquire(&servers, home_owned, limit).await;
-            for warning in warnings {
-                eprintln!("MCP startup warning: {warning}");
+    let tg_handle = if want_telegram {
+        let tg_home = home.map(Path::to_path_buf);
+        let tg_root = root.clone();
+        let tg_pool = Arc::clone(&mcp_pool);
+        let tg_shutdown = Arc::clone(&shutdown);
+        Some(tokio::spawn(async move {
+            if let Err(err) =
+                crate::gateway_telegram::serve_telegram(tg_home, tg_root, tg, tg_pool, tg_shutdown)
+                    .await
+            {
+                eprintln!("Telegram gateway stopped with error: {err}");
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
 
-    serve_on_listener_with_options(
+    let outcome = serve_on_listener_full(
         listener,
         home.map(Path::to_path_buf),
         root,
         api_key,
+        api.model_name,
         host,
         api.allowed_hosts,
         api.cors_origins,
-        mcp_pool,
+        Arc::clone(&mcp_pool),
         Duration::from_secs(HTTP_HEADER_TIMEOUT_SECS),
         Duration::from_secs(HTTP_BODY_TIMEOUT_SECS),
+        Arc::clone(&shutdown),
     )
-    .await
+    .await;
+
+    shutdown.notify_waiters();
+    if let Some(handle) = tg_handle {
+        let _ = handle.await;
+    }
+    outcome
 }
 
+async fn wait_for_shutdown_signal(shutdown: Arc<Notify>) {
+    #[cfg(unix)]
+    {
+        if let Ok(mut terminate) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+    shutdown.notify_waiters();
+}
+
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn serve_on_listener_with_options(
     listener: TcpListener,
@@ -695,12 +923,45 @@ pub(crate) async fn serve_on_listener_with_options(
     header_timeout: Duration,
     body_timeout: Duration,
 ) -> Result<(), String> {
+    serve_on_listener_full(
+        listener,
+        home,
+        root,
+        api_key,
+        "hermes-agent".to_owned(),
+        allowed_host,
+        allowed_hosts,
+        cors_origins,
+        mcp_pool,
+        header_timeout,
+        body_timeout,
+        Arc::new(Notify::new()),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn serve_on_listener_full(
+    listener: TcpListener,
+    home: Option<PathBuf>,
+    root: PathBuf,
+    api_key: String,
+    model_name: String,
+    allowed_host: String,
+    allowed_hosts: Vec<String>,
+    cors_origins: Vec<String>,
+    mcp_pool: Arc<McpPool>,
+    header_timeout: Duration,
+    body_timeout: Duration,
+    shutdown: Arc<Notify>,
+) -> Result<(), String> {
     let api_key = validate_api_key(Some(&api_key))?;
     let sessions = SessionStore::from_profile(home.as_deref());
     let state = GatewayState {
         home,
         root,
         api_key,
+        model_name,
         allowed_host,
         allowed_hosts,
         cors_origins,
@@ -709,6 +970,7 @@ pub(crate) async fn serve_on_listener_with_options(
         mcp_pool: Arc::clone(&mcp_pool),
         runs: Arc::new(StdMutex::new(RunStore::new())),
         sessions: Arc::new(StdMutex::new(sessions)),
+        responses: Arc::new(StdMutex::new(ResponseSessionStore::new())),
         pre_auth: Arc::new(PreAuthTracker::new()),
         connections: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
         drains: Arc::new(Semaphore::new(MAX_EARLY_DRAINS)),
@@ -727,6 +989,7 @@ pub(crate) async fn serve_on_listener_with_options(
         tokio::select! {
             res = &mut interrupt => break res.map_err(|e| e.to_string()),
             _ = terminate.recv() => break Ok(()),
+            _ = shutdown.notified() => break Ok(()),
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer_addr)) => {
@@ -748,6 +1011,7 @@ pub(crate) async fn serve_on_listener_with_options(
     let outcome = loop {
         tokio::select! {
             res = &mut interrupt => break res.map_err(|e| e.to_string()),
+            _ = shutdown.notified() => break Ok(()),
             accepted = listener.accept() => {
                 match accepted {
                     Ok((stream, peer_addr)) => {
@@ -1068,7 +1332,7 @@ async fn read_http_request(
     }))
 }
 
-async fn write_all_timeout(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) async fn write_all_timeout(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
     tokio::time::timeout(
         Duration::from_secs(HTTP_WRITE_TIMEOUT_SECS),
         stream.write_all(bytes),
@@ -1077,7 +1341,7 @@ async fn write_all_timeout(stream: &mut TcpStream, bytes: &[u8]) -> std::io::Res
     .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "http write timed out"))?
 }
 
-async fn flush_timeout(stream: &mut TcpStream) -> std::io::Result<()> {
+pub(crate) async fn flush_timeout(stream: &mut TcpStream) -> std::io::Result<()> {
     tokio::time::timeout(Duration::from_secs(HTTP_WRITE_TIMEOUT_SECS), stream.flush())
         .await
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "http flush timed out"))?
@@ -1093,7 +1357,7 @@ async fn write_json(
     write_json_cors(stream, status, reason, payload, None).await
 }
 
-async fn write_json_cors(
+pub(crate) async fn write_json_cors(
     stream: &mut TcpStream,
     status: u16,
     reason: &str,
@@ -1167,7 +1431,7 @@ async fn write_cors_preflight(
         Some(origin) => format!(
             "Access-Control-Allow-Origin: {origin}\r\n\
              Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-             Access-Control-Allow-Headers: Authorization, Content-Type\r\n\
+             Access-Control-Allow-Headers: Authorization, Content-Type, X-Hermes-Session-Key\r\n\
              Access-Control-Max-Age: 600\r\n\
              Vary: Origin\r\n"
         ),
@@ -1431,10 +1695,16 @@ async fn handle_http_connection(
     };
     drop(pre_auth_guard);
 
-    if method == "POST"
-        && (has_body_header(&headers) || path == "/v1/runs" || path.ends_with("/clarify"))
-        && !check_json_content_type(&headers)
-    {
+    let expects_json_body = method == "POST"
+        && (has_body_header(&headers)
+            || matches!(
+                path.as_str(),
+                "/v1/runs" | "/v1/chat/completions" | "/v1/responses"
+            )
+            || path.ends_with("/clarify")
+            || path.ends_with("/approval"));
+
+    if expects_json_body && !check_json_content_type(&headers) {
         let raw = reader.into_inner();
         return write_early_json_cors(
             raw,
@@ -1447,9 +1717,7 @@ async fn handle_http_connection(
         .await;
     }
 
-    let body = if method == "POST"
-        && (has_body_header(&headers) || path == "/v1/runs" || path.ends_with("/clarify"))
-    {
+    let body = if expects_json_body {
         match tokio::time::timeout(state.body_timeout, read_http_body(&mut reader, &headers)).await
         {
             Ok(Ok(b)) => b,
@@ -1484,6 +1752,25 @@ async fn handle_http_connection(
 
     let mut raw = reader.into_inner();
 
+    if method == "GET" && path == "/v1/models" {
+        return crate::gateway_openai::handle_list_models(&mut raw, cors, &state).await;
+    }
+    if let Some(model_id) = path.strip_prefix("/v1/models/") {
+        if method == "GET" && !model_id.is_empty() && !model_id.contains('/') {
+            return crate::gateway_openai::handle_get_model(&mut raw, model_id, cors, &state).await;
+        }
+    }
+    if method == "POST" && path == "/v1/chat/completions" {
+        return crate::gateway_openai::handle_chat_completions(
+            &mut raw, &headers, &body, cors, state,
+        )
+        .await;
+    }
+    if method == "POST" && path == "/v1/responses" {
+        return crate::gateway_openai::handle_responses(&mut raw, &headers, &body, cors, state)
+            .await;
+    }
+
     if method == "POST" && path == "/v1/runs" {
         return handle_create_run(&mut raw, &body, cors, state).await;
     }
@@ -1500,6 +1787,10 @@ async fn handle_http_connection(
         } else if let Some(run_id) = rest.strip_suffix("/clarify") {
             if method == "POST" && !run_id.is_empty() && !run_id.contains('/') {
                 return handle_run_clarify(&mut raw, run_id, &body, cors, &state).await;
+            }
+        } else if let Some(run_id) = rest.strip_suffix("/approval") {
+            if method == "POST" && !run_id.is_empty() && !run_id.contains('/') {
+                return handle_run_approval(&mut raw, run_id, &body, cors, &state).await;
             }
         } else if !rest.is_empty() && !rest.contains('/') && method == "GET" {
             return handle_run_status(&mut raw, rest, cors, &state).await;
@@ -1525,6 +1816,8 @@ struct CreateRunBody {
     conversation_history: Option<Vec<Value>>,
     #[serde(default)]
     instructions: Option<String>,
+    #[serde(default)]
+    interactive_approvals: bool,
 }
 
 async fn handle_create_run(
@@ -1588,7 +1881,11 @@ async fn handle_create_run(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("sess_{nanos:x}_{seq}"));
 
-    let entry = Arc::new(RunEntry::new(run_id.clone(), session_id.clone()));
+    let entry = Arc::new(RunEntry::new(
+        run_id.clone(),
+        session_id.clone(),
+        parsed.interactive_approvals,
+    ));
     let overloaded = {
         let mut store = state.runs.lock().unwrap_or_else(|p| p.into_inner());
         if store.active_count() >= MAX_PENDING_RUNS {
@@ -1773,6 +2070,87 @@ async fn handle_run_clarify(
             409,
             "Conflict",
             &json!({"error": "clarify request already settled"}),
+            cors,
+        )
+        .await
+    }
+}
+
+#[derive(Deserialize)]
+struct ApprovalBody {
+    #[serde(default)]
+    approval_id: Option<String>,
+    decision: String,
+}
+
+async fn handle_run_approval(
+    stream: &mut TcpStream,
+    run_id: &str,
+    body: &[u8],
+    cors: Option<&str>,
+    state: &GatewayState,
+) -> std::io::Result<()> {
+    let parsed: ApprovalBody = match serde_json::from_slice(body) {
+        Ok(b) => b,
+        Err(err) => {
+            return write_json_cors(
+                stream,
+                400,
+                "Bad Request",
+                &json!({"error": format!("invalid JSON: {err}")}),
+                cors,
+            )
+            .await;
+        }
+    };
+    let (label, decision) = match parsed.decision.trim().to_ascii_lowercase().as_str() {
+        "allow_once" | "once" | "approve" | "approved" | "allow" => {
+            ("approved", ApprovalDecision::Approved)
+        }
+        "deny" | "denied" | "reject" => ("denied", ApprovalDecision::Denied),
+        other => {
+            return write_json_cors(
+                stream,
+                400,
+                "Bad Request",
+                &json!({"error": format!("invalid decision '{other}' (expected approve/allow_once or deny)")}),
+                cors,
+            )
+            .await;
+        }
+    };
+    let entry = state
+        .runs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .by_id
+        .get(run_id)
+        .cloned();
+    let Some(entry) = entry else {
+        return write_json_cors(
+            stream,
+            404,
+            "Not Found",
+            &json!({"error": "run not found"}),
+            cors,
+        )
+        .await;
+    };
+    if entry.submit_approval(parsed.approval_id.as_deref(), label, decision) {
+        write_json_cors(
+            stream,
+            200,
+            "OK",
+            &json!({"status": "decided", "decision": label}),
+            cors,
+        )
+        .await
+    } else {
+        write_json_cors(
+            stream,
+            409,
+            "Conflict",
+            &json!({"error": "approval request already settled"}),
             cors,
         )
         .await
@@ -2091,10 +2469,80 @@ async fn execute_run(
 
 async fn handle_gateway_approval(entry: Arc<RunEntry>, req: ApprovalRequest) -> ApprovalDecision {
     if !matches!(req.action, ApprovalAction::Clarify) {
-        // Non-clarify approvals are already handled by ApprovalPolicy (e.g. `approvals.mode: off`
-        // approves non-hardline actions without calling this callback). Any remaining prompt has no
-        // interactive terminal attached in gateway mode.
-        return ApprovalDecision::Denied;
+        if !entry.interactive_approvals {
+            // Non-clarify approvals are already handled by ApprovalPolicy (e.g. `approvals.mode: off`
+            // approves non-hardline actions without calling this callback). Unless the run opted
+            // into `interactive_approvals`, deny prompts without an interactive terminal.
+            return ApprovalDecision::Denied;
+        }
+        let action_label = match req.action {
+            ApprovalAction::CreateFile => "create_file",
+            ApprovalAction::ReplaceFile => "replace_file",
+            ApprovalAction::RunCommand => "run_command",
+            ApprovalAction::RunCode => "run_code",
+            ApprovalAction::ManageSkills => "manage_skills",
+            ApprovalAction::McpCall => "mcp_call",
+            ApprovalAction::Clarify => "clarify",
+        };
+        let (tx, rx) = oneshot::channel::<ApprovalDecision>();
+        let Some(approval_id) = ({
+            let mut guard = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if entry.cancel.load(Ordering::SeqCst)
+                || guard.status == "stopping"
+                || is_terminal_status(guard.status)
+            {
+                None
+            } else {
+                guard.approval_generation += 1;
+                let aid = format!("approval_{}", guard.approval_generation);
+                guard.pending_approval = Some(PendingApproval {
+                    approval_id: aid.clone(),
+                    tx,
+                });
+                guard.status = "waiting_for_approval";
+                guard.push_bounded_event(json!({
+                    "event": "approval.request",
+                    "run_id": entry.run_id,
+                    "approval_id": aid,
+                    "action": action_label,
+                    "target": req.target,
+                    "content": req.content,
+                }));
+                Some(aid)
+            }
+        }) else {
+            return ApprovalDecision::Denied;
+        };
+        entry.notify.notify_waiters();
+        let timeout_secs = req.timeout_secs.max(1);
+        let decision =
+            match tokio::time::timeout(Duration::from_secs(u64::from(timeout_secs)), rx).await {
+                Ok(Ok(d)) => d,
+                Ok(Err(_)) => ApprovalDecision::Denied,
+                Err(_) => {
+                    let mut guard = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    if guard
+                        .pending_approval
+                        .as_ref()
+                        .is_some_and(|p| p.approval_id == approval_id)
+                    {
+                        guard.pending_approval = None;
+                        guard.push_bounded_event(json!({
+                            "event": "approval.settled",
+                            "run_id": entry.run_id,
+                            "approval_id": approval_id,
+                            "decision": "timed_out",
+                        }));
+                        if guard.status == "waiting_for_approval" {
+                            guard.status = "running";
+                        }
+                    }
+                    drop(guard);
+                    entry.notify.notify_waiters();
+                    ApprovalDecision::TimedOut
+                }
+            };
+        return decision;
     }
     let questions: Vec<Value> = match serde_json::from_str(&req.content) {
         Ok(Value::Array(items)) if !items.is_empty() => items,
@@ -2253,6 +2701,27 @@ mod tests {
             .parse()
             .unwrap();
         (status, rest.to_owned())
+    }
+
+    async fn http_json(
+        addr: std::net::SocketAddr,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        body: Option<Value>,
+    ) -> (u16, Value) {
+        let (st, raw) = http_call(addr, method, path, token, body.as_ref()).await;
+        let parsed = serde_json::from_str(&raw).unwrap_or(Value::String(raw));
+        (st, parsed)
+    }
+
+    async fn raw_http_exchange(addr: std::net::SocketAddr, payload: &[u8]) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(payload).await.unwrap();
+        stream.flush().await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
     }
 
     fn parse_sse_events(raw: &str) -> Vec<Value> {
@@ -2784,6 +3253,7 @@ mod tests {
                 host: Some("127.0.0.1".into()),
                 port: Some(0),
                 key: Some(String::new()),
+                only: None,
             },
         )
         .await
@@ -2796,6 +3266,7 @@ mod tests {
                 host: Some("127.0.0.1".into()),
                 port: Some(0),
                 key: Some("x".into()),
+                only: None,
             },
         )
         .await
@@ -3034,9 +3505,9 @@ mod tests {
 
         // C2 + H5: RunStore evicts already-fetched terminal runs before unfetched ones.
         let mut store = RunStore::new();
-        let active_head = Arc::new(RunEntry::new("run_head".into(), "s0".into()));
+        let active_head = Arc::new(RunEntry::new("run_head".into(), "s0".into(), false));
         store.insert("run_head".into(), Arc::clone(&active_head));
-        let unfetched = Arc::new(RunEntry::new("run_unfetched".into(), "su".into()));
+        let unfetched = Arc::new(RunEntry::new("run_unfetched".into(), "su".into(), false));
         unfetched.finish(
             "completed",
             Some("keep".into()),
@@ -3047,7 +3518,7 @@ mod tests {
         store.insert("run_unfetched".into(), unfetched);
         for i in 0..(MAX_RETAINED_RUNS + 10) {
             let id = format!("run_done_{i}");
-            let e = Arc::new(RunEntry::new(id.clone(), format!("s{i}")));
+            let e = Arc::new(RunEntry::new(id.clone(), format!("s{i}"), false));
             e.finish(
                 "completed",
                 Some("ok".into()),
@@ -3090,7 +3561,7 @@ mod tests {
             "evicted session must retain db_session_id for SQLite history restoration"
         );
 
-        let ev_entry = Arc::new(RunEntry::new("run_ev".into(), "s".into()));
+        let ev_entry = Arc::new(RunEntry::new("run_ev".into(), "s".into(), false));
         for i in 0..(MAX_EVENTS_PER_RUN + 50) {
             ev_entry.push_event(json!({"event": "tool.started", "i": i}));
         }
@@ -3101,7 +3572,7 @@ mod tests {
         }
 
         // C3: Panic guard finishes an active run as failed with terminal event.
-        let panic_entry = Arc::new(RunEntry::new("run_panic".into(), "s".into()));
+        let panic_entry = Arc::new(RunEntry::new("run_panic".into(), "s".into(), false));
         let pe = Arc::clone(&panic_entry);
         let handle = tokio::spawn(async move {
             let _guard = RunFinishGuard::new(pe);
@@ -3112,7 +3583,7 @@ mod tests {
         assert!(panic_entry.is_terminal());
 
         // H3: set_status("running") never overwrites "stopping", and clarify respects cancel.
-        let race_entry = Arc::new(RunEntry::new("run_race".into(), "s".into()));
+        let race_entry = Arc::new(RunEntry::new("run_race".into(), "s".into(), false));
         assert_eq!(race_entry.request_stop(), "stopping");
         race_entry.set_status("running");
         assert_eq!(race_entry.snapshot_status()["status"], "stopping");
@@ -3530,6 +4001,359 @@ mod tests {
             summary_calls.load(Ordering::SeqCst),
             3,
             "Editing earlier history must invalidate cached summary and re-summarize"
+        );
+
+        gw_task.abort();
+        llm_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn gateway_openai_models_chat_completions_responses_and_run_approvals() {
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let recorded_reqs = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let recorded_srv = Arc::clone(&recorded_reqs);
+        let llm_step = Arc::new(AtomicUsize::new(0));
+        let llm_step_srv = Arc::clone(&llm_step);
+
+        let llm_task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let recorded_conn = Arc::clone(&recorded_srv);
+                let step_conn = Arc::clone(&llm_step_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(stream);
+                    let Ok(Some(req)) = read_http_request(
+                        &mut reader,
+                        Duration::from_secs(30),
+                        Duration::from_secs(30),
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let mut raw = reader.into_inner();
+                    let body: Value = serde_json::from_slice(&req.body).unwrap_or(Value::Null);
+                    let is_stream = body["stream"].as_bool().unwrap_or(false);
+                    recorded_conn.lock().unwrap().push(body);
+                    let idx = step_conn.fetch_add(1, Ordering::SeqCst);
+
+                    // Step 5 triggers a write_file approval check on POST /v1/runs (interactive_approvals=true).
+                    if idx == 5 {
+                        let reply = json!({
+                            "choices": [{
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_write_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "write_file",
+                                            "arguments": "{\"path\":\"approved.txt\",\"content\":\"hello approved\"}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 6}
+                        });
+                        if is_stream {
+                            let sse = format!(
+                                "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                                json!({
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {
+                                            "role": "assistant",
+                                            "tool_calls": [{
+                                                "index": 0,
+                                                "id": "call_write_1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "write_file",
+                                                    "arguments": "{\"path\":\"approved.txt\",\"content\":\"hello approved\"}"
+                                                }
+                                            }]
+                                        },
+                                        "finish_reason": null
+                                    }]
+                                }),
+                                json!({
+                                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                                    "usage": {"prompt_tokens": 12, "completion_tokens": 6}
+                                })
+                            );
+                            let head = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                sse.len()
+                            );
+                            let _ = raw.write_all(head.as_bytes()).await;
+                            let _ = raw.write_all(sse.as_bytes()).await;
+                            let _ = raw.flush().await;
+                        } else {
+                            let _ = write_json(&mut raw, 200, "OK", &reply).await;
+                        }
+                        return;
+                    }
+
+                    let text = format!("Reply #{idx}");
+                    if is_stream {
+                        let sse = format!(
+                            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                            json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": &text}, "finish_reason": null}]}),
+                            json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]}),
+                            json!({"choices": [], "usage": {"prompt_tokens": 10, "completion_tokens": 4}})
+                        );
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            sse.len()
+                        );
+                        let _ = raw.write_all(head.as_bytes()).await;
+                        let _ = raw.write_all(sse.as_bytes()).await;
+                        let _ = raw.flush().await;
+                    } else {
+                        let reply = json!({
+                            "choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 10, "completion_tokens": 4}
+                        });
+                        let _ = write_json(&mut raw, 200, "OK", &reply).await;
+                    }
+                });
+            }
+        });
+
+        let root_guard = TempDirGuard::new("hsr-gw-openai-root");
+        let home_guard = TempDirGuard::new("hsr-gw-openai-home");
+        let root = root_guard.path().to_path_buf();
+        let home = home_guard.path().to_path_buf();
+        let api_key = "openai_gateway_secret_key_0123456789";
+
+        std::fs::write(
+            home.join("config.yaml"),
+            format!(
+                "model:\n  default: mock-model\n  base_url: http://{llm_addr}/v1\n  api_key: dummy-key\napprovals:\n  mode: ask\nplatforms:\n  api_server:\n    enabled: true\n    extra:\n      key: {api_key}\n      model_name: hermes-custom\n"
+            ),
+        )
+        .unwrap();
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_task = tokio::spawn(serve_on_listener_full(
+            gw_listener,
+            Some(home.clone()),
+            root.clone(),
+            api_key.to_owned(),
+            "hermes-custom".to_owned(),
+            "127.0.0.1".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            Arc::new(McpPool::new()),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Arc::new(Notify::new()),
+        ));
+
+        // 1. GET /v1/models and GET /v1/models/{id}
+        let (st, models) = http_json(gw_addr, "GET", "/v1/models", Some(api_key), None).await;
+        assert_eq!(st, 200, "{models}");
+        assert_eq!(models["object"], "list");
+        assert_eq!(models["data"][0]["id"], "hermes-custom");
+
+        let (st, one) = http_json(
+            gw_addr,
+            "GET",
+            "/v1/models/hermes-custom",
+            Some(api_key),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200, "{one}");
+        assert_eq!(one["id"], "hermes-custom");
+
+        let (st, missing) = http_json(gw_addr, "GET", "/v1/models/nope", Some(api_key), None).await;
+        assert_eq!(st, 404, "{missing}");
+        assert_eq!(missing["error"]["code"], "model_not_found");
+
+        // 2. POST /v1/chat/completions (non-streaming)
+        let (st, cc) = http_json(
+            gw_addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(api_key),
+            Some(json!({
+                "model": "hermes-custom",
+                "messages": [
+                    {"role": "system", "content": "Be brief"},
+                    {"role": "user", "content": "Hello chat"}
+                ]
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{cc}");
+        assert_eq!(cc["object"], "chat.completion");
+        assert_eq!(cc["model"], "hermes-custom");
+        assert_eq!(cc["choices"][0]["message"]["content"], "Reply #0");
+
+        // 3. POST /v1/chat/completions (streaming SSE + include_usage + X-Hermes-Session-Key)
+        let stream_req_body = json!({
+            "model": "hermes-custom",
+            "stream": true,
+            "stream_options": {"include_usage": true},
+            "messages": [{"role": "user", "content": "Stream please"}]
+        })
+        .to_string();
+        let raw_stream_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {api_key}\r\nContent-Type: application/json\r\nX-Hermes-Session-Key: sticky-chat-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{stream_req_body}",
+            stream_req_body.len()
+        );
+        let stream_resp = raw_http_exchange(gw_addr, raw_stream_req.as_bytes()).await;
+        assert!(stream_resp.starts_with("HTTP/1.1 200 OK"), "{stream_resp}");
+        assert!(
+            stream_resp.contains("chat.completion.chunk"),
+            "{stream_resp}"
+        );
+        assert!(stream_resp.contains("Reply #1"), "{stream_resp}");
+        assert!(stream_resp.contains("total_tokens"), "{stream_resp}");
+        assert!(stream_resp.contains("data: [DONE]"), "{stream_resp}");
+
+        // 4. POST /v1/responses (non-streaming) + continuation via previous_response_id
+        let (st, resp1) = http_json(
+            gw_addr,
+            "POST",
+            "/v1/responses",
+            Some(api_key),
+            Some(json!({
+                "model": "hermes-custom",
+                "input": "Remember alpha-42"
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{resp1}");
+        assert_eq!(resp1["object"], "response");
+        assert_eq!(resp1["output_text"], "Reply #2");
+        let resp1_id = resp1["id"].as_str().unwrap().to_owned();
+
+        let (st, resp2) = http_json(
+            gw_addr,
+            "POST",
+            "/v1/responses",
+            Some(api_key),
+            Some(json!({
+                "model": "hermes-custom",
+                "previous_response_id": resp1_id,
+                "input": "What did I say?"
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{resp2}");
+        assert_eq!(resp2["output_text"], "Reply #3");
+        {
+            let reqs = recorded_reqs.lock().unwrap();
+            let serialized = reqs[3]["messages"].to_string();
+            assert!(
+                serialized.contains("Remember alpha-42"),
+                "previous_response_id should resume prior session history: {serialized}"
+            );
+        }
+
+        // 5. POST /v1/responses (streaming SSE)
+        let resp_stream_body = json!({
+            "model": "hermes-custom",
+            "stream": true,
+            "input": "Stream response"
+        })
+        .to_string();
+        let raw_resp_stream = format!(
+            "POST /v1/responses HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {api_key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_stream_body}",
+            resp_stream_body.len()
+        );
+        let resp_sse = raw_http_exchange(gw_addr, raw_resp_stream.as_bytes()).await;
+        assert!(resp_sse.contains("event: response.created"), "{resp_sse}");
+        assert!(
+            resp_sse.contains("event: response.output_text.delta"),
+            "{resp_sse}"
+        );
+        assert!(resp_sse.contains("Reply #4"), "{resp_sse}");
+        assert!(resp_sse.contains("event: response.completed"), "{resp_sse}");
+
+        // 6. POST /v1/runs with interactive_approvals=true -> approval.request -> POST /approval
+        let (st, created_run) = http_json(
+            gw_addr,
+            "POST",
+            "/v1/runs",
+            Some(api_key),
+            Some(json!({
+                "input": "Create approved.txt",
+                "interactive_approvals": true,
+            })),
+        )
+        .await;
+        assert_eq!(st, 200, "{created_run}");
+        let run_id = created_run["run_id"].as_str().unwrap().to_owned();
+
+        let mut sse_stream = TcpStream::connect(gw_addr).await.unwrap();
+        let ev_req = format!(
+            "GET /v1/runs/{run_id}/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {api_key}\r\nConnection: close\r\n\r\n"
+        );
+        sse_stream.write_all(ev_req.as_bytes()).await.unwrap();
+        let mut sse_reader = BufReader::new(sse_stream);
+        let mut line = String::new();
+        loop {
+            line.clear();
+            sse_reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        let mut saw_completed = false;
+        let mut approved_once = false;
+        while tokio::time::timeout(Duration::from_secs(10), sse_reader.read_line(&mut line))
+            .await
+            .is_ok()
+        {
+            if line.is_empty() {
+                break;
+            }
+            if let Some(payload) = line.strip_prefix("data: ") {
+                if let Ok(ev) = serde_json::from_str::<Value>(payload.trim()) {
+                    if ev["event"] == "approval.request" && !approved_once {
+                        approved_once = true;
+                        let aid = ev["approval_id"].as_str().unwrap().to_owned();
+                        let (ast, aresp) = http_json(
+                            gw_addr,
+                            "POST",
+                            &format!("/v1/runs/{run_id}/approval"),
+                            Some(api_key),
+                            Some(json!({"approval_id": aid, "decision": "allow_once"})),
+                        )
+                        .await;
+                        assert_eq!(ast, 200, "{aresp}");
+                        // Duplicate approval returns 409 Conflict.
+                        let (ast2, _) = http_json(
+                            gw_addr,
+                            "POST",
+                            &format!("/v1/runs/{run_id}/approval"),
+                            Some(api_key),
+                            Some(json!({"approval_id": aid, "decision": "allow_once"})),
+                        )
+                        .await;
+                        assert_eq!(ast2, 409);
+                    } else if ev["event"] == "run.completed" {
+                        saw_completed = true;
+                        break;
+                    }
+                }
+            }
+            line.clear();
+        }
+        assert!(approved_once, "expected approval.request SSE event");
+        assert!(saw_completed, "expected run.completed after approval");
+        assert_eq!(
+            std::fs::read_to_string(root.join("approved.txt")).unwrap(),
+            "hello approved"
         );
 
         gw_task.abort();

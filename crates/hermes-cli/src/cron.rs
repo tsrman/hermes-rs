@@ -762,6 +762,8 @@ async fn run_now(
     let output = save_output_if_present(home, &id, finished, &document)
         .ok()
         .flatten();
+    let (delivery_outcome, delivery_error) =
+        deliver_cron_result(home, &record, success, status, error.as_deref(), &document).await;
     if let Some(ref eid) = exec_id {
         let exec_status = if status == Some("cancelled") {
             "cancelled"
@@ -775,7 +777,7 @@ async fn run_now(
             eid,
             exec_status,
             error.as_deref(),
-            Some("local"),
+            Some(&delivery_outcome),
             finished,
         );
         cancel::clear_cancel(home, eid);
@@ -801,6 +803,7 @@ async fn run_now(
             error: error.as_deref(),
             status,
             owner: Some(&owner),
+            delivery_error: delivery_error.as_deref(),
         },
     )?;
     let job = manage::find_job(home, finished, &id).map(|job| summary(&job));
@@ -1215,6 +1218,15 @@ async fn tick(home: &Path, zone: Tz) -> Result<serde_json::Value, String> {
         let output = save_output_if_present(home, &due.id, finished, &document)
             .ok()
             .flatten();
+        let (delivery_outcome, delivery_error) = deliver_cron_result(
+            home,
+            &due.record,
+            success,
+            status,
+            error.as_deref(),
+            &document,
+        )
+        .await;
         if let Some(ref eid) = exec_id {
             let exec_status = if status == Some("cancelled") {
                 "cancelled"
@@ -1228,7 +1240,7 @@ async fn tick(home: &Path, zone: Tz) -> Result<serde_json::Value, String> {
                 eid,
                 exec_status,
                 error.as_deref(),
-                Some("local"),
+                Some(&delivery_outcome),
                 finished,
             );
             cancel::clear_cancel(home, eid);
@@ -1250,6 +1262,7 @@ async fn tick(home: &Path, zone: Tz) -> Result<serde_json::Value, String> {
             error: error.as_deref(),
             status,
             owner: Some(&owner),
+            delivery_error: delivery_error.as_deref(),
         };
         mark_job_run(home, finished, &due.id, &outcome)?;
         ran.push(json!({
@@ -1259,6 +1272,8 @@ async fn tick(home: &Path, zone: Tz) -> Result<serde_json::Value, String> {
             "success": success,
             "status": status.unwrap_or(if success { "ok" } else { "error" }),
             "error": error,
+            "delivery": delivery_outcome,
+            "delivery_error": delivery_error,
             "output": output.map(|path| path.to_string_lossy().into_owned()),
         }));
     }
@@ -1268,4 +1283,80 @@ async fn tick(home: &Path, zone: Tz) -> Result<serde_json::Value, String> {
         "unsupported": scan.unsupported.iter().map(|(id, reason)| json!({"id": id, "reason": reason})).collect::<Vec<_>>(),
         "retired": scan.retired,
     }))
+}
+
+async fn deliver_cron_result(
+    home: &Path,
+    record: &serde_json::Value,
+    success: bool,
+    status: Option<&str>,
+    error: Option<&str>,
+    document: &str,
+) -> (String, Option<String>) {
+    if status == Some("cancelled") {
+        return ("local".to_owned(), None);
+    }
+    let deliver_spec = if success {
+        record["deliver"].as_str().unwrap_or("local")
+    } else {
+        record["failure_deliver"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| record["deliver"].as_str())
+            .unwrap_or("local")
+    };
+    if deliver_spec == "local"
+        || hermes_runtime::telegram::parse_telegram_delivery_spec(deliver_spec).is_err()
+    {
+        return ("local".to_owned(), None);
+    }
+    // Extract body after markdown header block (if wrapped) to check for `[SILENT]`.
+    let body = extract_cron_body(document);
+    if success && body.trim() == "[SILENT]" {
+        return ("telegram:silent".to_owned(), None);
+    }
+    let job_name = record["name"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| record["id"].as_str())
+        .unwrap_or("cron job");
+    let message = if success {
+        if body.trim().is_empty() {
+            format!("**Cron: {job_name}**\n(completed with empty output)")
+        } else {
+            format!("**Cron: {job_name}**\n\n{body}")
+        }
+    } else {
+        let detail = error.unwrap_or("cron job failed");
+        format!("**Cron failed: {job_name}**\n\n{detail}")
+    };
+    let settings = match hermes_runtime::config::load_chat_settings(Some(home)) {
+        Ok(s) => s.telegram,
+        Err(err) => {
+            return (
+                "telegram:failed".to_owned(),
+                Some(format!("failed loading telegram settings: {err}")),
+            )
+        }
+    };
+    match hermes_runtime::telegram::deliver_cron_message(
+        Some(home),
+        &settings,
+        deliver_spec,
+        &message,
+    )
+    .await
+    {
+        Ok(_) => ("telegram:delivered".to_owned(), None),
+        Err(err) => ("telegram:failed".to_owned(), Some(err)),
+    }
+}
+
+fn extract_cron_body(document: &str) -> &str {
+    // `save_output` prepends `# <name>\n...\n\n---\n\n` metadata header; strip it for clean delivery.
+    if let Some((_, rest)) = document.split_once("\n---\n") {
+        rest.trim()
+    } else {
+        document.trim()
+    }
 }

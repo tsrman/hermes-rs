@@ -124,6 +124,7 @@ fn replay_step(home: &Path, zone: Tz, label: &str, step: &Value) -> Result<(), S
                             error,
                             status: None,
                             owner: Some(by),
+                            delivery_error: None,
                         },
                     )
                     .unwrap();

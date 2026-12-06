@@ -67,7 +67,25 @@ docker run --rm \
 ```bash
 API_SERVER_ALLOWED_HOSTS=hermes.internal.example
 API_SERVER_CORS_ORIGINS=https://app.example
+# Опционально: имя модели на GET /v1/models (по умолчанию hermes-agent)
+API_SERVER_MODEL_NAME=hermes-agent
 ```
+
+API server поддерживает OpenAI-совместимые клиенты (`GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses` с заголовком `X-Hermes-Session-Key` и `previous_response_id`) и Runs API (`/v1/runs`, `/events`, `/stop`, `/clarify`, `/approval`).
+
+### Подключение Telegram-бота и доставки cron
+
+`hsr gateway run` может запускать HTTP API и Telegram-бота одновременно (или раздельно через `--only api` / `--only telegram`). По умолчанию доступ **fail-closed**: укажите числовые Telegram ID разрешённых пользователей (свой ID можно узнать командой `/whoami` боту):
+
+```bash
+export TELEGRAM_BOT_TOKEN="123456:AA..."
+export TELEGRAM_ALLOWED_USERS="123456789"
+# Опционально: чат или топик форума (<chat_id> или <chat_id>:<thread_id>) для доставки cron
+export TELEGRAM_HOME_CHANNEL="-1001234567890"
+hsr gateway run
+```
+
+В Telegram доступны `/help`, `/whoami`, `/new`, `/stop`, `/status`, `/model`, `/compress` и `/sethome` (сохраняет текущий чат/топик как цель по умолчанию для `hsr cron add ... --deliver telegram`).
 
 ---
 
