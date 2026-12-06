@@ -449,6 +449,48 @@ impl SessionStore {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// The most recently active sessions whose `source` matches any entry in `sources`, newest first.
+    pub fn recent_for_sources(
+        &self,
+        limit: u32,
+        sources: &[&str],
+    ) -> Result<Vec<SessionSummary>, StorageError> {
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let placeholders = vec!["?"; sources.len()].join(", ");
+        let sql = format!(
+            "SELECT s.id, s.source, s.model, s.title, s.started_at, s.last_activity_at,
+                    COALESCE(s.message_count, 0),
+                    (SELECT substr(m.content, 1, 80) FROM messages m
+                     WHERE m.session_id = s.id AND m.role = 'user' AND m.active = 1
+                     ORDER BY m.id LIMIT 1)
+             FROM sessions s
+             WHERE COALESCE(s.message_count, 0) > 0 AND s.source IN ({placeholders})
+             ORDER BY COALESCE(s.last_activity_at, s.started_at) DESC, s.started_at DESC
+             LIMIT ?"
+        );
+        let mut statement = self.connection.prepare(&sql)?;
+        let mut bound: Vec<rusqlite::types::Value> = sources
+            .iter()
+            .map(|s| rusqlite::types::Value::Text((*s).to_owned()))
+            .collect();
+        bound.push(rusqlite::types::Value::Integer(i64::from(limit)));
+        let rows = statement.query_map(rusqlite::params_from_iter(bound), |row| {
+            Ok(SessionSummary {
+                id: row.get(0)?,
+                source: row.get(1)?,
+                model: row.get(2)?,
+                title: row.get(3)?,
+                started_at: row.get(4)?,
+                last_activity_at: row.get(5)?,
+                message_count: row.get(6)?,
+                preview: row.get(7)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn search(&self, query: &str, limit: u32) -> Result<Vec<SearchHit>, StorageError> {
         if query.trim().is_empty() {
             return Ok(Vec::new());

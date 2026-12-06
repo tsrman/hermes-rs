@@ -23,6 +23,7 @@ pub(super) const RANDOM_UID: &str = "SELECT lower(hex(randomblob(16)))";
 pub struct SessionWriter<'a> {
     profile: &'a Path,
     started_at: f64,
+    source: String,
     planned_id: Option<String>,
     resume: Option<ResumeState>,
     caller_history: bool,
@@ -59,11 +60,22 @@ impl<'a> SessionWriter<'a> {
         Ok(Self {
             profile,
             started_at,
+            source: "cli".to_owned(),
             planned_id: Some(generate_session_id(started_at)),
             resume: None,
             caller_history: false,
             carry_history: false,
         })
+    }
+
+    /// Tag a newly created session with its origin (e.g. `"api_server"`, `"telegram"`,
+    /// `"discord"`, `"slack"`, `"acp"`). Defaults to `"cli"`.
+    pub fn with_source(mut self, source: impl Into<String>) -> Self {
+        let src = source.into();
+        if !src.trim().is_empty() {
+            self.source = src;
+        }
+        self
     }
 
     /// Remove the last user message and every subsequent message (assistant/tool rows) of the
@@ -330,8 +342,17 @@ impl<'a> SessionWriter<'a> {
         transaction.execute(
             "INSERT INTO sessions(id, source, created_source, model, system_prompt, cwd, profile_name,
                                   started_at, ended_at, end_reason, last_activity_at)
-             VALUES (?1, 'cli', 'cli', ?2, ?3, ?4, ?5, ?6, ?7, 'agent_close', ?7)",
-            params![id, turn.model, turn.system_prompt, cwd.to_str(), profile_name, self.started_at, ended_at],
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'agent_close', ?8)",
+            params![
+                id,
+                self.source,
+                turn.model,
+                turn.system_prompt,
+                cwd.to_str(),
+                profile_name,
+                self.started_at,
+                ended_at
+            ],
         )?;
         let carried: &[Value] = if self.carry_history {
             &turn.replayed_history

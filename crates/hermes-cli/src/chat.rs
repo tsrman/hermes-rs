@@ -283,6 +283,10 @@ pub struct ChatRequest {
     startup_warnings: Vec<String>,
     #[serde(default)]
     state_scope: Option<String>,
+    /// Origin tag recorded in `state.db` (`"api_server"`, `"telegram"`, `"discord"`,
+    /// `"slack"`, `"acp"`, or `None` for `"cli"`).
+    #[serde(default)]
+    session_source: Option<String>,
     /// Emit detailed tool details/error summaries, reasoning deltas, and live tool output.
     #[serde(default)]
     detailed_events: bool,
@@ -617,6 +621,7 @@ pub(crate) fn prepare_platform_request_with_yolo(
     request.oneshot = false;
     request.save_session = true;
     request.state_scope = Some(session_id);
+    request.session_source = Some(platform.to_owned());
     request.approval_timeout_secs = Some(request.approval_timeout_secs.unwrap_or(300));
     request.tools = hermes_runtime::config::load_tool_policy(home, platform)?;
     request.prompt.memory_tool = request.tools.allows("memory");
@@ -683,24 +688,27 @@ where
     if !root.is_absolute() || request.max_turns == 0 {
         return Err("invalid gateway request".into());
     }
+    let session_source = request.session_source.clone();
     let mut resumed_from_db = false;
     let mut writer = if let Some(home) = home {
+        let prepare_new = || -> Result<SessionWriter<'_>, String> {
+            let mut w = block_in_place(|| SessionWriter::prepare(home))
+                .map_err(|error| error.to_string())?;
+            if let Some(src) = session_source.as_deref() {
+                w = w.with_source(src);
+            }
+            Ok(w)
+        };
         if let Some(existing) = db_session_id.as_deref() {
             match block_in_place(|| SessionWriter::prepare_resume(home, existing)) {
                 Ok(w) => {
                     resumed_from_db = true;
                     Some(w)
                 }
-                Err(_) => Some(
-                    block_in_place(|| SessionWriter::prepare(home))
-                        .map_err(|error| error.to_string())?,
-                ),
+                Err(_) => Some(prepare_new()?),
             }
         } else {
-            Some(
-                block_in_place(|| SessionWriter::prepare(home))
-                    .map_err(|error| error.to_string())?,
-            )
+            Some(prepare_new()?)
         }
     } else {
         None
@@ -1306,6 +1314,7 @@ pub fn prepare(home: Option<&Path>, mut args: ChatArgs) -> Result<ChatRequest, S
         resume_display: settings.resume_display.clone(),
         startup_warnings,
         state_scope: None,
+        session_source: None,
         detailed_events: false,
         prefill,
         summary,
