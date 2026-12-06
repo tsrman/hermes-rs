@@ -28,9 +28,10 @@
 //! Not ported (deferred): OAuth (grouped with provider OAuth), sampling, elicitation,
 //! event subscriptions, the circuit breaker, and stdio respawn.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -39,7 +40,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
@@ -51,6 +52,16 @@ use crate::session_search::py_json_dumps;
 
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const MAX_LINE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum number of `sampling/createMessage` callbacks allowed during a single MCP tool call.
+pub const MAX_SAMPLING_CALLS_PER_TOOL: usize = 5;
+/// Hard ceiling on `maxTokens` requested by an MCP server in `sampling/createMessage`.
+pub const MAX_SAMPLING_TOKENS: u64 = 4096;
+/// Maximum number of buffered `notifications/resources/updated` URIs kept per server.
+const MAX_RESOURCE_UPDATES: usize = 64;
+/// Consecutive transport/timeout/5xx failures before tripping the server circuit breaker.
+const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
+/// Cooldown duration while a server's circuit breaker is open.
+const CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
 /// The longest time the reference hands to a platform wait (`MAX_SAFE_TIMEOUT_S`, one year).
 pub const MAX_TIMEOUT_SECS: f64 = 31_536_000.0;
 /// What a tool call may take when neither the server nor `timeouts.mcp.tool_call` says (`_DEFAULT_TOOL_TIMEOUT`).
@@ -89,6 +100,40 @@ fn enabled() -> bool {
     true
 }
 
+/// Per-server approval policy for MCP tool calls (`mcp_servers.<name>.approval`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpApprovalMode {
+    /// No interactive approval prompt (default, preserves backwards compatibility).
+    #[default]
+    Off,
+    /// Require approval for tools without `annotations.readOnlyHint == true`.
+    Writes,
+    /// Require approval for every tool call on this server.
+    Ask,
+}
+
+impl McpApprovalMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "writes" | "write" | "mutating" => Self::Writes,
+            "ask" | "always" | "all" | "on" | "true" => Self::Ask,
+            _ => Self::Off,
+        }
+    }
+}
+
+/// Metadata for a single exposed MCP tool used by `tool_search` and approval gating.
+#[derive(Clone, Debug)]
+pub struct McpToolInfo {
+    pub server: String,
+    pub exposed: String,
+    pub defer: bool,
+    pub read_only: bool,
+    pub approval: McpApprovalMode,
+    pub schema: Value,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct McpServerConfig {
     pub name: String,
@@ -122,6 +167,42 @@ pub struct McpServerConfig {
     /// `tools.exclude`: optional denylist of tool names hidden from this server.
     #[serde(default)]
     pub exclude: Vec<String>,
+    /// `defer: true` hides this server's tools behind `tool_search` / `tool_describe` / `tool_call`.
+    #[serde(default)]
+    pub defer: bool,
+    /// `sampling: true` advertises MCP `sampling` capability and permits bounded `sampling/createMessage`.
+    #[serde(default)]
+    pub sampling: bool,
+    /// `elicitation: true` advertises MCP `elicitation` capability and permits `elicitation/create`.
+    #[serde(default)]
+    pub elicitation: bool,
+    /// `approval`: per-server interactive approval mode (`off`, `writes`, `ask`).
+    #[serde(default)]
+    pub approval: McpApprovalMode,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: None,
+            headers: BTreeMap::new(),
+            transport: None,
+            timeout_secs: DEFAULT_TOOL_TIMEOUT_SECS,
+            connect_timeout_secs: 60,
+            resources: true,
+            prompts: true,
+            include: None,
+            exclude: Vec::new(),
+            defer: false,
+            sampling: false,
+            elicitation: false,
+            approval: McpApprovalMode::Off,
+        }
+    }
 }
 
 impl McpServerConfig {
@@ -140,6 +221,10 @@ impl McpServerConfig {
             && self.prompts == other.prompts
             && self.include == other.include
             && self.exclude == other.exclude
+            && self.defer == other.defer
+            && self.sampling == other.sampling
+            && self.elicitation == other.elicitation
+            && self.approval == other.approval
     }
 }
 
@@ -331,6 +416,318 @@ impl Drop for CancelGuard {
     }
 }
 
+/// Sender for server-initiated JSON-RPC callbacks (`sampling/createMessage`, `elicitation/create`).
+pub type McpRequestTx = mpsc::UnboundedSender<(Value, oneshot::Sender<Result<Value, String>>)>;
+
+/// Channels passed into [`McpClients::call_with_callbacks`] for handling live progress updates
+/// and server-initiated `sampling/createMessage` and `elicitation/create` requests.
+#[derive(Default)]
+pub struct McpCallCallbacks {
+    pub tool_output: Option<mpsc::UnboundedSender<String>>,
+    pub sampling: Option<McpRequestTx>,
+    pub elicitation: Option<McpRequestTx>,
+    sampling_calls: AtomicUsize,
+}
+
+impl McpCallCallbacks {
+    pub fn new(
+        tool_output: Option<mpsc::UnboundedSender<String>>,
+        sampling: Option<McpRequestTx>,
+        elicitation: Option<McpRequestTx>,
+    ) -> Self {
+        Self {
+            tool_output,
+            sampling,
+            elicitation,
+            sampling_calls: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[derive(Default)]
+struct CircuitState {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+}
+
+/// Shared runtime state for one MCP server across its transport and background readers.
+struct ServerRuntime {
+    server_name: String,
+    sampling_enabled: bool,
+    elicitation_enabled: bool,
+    tools_dirty: AtomicBool,
+    resource_updates: StdMutex<VecDeque<String>>,
+    circuit: StdMutex<CircuitState>,
+    active_callbacks: StdMutex<Option<Arc<McpCallCallbacks>>>,
+}
+
+impl ServerRuntime {
+    fn from_config(config: &McpServerConfig) -> Arc<Self> {
+        Arc::new(Self {
+            server_name: config.name.clone(),
+            sampling_enabled: config.sampling,
+            elicitation_enabled: config.elicitation,
+            tools_dirty: AtomicBool::new(false),
+            resource_updates: StdMutex::new(VecDeque::new()),
+            circuit: StdMutex::new(CircuitState::default()),
+            active_callbacks: StdMutex::new(None),
+        })
+    }
+
+    fn install_callbacks(self: &Arc<Self>, callbacks: Arc<McpCallCallbacks>) -> CallbackGuard {
+        *self
+            .active_callbacks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(callbacks);
+        CallbackGuard {
+            runtime: Arc::clone(self),
+        }
+    }
+
+    fn current_callbacks(&self) -> Option<Arc<McpCallCallbacks>> {
+        self.active_callbacks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn record_resource_update(&self, uri: &str) {
+        let mut updates = self
+            .resource_updates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if updates.back().map(String::as_str) == Some(uri) {
+            return;
+        }
+        if updates.len() >= MAX_RESOURCE_UPDATES {
+            updates.pop_front();
+        }
+        updates.push_back(uri.to_owned());
+    }
+
+    fn drain_resource_updates(&self) -> Vec<String> {
+        let mut updates = self
+            .resource_updates
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        updates.drain(..).collect()
+    }
+
+    fn circuit_remaining(&self) -> Option<u64> {
+        let mut circuit = self.circuit.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(until) = circuit.open_until {
+            let now = Instant::now();
+            if now < until {
+                return Some((until - now).as_secs().max(1));
+            }
+            // Cooldown elapsed: allow a half-open probe.
+            circuit.open_until = None;
+        }
+        None
+    }
+
+    fn record_success(&self) {
+        let mut circuit = self.circuit.lock().unwrap_or_else(PoisonError::into_inner);
+        circuit.consecutive_failures = 0;
+        circuit.open_until = None;
+    }
+
+    fn record_transport_failure(&self) {
+        let mut circuit = self.circuit.lock().unwrap_or_else(PoisonError::into_inner);
+        circuit.consecutive_failures = circuit.consecutive_failures.saturating_add(1);
+        if circuit.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD {
+            circuit.open_until = Some(Instant::now() + CIRCUIT_COOLDOWN);
+        }
+    }
+}
+
+struct CallbackGuard {
+    runtime: Arc<ServerRuntime>,
+}
+
+impl Drop for CallbackGuard {
+    fn drop(&mut self) {
+        *self
+            .runtime
+            .active_callbacks
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+fn sanitize_progress_line(text: &str) -> String {
+    let redacted = crate::redact::redact_derived_text(text);
+    let collapsed: String = redacted
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = collapsed.trim();
+    if trimmed.chars().count() <= 240 {
+        trimmed.to_owned()
+    } else {
+        format!("{}…", trimmed.chars().take(240).collect::<String>())
+    }
+}
+
+/// Process a server-initiated JSON-RPC notification or request. Returns `Some(reply)` when the
+/// incoming message had an `"id"` and expects a JSON-RPC response.
+async fn handle_server_message(runtime: &ServerRuntime, message: &Value) -> Option<Value> {
+    let method = message.get("method").and_then(Value::as_str)?;
+    let params = message.get("params").cloned().unwrap_or(Value::Null);
+    let request_id = message.get("id");
+
+    // Notifications (no `id`).
+    if request_id.is_none() {
+        match method {
+            "notifications/progress" => {
+                if let Some(cb) = runtime.current_callbacks() {
+                    if let Some(tx) = &cb.tool_output {
+                        let progress = params
+                            .get("progress")
+                            .and_then(|v| v.as_f64().map(|n| format!("{n}")));
+                        let total = params
+                            .get("total")
+                            .and_then(|v| v.as_f64().map(|n| format!("{n}")));
+                        let msg = params
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(sanitize_progress_line)
+                            .unwrap_or_default();
+                        let counter = match (progress, total) {
+                            (Some(p), Some(t)) => format!("{p}/{t}"),
+                            (Some(p), None) => p,
+                            _ => String::new(),
+                        };
+                        let line = match (counter.is_empty(), msg.is_empty()) {
+                            (false, false) => {
+                                format!("[mcp:{}] {} {}\n", runtime.server_name, counter, msg)
+                            }
+                            (false, true) => {
+                                format!("[mcp:{}] {}\n", runtime.server_name, counter)
+                            }
+                            (true, false) => format!("[mcp:{}] {}\n", runtime.server_name, msg),
+                            (true, true) => String::new(),
+                        };
+                        if !line.is_empty() {
+                            let _ = tx.send(line);
+                        }
+                    }
+                }
+            }
+            "notifications/resources/updated" => {
+                if let Some(uri) = params.get("uri").and_then(Value::as_str) {
+                    if !uri.is_empty() {
+                        runtime.record_resource_update(uri);
+                    }
+                }
+            }
+            "notifications/tools/list_changed" => {
+                runtime.tools_dirty.store(true, Ordering::Release);
+            }
+            _ => {}
+        }
+        return None;
+    }
+
+    let request_id = request_id.expect("checked above").clone();
+    match method {
+        "sampling/createMessage" if runtime.sampling_enabled => {
+            let Some(cb) = runtime.current_callbacks() else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32000, "message": "sampling is unavailable outside an active turn"}
+                }));
+            };
+            let Some(tx) = &cb.sampling else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32000, "message": "sampling is unavailable in this context"}
+                }));
+            };
+            let used = cb.sampling_calls.fetch_add(1, Ordering::AcqRel);
+            if used >= MAX_SAMPLING_CALLS_PER_TOOL {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {
+                        "code": -32000,
+                        "message": format!("sampling limit exceeded (max {MAX_SAMPLING_CALLS_PER_TOOL} calls per tool invocation)")
+                    }
+                }));
+            }
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx.send((params, reply_tx)).is_err() {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32000, "message": "sampling handler closed"}
+                }));
+            }
+            match reply_rx.await {
+                Ok(Ok(result)) => {
+                    Some(json!({"jsonrpc": "2.0", "id": request_id, "result": result}))
+                }
+                Ok(Err(err)) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32000, "message": err}
+                })),
+                Err(_) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32000, "message": "sampling request cancelled"}
+                })),
+            }
+        }
+        "elicitation/create" if runtime.elicitation_enabled => {
+            let Some(cb) = runtime.current_callbacks() else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {"action": "decline"}
+                }));
+            };
+            let Some(tx) = &cb.elicitation else {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {"action": "decline"}
+                }));
+            };
+            let (reply_tx, reply_rx) = oneshot::channel();
+            if tx.send((params, reply_tx)).is_err() {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {"action": "decline"}
+                }));
+            }
+            match reply_rx.await {
+                Ok(Ok(result)) => {
+                    Some(json!({"jsonrpc": "2.0", "id": request_id, "result": result}))
+                }
+                Ok(Err(err)) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "error": {"code": -32000, "message": err}
+                })),
+                Err(_) => Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {"action": "cancel"}
+                })),
+            }
+        }
+        _ => Some(json!({
+            "jsonrpc": "2.0",
+            "id": request_id,
+            "error": {"code": -32601, "message": "Method not found"}
+        })),
+    }
+}
+
 struct Connection {
     child: Child,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
@@ -339,6 +736,7 @@ struct Connection {
     group: Option<u32>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+    runtime: Arc<ServerRuntime>,
 }
 
 impl Connection {
@@ -398,13 +796,7 @@ impl Connection {
             loop {
                 let message = self.read_message().await?;
                 if message.get("method").is_some() {
-                    // Notifications are ignored. Requests from the server are refused.
-                    if let Some(request_id) = message.get("id") {
-                        let reply = json!({
-                            "jsonrpc": "2.0",
-                            "id": request_id,
-                            "error": {"code": -32601, "message": "Method not found"}
-                        });
+                    if let Some(reply) = handle_server_message(&self.runtime, &message).await {
                         self.send(&reply).await?;
                     }
                     continue;
@@ -539,6 +931,7 @@ struct HttpConnection {
     /// The session expired and has not been replaced yet.
     down: bool,
     next_id: u64,
+    runtime: Arc<ServerRuntime>,
 }
 
 /// What the event streams of one request have shown so far.
@@ -589,7 +982,11 @@ fn build_http_client(
 }
 
 impl HttpConnection {
-    fn new(config: &McpServerConfig, url: &str) -> Result<Self, String> {
+    fn new(
+        config: &McpServerConfig,
+        url: &str,
+        runtime: Arc<ServerRuntime>,
+    ) -> Result<Self, String> {
         let (_parsed, client, headers) = build_http_client(config, url)?;
         Ok(Self {
             client,
@@ -598,6 +995,7 @@ impl HttpConnection {
             session: None,
             down: false,
             next_id: 0,
+            runtime,
         })
     }
 
@@ -862,16 +1260,11 @@ impl HttpConnection {
         }
     }
 
-    /// The outcome if `message` answers request `id`. Notifications are ignored and requests
-    /// from the server are refused with a separate POST.
+    /// The outcome if `message` answers request `id`. Notifications are dispatched to
+    /// [`ServerRuntime`] and server-initiated requests are answered via a separate POST.
     async fn handle(&mut self, message: Value, id: u64) -> Option<Result<Value, RpcError>> {
         if message.get("method").is_some() {
-            if let Some(request_id) = message.get("id") {
-                let reply = json!({
-                    "jsonrpc": "2.0",
-                    "id": request_id,
-                    "error": {"code": -32601, "message": "Method not found"}
-                });
+            if let Some(reply) = handle_server_message(&self.runtime, &message).await {
                 let _ = self.send_post(&reply).await;
             }
             return None;
@@ -925,7 +1318,11 @@ fn same_origin(base: &reqwest::Url, target: &reqwest::Url) -> bool {
 }
 
 impl SseConnection {
-    async fn connect(config: &McpServerConfig, url: &str) -> Result<Self, String> {
+    async fn connect(
+        config: &McpServerConfig,
+        url: &str,
+        runtime: Arc<ServerRuntime>,
+    ) -> Result<Self, String> {
         let (parsed, client, headers) = build_http_client(config, url)?;
         let connect_limit = Duration::from_secs(config.connect_timeout_secs);
         let mut response = timeout(
@@ -1002,6 +1399,7 @@ impl SseConnection {
         let reader_client = client.clone();
         let reader_post_url = post_url.clone();
         let reader_headers = headers.clone();
+        let reader_runtime = Arc::clone(&runtime);
         let reader = tokio::spawn(async move {
             for data in buffered_messages {
                 dispatch_sse_message(
@@ -1010,6 +1408,7 @@ impl SseConnection {
                     &reader_client,
                     &reader_post_url,
                     &reader_headers,
+                    &reader_runtime,
                 )
                 .await;
             }
@@ -1031,6 +1430,7 @@ impl SseConnection {
                             &reader_client,
                             &reader_post_url,
                             &reader_headers,
+                            &reader_runtime,
                         )
                         .await;
                     }
@@ -1137,17 +1537,13 @@ async fn dispatch_sse_message(
     client: &reqwest::Client,
     post_url: &str,
     headers: &reqwest::header::HeaderMap,
+    runtime: &ServerRuntime,
 ) {
     let Ok(message) = serde_json::from_str::<Value>(data) else {
         return;
     };
     if message.get("method").is_some() {
-        if let Some(request_id) = message.get("id") {
-            let reply = json!({
-                "jsonrpc": "2.0",
-                "id": request_id,
-                "error": {"code": -32601, "message": "Method not found"}
-            });
+        if let Some(reply) = handle_server_message(runtime, &message).await {
             let _ = timeout(
                 COURTESY_LIMIT,
                 client
@@ -1183,6 +1579,9 @@ enum Kind {
     Remote,
     ListResources,
     ReadResource,
+    SubscribeResource,
+    UnsubscribeResource,
+    ReadResourceUpdates,
     ListPrompts,
     GetPrompt,
 }
@@ -1201,6 +1600,7 @@ struct Tool {
 struct Server {
     config: McpServerConfig,
     transport: Mutex<Transport>,
+    runtime: Arc<ServerRuntime>,
 }
 
 /// Why a request through [`McpClients::request_recovering`] gave no result.
@@ -1212,6 +1612,10 @@ enum Failure {
     },
     /// The session is gone and a new one could not be opened.
     Down,
+    /// Consecutive transport/timeout failures opened the circuit breaker temporarily.
+    CircuitOpen {
+        retry_after_secs: u64,
+    },
 }
 
 pub struct McpClients {
@@ -1235,6 +1639,7 @@ impl Default for McpClients {
 /// What `initialize` and discovery learned about a server.
 struct Discovered {
     resources: bool,
+    resources_subscribe: bool,
     prompts: bool,
     tools: Vec<Value>,
 }
@@ -1245,12 +1650,19 @@ async fn handshake(
     config: &McpServerConfig,
 ) -> Result<Discovered, String> {
     let connect_limit = Duration::from_secs(config.connect_timeout_secs);
+    let mut capabilities = Map::new();
+    if config.sampling {
+        capabilities.insert("sampling".into(), json!({}));
+    }
+    if config.elicitation {
+        capabilities.insert("elicitation".into(), json!({}));
+    }
     let init = transport
         .request(
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
+                "capabilities": Value::Object(capabilities),
                 "clientInfo": {"name": "hermes", "version": env!("CARGO_PKG_VERSION")}
             }),
             connect_limit,
@@ -1264,9 +1676,15 @@ async fn handshake(
     let tools = list_all(transport, "tools/list", "tools", connect_limit)
         .await
         .map_err(|error| error.to_string())?;
+    let resources_cap = &init["capabilities"]["resources"];
     Ok(Discovered {
         // The family is served exactly when the capability is present (the reference's gate).
-        resources: config.resources && init["capabilities"]["resources"].is_object(),
+        resources: config.resources && resources_cap.is_object(),
+        resources_subscribe: config.resources
+            && resources_cap
+                .get("subscribe")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         prompts: config.prompts && init["capabilities"]["prompts"].is_object(),
         tools,
     })
@@ -1329,12 +1747,13 @@ impl McpClients {
     }
 
     async fn connect(&mut self, config: &McpServerConfig) -> Result<(), String> {
+        let runtime = ServerRuntime::from_config(config);
         let mut transport = match config.url.as_deref().filter(|url| !url.is_empty()) {
             Some(url) if config.transport.as_deref() == Some("sse") => {
-                Transport::Sse(SseConnection::connect(config, url).await?)
+                Transport::Sse(SseConnection::connect(config, url, Arc::clone(&runtime)).await?)
             }
-            Some(url) => Transport::Http(HttpConnection::new(config, url)?),
-            None => Transport::Stdio(Box::new(spawn_stdio(config)?)),
+            Some(url) => Transport::Http(HttpConnection::new(config, url, Arc::clone(&runtime))?),
+            None => Transport::Stdio(Box::new(spawn_stdio(config, Arc::clone(&runtime))?)),
         };
         // On error the transport drops here, which stops a stdio child's process group.
         let discovered = handshake(&mut transport, config).await?;
@@ -1342,6 +1761,7 @@ impl McpClients {
         self.servers.push(Server {
             config: config.clone(),
             transport: Mutex::new(transport),
+            runtime,
         });
         self.register(index, discovered);
         Ok(())
@@ -1434,6 +1854,34 @@ impl McpClients {
                 }),
             ));
         }
+        if discovered.resources_subscribe {
+            utilities.push((
+                Kind::SubscribeResource,
+                "subscribe_resource",
+                format!("Subscribe to change notifications for a resource URI on MCP server '{config_name}'"),
+                json!({
+                    "type": "object",
+                    "properties": {"uri": {"type": "string", "description": "URI of the resource to subscribe to"}},
+                    "required": ["uri"]
+                }),
+            ));
+            utilities.push((
+                Kind::UnsubscribeResource,
+                "unsubscribe_resource",
+                format!("Unsubscribe from change notifications for a resource URI on MCP server '{config_name}'"),
+                json!({
+                    "type": "object",
+                    "properties": {"uri": {"type": "string", "description": "URI of the resource to unsubscribe from"}},
+                    "required": ["uri"]
+                }),
+            ));
+            utilities.push((
+                Kind::ReadResourceUpdates,
+                "read_resource_updates",
+                format!("Read and clear pending resource update notifications from MCP server '{config_name}'"),
+                json!({"type": "object", "properties": {}}),
+            ));
+        }
         if discovered.prompts {
             utilities.push((
                 Kind::ListPrompts,
@@ -1486,6 +1934,37 @@ impl McpClients {
         tools.iter().map(|tool| tool.schema.clone()).collect()
     }
 
+    /// Detailed metadata for every registered MCP tool, used by `tool_search` and approval policy.
+    pub fn tool_infos(&self) -> Vec<McpToolInfo> {
+        let tools = self.tools.read().unwrap_or_else(PoisonError::into_inner);
+        tools
+            .iter()
+            .filter_map(|tool| {
+                let server = self.servers.get(tool.server)?;
+                Some(McpToolInfo {
+                    server: server.config.name.clone(),
+                    exposed: tool.exposed.clone(),
+                    defer: server.config.defer,
+                    read_only: tool.read_only,
+                    approval: server.config.approval,
+                    schema: tool.schema.clone(),
+                })
+            })
+            .collect()
+    }
+
+    /// Lookup `(server_name, read_only, approval_mode)` for an exposed MCP tool name.
+    pub fn tool_meta(&self, name: &str) -> Option<(String, bool, McpApprovalMode)> {
+        let tools = self.tools.read().unwrap_or_else(PoisonError::into_inner);
+        let tool = tools.iter().find(|t| t.exposed == name)?;
+        let server = self.servers.get(tool.server)?;
+        Some((
+            server.config.name.clone(),
+            tool.read_only,
+            server.config.approval,
+        ))
+    }
+
     pub fn owns(&self, name: &str) -> bool {
         let tools = self.tools.read().unwrap_or_else(PoisonError::into_inner);
         tools.iter().any(|tool| tool.exposed == name)
@@ -1517,6 +1996,10 @@ impl McpClients {
         params: Value,
         replay: bool,
     ) -> Result<Value, Failure> {
+        let runtime = &self.servers[index].runtime;
+        if let Some(retry_after_secs) = runtime.circuit_remaining() {
+            return Err(Failure::CircuitOpen { retry_after_secs });
+        }
         let limit = Duration::from_secs_f64(
             self.servers[index]
                 .config
@@ -1527,10 +2010,21 @@ impl McpClients {
         if matches!(&*transport, Transport::Http(c) if c.down)
             && !self.reconnect(index, &mut transport).await
         {
+            runtime.record_transport_failure();
             return Err(Failure::Down);
         }
         let first = transport.request(method, params.clone(), limit).await;
         if !matches!(first, Err(RpcError::SessionExpired)) {
+            match &first {
+                Ok(_) => runtime.record_success(),
+                Err(RpcError::Timeout { .. } | RpcError::Other(_)) => {
+                    runtime.record_transport_failure();
+                }
+                Err(RpcError::Status(code)) if *code >= 500 => {
+                    runtime.record_transport_failure();
+                }
+                Err(_) => {}
+            }
             return first.map_err(Failure::Rpc);
         }
         let reconnected = self.reconnect(index, &mut transport).await;
@@ -1540,9 +2034,11 @@ impl McpClients {
         if reconnected {
             // Only an answer counts: a failed repeat leaves the first failure as the error.
             if let Ok(value) = transport.request(method, params, limit).await {
+                runtime.record_success();
                 return Ok(value);
             }
         }
+        runtime.record_transport_failure();
         Err(Failure::Rpc(RpcError::SessionExpired))
     }
 
@@ -1553,6 +2049,18 @@ impl McpClients {
 
     /// Call a tool with its `tool_call_id` (used to name spillover files for oversized results).
     pub async fn call_with_id(&self, name: &str, arguments: &str, tool_call_id: &str) -> Value {
+        self.call_with_callbacks(name, arguments, tool_call_id, McpCallCallbacks::default())
+            .await
+    }
+
+    /// Call a tool with live progress, sampling, and elicitation callbacks.
+    pub async fn call_with_callbacks(
+        &self,
+        name: &str,
+        arguments: &str,
+        tool_call_id: &str,
+        callbacks: McpCallCallbacks,
+    ) -> Value {
         let lookup = {
             let tools = self.tools.read().unwrap_or_else(PoisonError::into_inner);
             tools
@@ -1568,6 +2076,9 @@ impl McpClients {
             Ok(_) | Err(_) if arguments.trim().is_empty() => json!({}),
             _ => return tool_text(&json!({"error": "Tool arguments must be a JSON object"})),
         };
+        let _cb_guard = self.servers[index]
+            .runtime
+            .install_callbacks(Arc::new(callbacks));
         let rendered = match kind {
             Kind::Remote => {
                 let params = json!({"name": remote, "arguments": arguments});
@@ -1598,6 +2109,36 @@ impl McpClients {
                         py_json_dumps(&render_read_resource(&result, self.profile.as_deref()))
                     }
                 }
+            }
+            Kind::SubscribeResource => {
+                let uri = arguments["uri"].as_str().filter(|uri| !uri.is_empty());
+                let Some(uri) = uri else {
+                    return tool_text(&json!({"error": "Missing required parameter 'uri'"}));
+                };
+                match self
+                    .request_recovering(index, "resources/subscribe", json!({"uri": uri}), true)
+                    .await
+                {
+                    Err(failure) => return self.failure_text(index, failure),
+                    Ok(_) => py_json_dumps(&json!({"subscribed": uri})),
+                }
+            }
+            Kind::UnsubscribeResource => {
+                let uri = arguments["uri"].as_str().filter(|uri| !uri.is_empty());
+                let Some(uri) = uri else {
+                    return tool_text(&json!({"error": "Missing required parameter 'uri'"}));
+                };
+                match self
+                    .request_recovering(index, "resources/unsubscribe", json!({"uri": uri}), true)
+                    .await
+                {
+                    Err(failure) => return self.failure_text(index, failure),
+                    Ok(_) => py_json_dumps(&json!({"unsubscribed": uri})),
+                }
+            }
+            Kind::ReadResourceUpdates => {
+                let updates = self.servers[index].runtime.drain_resource_updates();
+                py_json_dumps(&json!({"updated_uris": updates}))
             }
             Kind::ListPrompts => return self.list_prompts(index, tool_call_id).await,
             Kind::GetPrompt => {
@@ -1703,6 +2244,14 @@ impl McpClients {
                 "outcome_uncertain": true,
                 "server": self.servers[index].config.name,
             }),
+            Failure::CircuitOpen { retry_after_secs } => json!({
+                "error": format!(
+                    "MCP server '{}' circuit breaker is open after repeated transport failures; retry in ~{retry_after_secs}s.",
+                    self.servers[index].config.name
+                ),
+                "circuit_open": true,
+                "server": self.servers[index].config.name,
+            }),
         };
         tool_text(&error)
     }
@@ -1722,15 +2271,52 @@ impl McpClients {
                 Transport::Http(_) | Transport::Sse(_) => false,
             };
             if !dead {
+                // Refresh tools when the server emitted `notifications/tools/list_changed`.
+                if self.servers[index]
+                    .runtime
+                    .tools_dirty
+                    .swap(false, Ordering::AcqRel)
+                {
+                    let config = self.servers[index].config.clone();
+                    let limit = Duration::from_secs(config.connect_timeout_secs);
+                    if let Ok(tools) = list_all(&mut transport, "tools/list", "tools", limit).await
+                    {
+                        let existing = self.tools.read().unwrap_or_else(PoisonError::into_inner);
+                        let has_resources = existing.iter().any(|t| {
+                            t.server == index
+                                && matches!(t.kind, Kind::ListResources | Kind::ReadResource)
+                        });
+                        let has_sub = existing.iter().any(|t| {
+                            t.server == index && matches!(t.kind, Kind::SubscribeResource)
+                        });
+                        let has_prompts = existing.iter().any(|t| {
+                            t.server == index
+                                && matches!(t.kind, Kind::ListPrompts | Kind::GetPrompt)
+                        });
+                        drop(existing);
+                        drop(transport);
+                        self.register(
+                            index,
+                            Discovered {
+                                resources: has_resources,
+                                resources_subscribe: has_sub,
+                                prompts: has_prompts,
+                                tools,
+                            },
+                        );
+                    }
+                }
                 continue;
             }
             let config = self.servers[index].config.clone();
-            match spawn_stdio(&config) {
+            let runtime = Arc::clone(&self.servers[index].runtime);
+            match spawn_stdio(&config, runtime) {
                 Ok(conn) => {
                     let mut fresh = Transport::Stdio(Box::new(conn));
                     match handshake(&mut fresh, &config).await {
                         Ok(discovered) => {
                             *transport = fresh;
+                            self.servers[index].runtime.record_success();
                             drop(transport);
                             self.register(index, discovered);
                         }
@@ -2457,7 +3043,10 @@ pub fn render_get_prompt_json(result: &Value) -> String {
     py_json_dumps(&render_get_prompt(result))
 }
 
-fn spawn_stdio(config: &McpServerConfig) -> Result<Connection, String> {
+fn spawn_stdio(
+    config: &McpServerConfig,
+    runtime: Arc<ServerRuntime>,
+) -> Result<Connection, String> {
     if config.command.is_empty() {
         return Err("server needs a command or a url".into());
     }
@@ -2489,6 +3078,7 @@ fn spawn_stdio(config: &McpServerConfig) -> Result<Connection, String> {
         stdin: Arc::new(Mutex::new(Some(stdin))),
         stdout: BufReader::new(stdout),
         next_id: 0,
+        runtime,
     })
 }
 
@@ -2709,16 +3299,9 @@ mod tests {
             name: "demo".into(),
             command: "python3".into(),
             args: vec!["server.py".into()],
-            env: BTreeMap::new(),
-            url: None,
-            headers: BTreeMap::new(),
-            transport: None,
             timeout_secs: 300.0,
             connect_timeout_secs: 15,
-            resources: true,
-            prompts: true,
-            include: None,
-            exclude: Vec::new(),
+            ..McpServerConfig::default()
         };
         let mut b = a.clone();
         assert!(a.same_config(&b));

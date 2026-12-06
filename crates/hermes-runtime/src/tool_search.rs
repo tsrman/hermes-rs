@@ -1,12 +1,13 @@
 //! The tool-search bridge: `tool_search`, `tool_describe` and `tool_call`.
 //!
 //! Mirrors `tools/tool_search.py`, `tool_search_catalog.py` and `tool_search_validation.py`. The
-//! tools the profile defers are left out of every request; three bridge tools take their place.
-//! The catalog is rebuilt from the session's tools on every use, so it never drifts.
+//! tools the profile defers (built-ins and deferred MCP tools) are left out of every request;
+//! three bridge tools take their place. The catalog is rebuilt from the session's tools on every
+//! use, so it never drifts.
 //!
-//! Not ported: connector tools, MCP tools (still listed directly), and JSON-schema validation of
-//! `tool_call` arguments beyond the required-field probe (the reference runs the full validator
-//! only when `jsonschema` happens to be installed).
+//! Not ported: connector tools and JSON-schema validation of `tool_call` arguments beyond the
+//! required-field probe (the reference runs the full validator only when `jsonschema` happens to
+//! be installed).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::LazyLock;
@@ -102,7 +103,7 @@ fn session_unavailable_error(name: &str, session: &HashSet<String>) -> Option<St
 }
 
 fn not_deferrable_error(name: &str, session: &HashSet<String>) -> String {
-    if is_core(name) || registered(name) {
+    if is_core(name) || registered(name) || session.contains(name) {
         if !session.contains(name) {
             return unavailable_in_session_reason(name);
         }
@@ -144,11 +145,16 @@ fn scope_block_reason(name: &str) -> String {
         })
 }
 
-/// Eligible for deferral: named in the profile's `defer` list, or neither core nor a session-gated
-/// GUI surface (a plugin tool).
+/// Eligible for deferral: named in the profile's `defer` list, a deferred MCP tool, or neither
+/// core nor a session-gated GUI surface (a plugin tool).
 fn is_deferrable(name: &str, env: &ToolEnv) -> bool {
     if is_bridge(name) {
         return false;
+    }
+    if let Some(mcp) = env.mcp_tools.iter().find(|t| t.exposed == name) {
+        return env
+            .policy
+            .is_mcp_deferred(&mcp.server, &mcp.exposed, mcp.defer);
     }
     if env.policy.is_deferred(name) {
         return true;
@@ -235,15 +241,30 @@ fn search_text(function: &Value, source_label: &str) -> String {
     )
 }
 
-fn build_catalog(defs: &[Value]) -> Vec<Entry> {
+fn mcp_server_for_tool(name: &str, env: Option<&ToolEnv>) -> Option<String> {
+    if let Some(env) = env {
+        if let Some(found) = env.mcp_tools.iter().find(|t| t.exposed == name) {
+            return Some(format!("mcp-{}", found.server));
+        }
+    }
+    let rest = name.strip_prefix("mcp__")?;
+    let (server, _) = rest.split_once("__")?;
+    (!server.is_empty()).then(|| format!("mcp-{server}"))
+}
+
+fn build_catalog_for(defs: &[Value], env: Option<&ToolEnv>) -> Vec<Entry> {
     defs.iter()
         .filter_map(|schema| {
             let function = function_of(schema);
             let name = function["name"].as_str().filter(|name| !name.is_empty())?;
-            let (source, source_name) = match toolset_of(name) {
-                None => ("other", String::new()),
-                Some(toolset) if toolset.starts_with("mcp-") => ("mcp", toolset.to_owned()),
-                Some(toolset) => ("plugin", toolset.to_owned()),
+            let (source, source_name) = if let Some(mcp_group) = mcp_server_for_tool(name, env) {
+                ("mcp", mcp_group)
+            } else {
+                match toolset_of(name) {
+                    None => ("other", String::new()),
+                    Some(toolset) if toolset.starts_with("mcp-") => ("mcp", toolset.to_owned()),
+                    Some(toolset) => ("plugin", toolset.to_owned()),
+                }
             };
             let label = if source_name.is_empty() {
                 String::new()
@@ -408,14 +429,16 @@ enum Mode {
 /// The catalog manifest: `- name: short desc` lines grouped per toolset, degrading per group (all
 /// full, all names, then the largest groups collapsed first) until it fits the token budget.
 /// Returns the text and its form (`full`, `names`, `mixed`, `groups` or `none`).
-fn listing(defs: &[Value], max_tokens: usize) -> (Option<String>, &'static str) {
+fn listing(defs: &[Value], env: &ToolEnv, max_tokens: usize) -> (Option<String>, &'static str) {
     let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for schema in defs {
         let function = function_of(schema);
         let Some(name) = function["name"].as_str().filter(|name| !name.is_empty()) else {
             continue;
         };
-        let label = listing_group_label(toolset_of(name).unwrap_or(""));
+        let group_raw = mcp_server_for_tool(name, Some(env))
+            .unwrap_or_else(|| toolset_of(name).unwrap_or("").to_owned());
+        let label = listing_group_label(&group_raw);
         groups.entry(label).or_default().push((
             name.to_owned(),
             short_description(function["description"].as_str().unwrap_or("")),
@@ -622,7 +645,7 @@ pub(crate) fn bridge_for(env: &ToolEnv) -> Vec<Value> {
     let settings = env.policy.search_settings();
     let (text, form) = if settings.listing {
         // Without a known context window the percentage leg is the reference's 10K default.
-        listing(&deferred, settings.listing_max_tokens.min(10_000))
+        listing(&deferred, env, settings.listing_max_tokens.min(10_000))
     } else {
         (None, "none")
     };
@@ -741,7 +764,8 @@ fn search(env: &ToolEnv, args: &Value) -> Value {
         Err(error) => return error,
     };
     let limit = clamped_limit(args.get("limit"), &settings);
-    let catalog = build_catalog(&crate::tools::deferred_schemas(env));
+    let deferred = crate::tools::deferred_schemas(env);
+    let catalog = build_catalog_for(&deferred, Some(env));
     let stats = corpus_stats(&catalog);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for entry in &catalog {
@@ -785,6 +809,7 @@ fn search(env: &ToolEnv, args: &Value) -> Value {
 fn session_names(env: &ToolEnv) -> HashSet<String> {
     let mut names: HashSet<String> = crate::tools::offered_schemas(env)
         .iter()
+        .chain(crate::tools::offered_mcp_schemas(env).iter())
         .chain(crate::tools::deferred_schemas(env).iter())
         .filter_map(|schema| function_of(schema)["name"].as_str().map(str::to_owned))
         .collect();
@@ -825,7 +850,7 @@ fn describe(env: &ToolEnv, args: &Value) -> Value {
             not_found.push(name);
         } else if let Some(message) = session_unavailable_error(&name, &session) {
             errors.insert(name, json!(message));
-        } else if registered(&name) && !is_deferrable(&name, env) {
+        } else if (registered(&name) || session.contains(&name)) && !is_deferrable(&name, env) {
             let message = not_deferrable_error(&name, &session);
             errors.insert(name, json!(message));
         } else {

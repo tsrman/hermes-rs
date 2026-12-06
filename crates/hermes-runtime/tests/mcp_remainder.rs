@@ -265,18 +265,13 @@ impl SseFixture {
     fn config(&self, timeout_secs: f64, prompts: bool) -> McpServerConfig {
         McpServerConfig {
             name: "legacy".into(),
-            command: String::new(),
-            args: Vec::new(),
-            env: BTreeMap::new(),
             url: Some(self.url.clone()),
             headers: BTreeMap::from([("Authorization".into(), "Bearer fixture-token".into())]),
             transport: Some("sse".into()),
             timeout_secs,
             connect_timeout_secs: 10,
-            resources: true,
             prompts,
-            include: None,
-            exclude: Vec::new(),
+            ..McpServerConfig::default()
         }
     }
 }

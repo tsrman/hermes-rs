@@ -29,6 +29,10 @@ static DEFAULT_DEFERRED: LazyLock<Vec<String>> = LazyLock::new(|| {
         .defer
 });
 
+fn default_bridge_enabled() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ToolPolicy {
     /// `None` allows every tool, as without a profile.
@@ -37,6 +41,12 @@ pub struct ToolPolicy {
     /// Empty when the bridge is off, so every allowed tool is listed.
     #[serde(default)]
     deferred: BTreeSet<String>,
+    /// Whether `tools.tool_search` is enabled (`enabled != off/false`).
+    #[serde(default = "default_bridge_enabled")]
+    bridge_enabled: bool,
+    /// `tools.tool_search.defer_mcp: true` defers every MCP tool behind `tool_search`.
+    #[serde(default)]
+    defer_mcp: bool,
     /// How the bridge searches and lists the deferred tools.
     #[serde(default)]
     search: SearchSettings,
@@ -122,6 +132,8 @@ impl ToolPolicy {
         Self {
             allowed: None,
             deferred: BTreeSet::new(),
+            bridge_enabled: false,
+            defer_mcp: false,
             search: SearchSettings::default(),
             denied: BTreeSet::new(),
         }
@@ -183,9 +195,17 @@ impl ToolPolicy {
                 allowed.remove(tool);
             }
         }
+        let bridge_enabled = tool_search_enabled(config);
+        let defer_mcp = bridge_enabled && tool_search_defer_mcp(config);
         Self {
             allowed: Some(allowed),
-            deferred: deferred_tools(config),
+            deferred: if bridge_enabled {
+                deferred_tools(config)
+            } else {
+                BTreeSet::new()
+            },
+            bridge_enabled,
+            defer_mcp,
             search: SearchSettings::from_config(config),
             denied: BTreeSet::new(),
         }
@@ -193,7 +213,20 @@ impl ToolPolicy {
 
     /// Whether the tool is reached through the tool-search bridge rather than listed directly.
     pub fn is_deferred(&self, tool: &str) -> bool {
-        self.deferred.contains(tool)
+        self.bridge_enabled && self.deferred.contains(tool)
+    }
+
+    /// Whether an MCP tool is deferred behind `tool_search`.
+    /// Triggered by `mcp_servers.<name>.defer: true`, `tools.tool_search.defer_mcp: true`,
+    /// or `tools.tool_search.defer` containing `"mcp"`, `"mcp-<server>"`, or the tool's exposed name.
+    pub fn is_mcp_deferred(&self, server: &str, exposed: &str, server_defer: bool) -> bool {
+        if !self.bridge_enabled {
+            return false;
+        }
+        if server_defer || self.defer_mcp || self.deferred.contains("mcp") {
+            return true;
+        }
+        self.deferred.contains(exposed) || self.deferred.contains(&format!("mcp-{server}"))
     }
 
     pub fn search_settings(&self) -> SearchSettings {
@@ -204,6 +237,8 @@ impl ToolPolicy {
     pub(crate) fn without_deferral(&self) -> Self {
         Self {
             deferred: BTreeSet::new(),
+            bridge_enabled: false,
+            defer_mcp: false,
             ..self.clone()
         }
     }
@@ -232,13 +267,11 @@ impl ToolPolicy {
     }
 }
 
-/// The tools behind the bridge: `tools.tool_search.defer` (default: the reference's curated list;
-/// an explicit list, even an empty one, replaces it), none when `tools.tool_search.enabled` is off.
-fn deferred_tools(config: &serde_yaml::Value) -> BTreeSet<String> {
+fn tool_search_enabled(config: &serde_yaml::Value) -> bool {
     let section = config
         .get("tools")
         .and_then(|tools| tools.get("tool_search"));
-    let enabled = match section {
+    match section {
         Some(serde_yaml::Value::Bool(flag)) => *flag,
         Some(serde_yaml::Value::Mapping(_)) => {
             let raw = section.and_then(|s| s.get("enabled"));
@@ -253,10 +286,35 @@ fn deferred_tools(config: &serde_yaml::Value) -> BTreeSet<String> {
             !matches!(text.to_lowercase().as_str(), "false" | "0" | "no" | "off")
         }
         _ => true,
-    };
-    if !enabled {
+    }
+}
+
+fn tool_search_defer_mcp(config: &serde_yaml::Value) -> bool {
+    let raw = config
+        .get("tools")
+        .and_then(|tools| tools.get("tool_search"))
+        .and_then(|section| section.get("defer_mcp"));
+    match raw {
+        Some(serde_yaml::Value::Bool(flag)) => *flag,
+        Some(serde_yaml::Value::String(text)) => {
+            matches!(
+                text.trim().to_lowercase().as_str(),
+                "true" | "1" | "yes" | "on" | "always"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// The tools behind the bridge: `tools.tool_search.defer` (default: the reference's curated list;
+/// an explicit list, even an empty one, replaces it), none when `tools.tool_search.enabled` is off.
+fn deferred_tools(config: &serde_yaml::Value) -> BTreeSet<String> {
+    if !tool_search_enabled(config) {
         return BTreeSet::new();
     }
+    let section = config
+        .get("tools")
+        .and_then(|tools| tools.get("tool_search"));
     match section.and_then(|section| section.get("defer")) {
         Some(serde_yaml::Value::Sequence(names)) => names
             .iter()

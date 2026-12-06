@@ -727,6 +727,237 @@ fn apply_ephemeral_prompt(base: &str, ephemeral: Option<&str>) -> String {
     }
 }
 
+/// Execute a bounded `sampling/createMessage` request from an opt-in MCP server using the
+/// active turn's model route (with zero tools to prevent recursive tool execution).
+async fn handle_mcp_sampling(params: Value, route: &ModelRoute) -> Result<Value, String> {
+    let mut messages = Vec::new();
+    if let Some(system) = params
+        .get("systemPrompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        messages.push(json!({"role": "system", "content": system}));
+    }
+    let Some(raw_messages) = params.get("messages").and_then(Value::as_array) else {
+        return Err("sampling/createMessage requires a 'messages' array".into());
+    };
+    if raw_messages.is_empty() {
+        return Err("sampling/createMessage requires at least one message".into());
+    }
+    for msg in raw_messages.iter().take(32) {
+        let role = match msg.get("role").and_then(Value::as_str) {
+            Some("user") => "user",
+            Some("assistant") => "assistant",
+            _ => continue,
+        };
+        let text = match msg.get("content") {
+            Some(Value::String(s)) => s.clone(),
+            Some(Value::Object(obj)) if obj.get("type").and_then(Value::as_str) == Some("text") => {
+                obj.get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            }
+            Some(Value::Array(items)) => items
+                .iter()
+                .filter_map(|item| {
+                    (item.get("type").and_then(Value::as_str) == Some("text"))
+                        .then(|| item.get("text").and_then(Value::as_str))
+                        .flatten()
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => String::new(),
+        };
+        messages.push(json!({"role": role, "content": text}));
+    }
+    if messages.iter().all(|m| m["role"] == "system") {
+        return Err("sampling/createMessage had no valid user/assistant messages".into());
+    }
+    let max_tokens = params
+        .get("maxTokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(1024)
+        .clamp(1, crate::mcp::MAX_SAMPLING_TOKENS);
+    let mut request = json!({
+        "model": route.model,
+        "messages": messages,
+        "max_tokens": max_tokens,
+        "stream": true,
+    });
+    if let Some(temp) = params
+        .get("temperature")
+        .and_then(Value::as_f64)
+        .filter(|t| t.is_finite())
+    {
+        request["temperature"] = json!(temp.clamp(0.0, 2.0));
+    }
+    if let Some(stops) = params.get("stopSequences").and_then(Value::as_array) {
+        let stop_list: Vec<&str> = stops.iter().filter_map(Value::as_str).take(4).collect();
+        if !stop_list.is_empty() {
+            request["stop"] = json!(stop_list);
+        }
+    }
+    let completion = route
+        .provider
+        .complete_plain(&request, |_| {})
+        .await
+        .map_err(|e| format!("sampling provider call failed: {e:?}"))?;
+    let text = crate::redact::redact_derived_text(&completion.content);
+    Ok(json!({
+        "role": "assistant",
+        "content": {
+            "type": "text",
+            "text": text,
+        },
+        "model": route.model,
+        "stopReason": "endTurn",
+    }))
+}
+
+/// Translate an MCP `elicitation/create` request into an interactive `Clarify` prompt and coerce
+/// user answers back to the requested JSON schema. Returns `{"action": "decline"}` when running
+/// non-interactively.
+async fn handle_mcp_elicitation(
+    tool_name: &str,
+    params: Value,
+    options: &TurnOptions<'_>,
+    approve: &mut tools::Approver<'_>,
+) -> Result<Value, String> {
+    if options.approval_timeout_secs.is_none() {
+        return Ok(json!({"action": "decline"}));
+    }
+    let message = params
+        .get("message")
+        .and_then(Value::as_str)
+        .map(crate::redact::redact_derived_text)
+        .unwrap_or_else(|| format!("MCP tool '{tool_name}' is requesting input."));
+    let props = params
+        .get("requestedSchema")
+        .and_then(|s| s.get("properties"))
+        .and_then(Value::as_object);
+
+    let mut field_specs: Vec<(String, String)> = Vec::new();
+    let mut raw_questions: Vec<Value> = Vec::new();
+    if let Some(props) = props {
+        for (field, schema) in props.iter().take(5) {
+            let field_type = schema
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("string")
+                .to_owned();
+            let title = schema
+                .get("title")
+                .or_else(|| schema.get("description"))
+                .and_then(Value::as_str)
+                .map(crate::redact::redact_derived_text)
+                .unwrap_or_else(|| field.clone());
+            let prompt_text = if raw_questions.is_empty() {
+                format!("{message} — {title} ({field})")
+            } else {
+                format!("{title} ({field})")
+            };
+            let mut q = json!({"question": prompt_text});
+            if field_type == "boolean" {
+                q["choices"] = json!(["yes", "no"]);
+            } else if let Some(enums) = schema.get("enum").and_then(Value::as_array) {
+                let choices: Vec<String> = enums
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .take(4)
+                    .collect();
+                if choices.len() >= 2 {
+                    q["choices"] = json!(choices);
+                }
+            }
+            field_specs.push((field.clone(), field_type));
+            raw_questions.push(q);
+        }
+    }
+    let confirm_only = field_specs.is_empty();
+    if confirm_only {
+        raw_questions.push(json!({
+            "question": message,
+            "choices": ["Accept", "Decline"],
+        }));
+    }
+    let questions = crate::clarify::normalize(&json!({"questions": raw_questions}))
+        .map_err(|e| format!("invalid elicitation schema: {e}"))?;
+    let request = ApprovalRequest {
+        target: tool_name.to_owned(),
+        content: crate::clarify::request_payload(&questions),
+        action: ApprovalAction::Clarify,
+        timeout_secs: options.clarify_timeout_secs,
+        argv: None,
+    };
+    match approve(request).await {
+        ApprovalDecision::Denied => Ok(json!({"action": "decline"})),
+        ApprovalDecision::TimedOut | ApprovalDecision::Unavailable => {
+            Ok(json!({"action": "cancel"}))
+        }
+        ApprovalDecision::Approved => Ok(json!({"action": "accept", "content": {}})),
+        ApprovalDecision::Answered(text) => {
+            let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if matches!(
+                parsed.get("outcome").and_then(Value::as_str),
+                Some("cancelled" | "timed_out")
+            ) {
+                return Ok(json!({"action": "cancel"}));
+            }
+            let answers = parsed
+                .get("answers")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if confirm_only {
+                let first = answers
+                    .values()
+                    .next()
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_ascii_lowercase();
+                if first.starts_with("decline") || first == "no" || first == "n" {
+                    return Ok(json!({"action": "decline"}));
+                }
+                return Ok(json!({"action": "accept", "content": {}}));
+            }
+            let mut content = serde_json::Map::new();
+            for (index, (field, field_type)) in field_specs.into_iter().enumerate() {
+                let qid = format!("q{}", index + 1);
+                let raw = answers
+                    .get(&qid)
+                    .and_then(Value::as_str)
+                    .map(crate::clarify::strip_recommended)
+                    .unwrap_or_default();
+                if raw.is_empty() {
+                    continue;
+                }
+                let coerced = match field_type.as_str() {
+                    "boolean" => {
+                        let lower = raw.to_ascii_lowercase();
+                        json!(matches!(lower.as_str(), "yes" | "y" | "true" | "1"))
+                    }
+                    "integer" => raw
+                        .parse::<i64>()
+                        .map(|n| json!(n))
+                        .unwrap_or_else(|_| json!(raw)),
+                    "number" => raw
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|n| n.is_finite())
+                        .map(|n| json!(n))
+                        .unwrap_or_else(|| json!(raw)),
+                    _ => json!(raw),
+                };
+                content.insert(field, coerced);
+            }
+            Ok(json!({"action": "accept", "content": content}))
+        }
+    }
+}
+
 pub enum TurnEvent<'a> {
     Text(&'a str),
     /// Incremental model reasoning / thinking delta (ephemeral live preview, not stored in reply).
@@ -1004,9 +1235,7 @@ where
     let mut env = ToolEnv::from_options(&options);
     env.skill_desc_limit = history.skills.desc_limit();
     let mut tools = tools::offered_schemas(&env);
-    if let Some(mcp) = options.mcp {
-        tools.extend(mcp.schemas());
-    }
+    tools.extend(tools::offered_mcp_schemas(&env));
     tools::sort_by_name(&mut tools);
     tools::append_bridge(&env, &mut tools);
     let mut memory_turn = MemoryTurn::default();
@@ -1350,9 +1579,7 @@ where
             });
             let started = std::time::Instant::now();
             let mcp_tool = match options.mcp {
-                Some(mcp) if name.starts_with("mcp__") && !through_bridge => {
-                    mcp.owns(&name).then_some(())
-                }
+                Some(mcp) if name.starts_with("mcp__") => mcp.owns(&name).then_some(()),
                 _ => None,
             };
             let running = async {
@@ -1360,7 +1587,134 @@ where
                     answer
                 } else if mcp_tool.is_some() {
                     match options.mcp {
-                        Some(mcp) => mcp.call_with_id(&name, &arguments, &call.id).await,
+                        Some(mcp) => {
+                            let mut blocked: Option<Value> = None;
+                            if let Some((server, read_only, mode)) = mcp.tool_meta(&name) {
+                                let needs_approval =
+                                    matches!(mode, crate::mcp::McpApprovalMode::Ask)
+                                        || (matches!(mode, crate::mcp::McpApprovalMode::Writes)
+                                            && !read_only);
+                                if needs_approval {
+                                    let preview = crate::redact::redact_derived_text(&arguments);
+                                    let req = ApprovalRequest {
+                                        target: name.clone(),
+                                        content: preview,
+                                        action: ApprovalAction::McpCall,
+                                        timeout_secs: options.approval_timeout_secs.unwrap_or(300),
+                                        argv: None,
+                                    };
+                                    let verdict = options
+                                        .approval_policy
+                                        .map_or(crate::approval_policy::Verdict::Ask, |p| {
+                                            p.decide(&req)
+                                        });
+                                    match verdict {
+                                        crate::approval_policy::Verdict::Allow => {}
+                                        crate::approval_policy::Verdict::Deny => {
+                                            blocked = Some(json!({
+                                                "error": format!(
+                                                    "MCP tool '{name}' on server '{server}' was denied by approval policy."
+                                                )
+                                            }));
+                                        }
+                                        crate::approval_policy::Verdict::Ask => {
+                                            if options.approval_timeout_secs.is_none() {
+                                                blocked = Some(json!({
+                                                    "error": format!(
+                                                        "MCP tool '{name}' on server '{server}' requires interactive approval, which is unavailable in this mode."
+                                                    )
+                                                }));
+                                            } else {
+                                                match (approve_dyn)(req).await {
+                                                    ApprovalDecision::Approved => {}
+                                                    ApprovalDecision::TimedOut => {
+                                                        blocked = Some(json!({
+                                                            "error": format!(
+                                                                "Approval timed out for MCP tool '{name}' on server '{server}'."
+                                                            )
+                                                        }));
+                                                    }
+                                                    ApprovalDecision::Unavailable => {
+                                                        blocked = Some(json!({
+                                                            "error": format!(
+                                                                "Approval is unavailable for MCP tool '{name}' on server '{server}'."
+                                                            )
+                                                        }));
+                                                    }
+                                                    ApprovalDecision::Denied
+                                                    | ApprovalDecision::Answered(_) => {
+                                                        blocked = Some(json!({
+                                                            "error": format!(
+                                                                "User denied execution of MCP tool '{name}' on server '{server}'."
+                                                            )
+                                                        }));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Some(error) = blocked {
+                                error
+                            } else {
+                                let (out_tx, mut out_rx) =
+                                    tokio::sync::mpsc::unbounded_channel::<String>();
+                                let (sampling_tx, mut sampling_rx) =
+                                    tokio::sync::mpsc::unbounded_channel::<(
+                                        Value,
+                                        tokio::sync::oneshot::Sender<Result<Value, String>>,
+                                    )>();
+                                let (elicit_tx, mut elicit_rx) =
+                                    tokio::sync::mpsc::unbounded_channel::<(
+                                        Value,
+                                        tokio::sync::oneshot::Sender<Result<Value, String>>,
+                                    )>();
+                                let callbacks = crate::mcp::McpCallCallbacks::new(
+                                    Some(out_tx),
+                                    Some(sampling_tx),
+                                    Some(elicit_tx),
+                                );
+                                let mut call_fut = std::pin::pin!(mcp
+                                    .call_with_callbacks(&name, &arguments, &call.id, callbacks,));
+                                let out = loop {
+                                    tokio::select! {
+                                        biased;
+                                        Some(chunk) = out_rx.recv() => {
+                                            if !chunk.is_empty() {
+                                                on_event(TurnEvent::ToolOutput {
+                                                    name: &name,
+                                                    text: &chunk,
+                                                });
+                                            }
+                                        }
+                                        Some((params, reply_tx)) = sampling_rx.recv() => {
+                                            let res = handle_mcp_sampling(params, route).await;
+                                            let _ = reply_tx.send(res);
+                                        }
+                                        Some((params, reply_tx)) = elicit_rx.recv() => {
+                                            let res = handle_mcp_elicitation(
+                                                &name,
+                                                params,
+                                                &options,
+                                                &mut approve_dyn,
+                                            ).await;
+                                            let _ = reply_tx.send(res);
+                                        }
+                                        res = &mut call_fut => break res,
+                                    }
+                                };
+                                while let Ok(chunk) = out_rx.try_recv() {
+                                    if !chunk.is_empty() {
+                                        on_event(TurnEvent::ToolOutput {
+                                            name: &name,
+                                            text: &chunk,
+                                        });
+                                    }
+                                }
+                                out
+                            }
+                        }
                         None => json!({"error": format!("Unknown tool: {name}")}),
                     }
                 } else if let Some(tool) = if through_bridge {

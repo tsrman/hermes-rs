@@ -87,6 +87,7 @@ impl HermesAppView {
                 ApprovalAction::RunCommand => "Run command",
                 ApprovalAction::RunCode => "Run Python code",
                 ApprovalAction::ManageSkills => "Modify skills",
+                ApprovalAction::McpCall => "Run MCP tool",
                 ApprovalAction::Clarify => "Clarify question",
             };
             let always_hint = match pending.request.action {
@@ -95,6 +96,7 @@ impl HermesAppView {
                 }
                 ApprovalAction::RunCode => "Always saves approvals.code: off in config.yaml",
                 ApprovalAction::ManageSkills => "Always saves approvals.skills: off in config.yaml",
+                ApprovalAction::McpCall => "Allows this MCP tool for the current session",
                 _ => "Always saves approvals.edits: off in config.yaml",
             };
             let title = format!(
