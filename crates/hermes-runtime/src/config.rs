@@ -230,6 +230,7 @@ pub struct ChatSettings {
     pub vision: crate::vision_tool::VisionSettings,
     pub image_gen: crate::image_gen::ImageGenSettings,
     pub tts: crate::tts_tool::TtsSettings,
+    pub stt: crate::stt::SttSettings,
     pub x_search: crate::x_search::XSearchSettings,
     pub tools: ToolPolicy,
     /// `agent.image_input_mode: "text"` — keep tool-returned images as text metadata instead of
@@ -806,6 +807,7 @@ impl Default for ChatSettings {
             vision: crate::vision_tool::VisionSettings::default(),
             image_gen: crate::image_gen::ImageGenSettings::default(),
             tts: crate::tts_tool::TtsSettings::default(),
+            stt: crate::stt::SttSettings::default(),
             x_search: crate::x_search::XSearchSettings::default(),
             tools: ToolPolicy::allow_all(),
             image_input_mode_text: false,
@@ -1334,6 +1336,7 @@ pub fn load_chat_settings(home: Option<&Path>) -> Result<ChatSettings, String> {
         settings.web.allow_private_urls,
     );
     settings.tts = crate::tts_tool::TtsSettings::from_config(&config, &secrets);
+    settings.stt = crate::stt::SttSettings::from_config(&config, &secrets);
     settings.x_search =
         crate::x_search::XSearchSettings::from_config(&config, &secrets, Some(home));
     settings.tools = ToolPolicy::from_config(&config);
@@ -1775,7 +1778,7 @@ fn parse_mcp_approval(
 /// Replace `${NAME}` and `${env:NAME}` from the profile `.env` or the process environment.
 /// Unknown names, other secret sources (`${vault:X}`) and an empty name stay as written, so a
 /// missing secret is visible in the failure.
-fn expand_env(text: &str, secrets: &HashMap<String, String>) -> String {
+pub(crate) fn expand_env(text: &str, secrets: &HashMap<String, String>) -> String {
     let mut out = String::new();
     let mut rest = text;
     while let Some(start) = rest.find("${") {

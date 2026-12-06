@@ -56,6 +56,7 @@ mod skills;
 pub mod skills_sync;
 pub mod stall_guards;
 pub mod storage;
+pub mod stt;
 mod syntax_lint;
 pub mod system_prompt;
 pub mod telegram;

@@ -730,6 +730,7 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
     let settings = load_chat_settings(home)?;
     let api: ApiServerSettings = settings.api_server.clone();
     let tg = settings.telegram.clone();
+    let stt = settings.stt.clone();
     let only = args
         .only
         .as_deref()
@@ -816,6 +817,7 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
             home.map(Path::to_path_buf),
             root,
             tg,
+            stt,
             Arc::clone(&mcp_pool),
             shutdown,
         )
@@ -854,9 +856,15 @@ pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
         let tg_pool = Arc::clone(&mcp_pool);
         let tg_shutdown = Arc::clone(&shutdown);
         Some(tokio::spawn(async move {
-            if let Err(err) =
-                crate::gateway_telegram::serve_telegram(tg_home, tg_root, tg, tg_pool, tg_shutdown)
-                    .await
+            if let Err(err) = crate::gateway_telegram::serve_telegram(
+                tg_home,
+                tg_root,
+                tg,
+                stt,
+                tg_pool,
+                tg_shutdown,
+            )
+            .await
             {
                 eprintln!("Telegram gateway stopped with error: {err}");
             }

@@ -174,6 +174,30 @@ pub struct TgDocument {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct TgVoice {
+    pub file_id: String,
+    #[serde(default)]
+    pub duration: u32,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct TgAudio {
+    pub file_id: String,
+    #[serde(default)]
+    pub duration: u32,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub mime_type: Option<String>,
+    #[serde(default)]
+    pub file_size: Option<u64>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 pub struct TgMessage {
     pub message_id: i64,
     #[serde(default)]
@@ -189,6 +213,10 @@ pub struct TgMessage {
     pub photo: Vec<TgPhotoSize>,
     #[serde(default)]
     pub document: Option<TgDocument>,
+    #[serde(default)]
+    pub voice: Option<TgVoice>,
+    #[serde(default)]
+    pub audio: Option<TgAudio>,
     #[serde(default)]
     pub reply_to_message: Option<Box<TgMessage>>,
 }
