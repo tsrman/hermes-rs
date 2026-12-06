@@ -141,16 +141,20 @@ pub fn random_hex(bytes: usize) -> Result<String, String> {
     Ok(raw.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
-/// Delivery is local-only in this version: `local` (or nothing) is stored, anything else is refused.
-fn local_only(value: &str, flag: &str) -> Result<Option<String>, String> {
+/// Delivery supports `local`, `telegram`, and `telegram:<chat_id>[:<thread_id>]`.
+fn validate_delivery_target(value: &str, flag: &str) -> Result<Option<String>, String> {
     let text = py_strip(value);
     match text {
         "" => Ok(None),
         "local" => Ok(Some("local".to_owned())),
-        other => Err(format!(
-            "{flag} {} is not supported: this version delivers results to local output only (use 'local')",
-            py_repr(other)
-        )),
+        other => match crate::telegram::parse_telegram_delivery_spec(other) {
+            Ok(None) => Ok(Some("telegram".to_owned())),
+            Ok(Some(target)) => Ok(Some(format!("telegram:{}", target.display()))),
+            Err(_) => Err(format!(
+                "{flag} {} is not supported: use 'local', 'telegram', or 'telegram:<chat_id>[:<thread_id>]'",
+                py_repr(other)
+            )),
+        },
     }
 }
 
@@ -345,11 +349,11 @@ pub fn add_job_with_id(
         }
     }
     let deliver = match params.deliver.as_deref() {
-        Some(value) => local_only(value, "--deliver")?,
+        Some(value) => validate_delivery_target(value, "--deliver")?,
         None => None,
     };
     let failure_deliver = match params.failure_deliver.as_deref() {
-        Some(value) => local_only(value, "--failure-deliver")?,
+        Some(value) => validate_delivery_target(value, "--failure-deliver")?,
         None => None,
     };
     let model = params
@@ -569,12 +573,15 @@ pub fn edit_job(
             updates.insert("name".into(), json!(name));
         }
         if let Some(deliver) = &params.deliver {
-            updates.insert("deliver".into(), json!(local_only(deliver, "--deliver")?));
+            updates.insert(
+                "deliver".into(),
+                json!(validate_delivery_target(deliver, "--deliver")?),
+            );
         }
         if let Some(failure) = &params.failure_deliver {
             updates.insert(
                 "failure_deliver".into(),
-                json!(local_only(failure, "--failure-deliver")?),
+                json!(validate_delivery_target(failure, "--failure-deliver")?),
             );
         }
         if let Some(catch_up) = params.catch_up {

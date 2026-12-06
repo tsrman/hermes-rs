@@ -235,8 +235,10 @@ pub struct ChatSettings {
     /// `agent.image_input_mode: "text"` — keep tool-returned images as text metadata instead of
     /// attaching raw multimodal image blocks to the conversation (model uses `vision_analyze`).
     pub image_input_mode_text: bool,
-    /// `platforms.api_server` HTTP Runs API settings for `hsr gateway run`.
+    /// `platforms.api_server` HTTP Runs/OpenAI API settings for `hsr gateway run`.
     pub api_server: ApiServerSettings,
+    /// `platforms.telegram` Telegram Bot gateway & cron delivery settings.
+    pub telegram: TelegramSettings,
     pub vertex: crate::providers::vertex::VertexSettings,
     pub bedrock: crate::providers::bedrock::BedrockSettings,
     openai_api_key: Option<String>,
@@ -256,6 +258,8 @@ pub struct ApiServerSettings {
     pub host: String,
     pub port: u16,
     pub key: Option<String>,
+    /// Model name advertised on `GET /v1/models` and default OpenAI response `model` field.
+    pub model_name: String,
     /// Allowed browser `Origin` headers (empty = reject all cross-origin requests).
     pub cors_origins: Vec<String>,
     /// Additional allowed HTTP `Host` header hostnames/IPs (e.g. LAN DNS names behind a proxy).
@@ -270,6 +274,7 @@ impl Default for ApiServerSettings {
             host: "127.0.0.1".to_owned(),
             port: 8642,
             key: None,
+            model_name: "hermes-agent".to_owned(),
             cors_origins: Vec::new(),
             allowed_hosts: Vec::new(),
         }
@@ -337,9 +342,26 @@ impl ApiServerSettings {
                     .filter(|s| !s.trim().is_empty())
                     .cloned()
             });
+        let model_name = str_opt("model_name")
+            .or_else(|| {
+                std::env::var("API_SERVER_MODEL_NAME")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                secrets
+                    .get("API_SERVER_MODEL_NAME")
+                    .filter(|s| !s.trim().is_empty())
+                    .cloned()
+            })
+            .unwrap_or_else(|| "hermes-agent".to_owned());
         let enabled_val = section.get("enabled").filter(|v| !v.is_null());
         let enabled_explicit = enabled_val.map(|v| truthy(v, false));
-        let enabled = enabled_explicit.unwrap_or(false);
+        let enabled_env = std::env::var("API_SERVER_ENABLED")
+            .ok()
+            .or_else(|| secrets.get("API_SERVER_ENABLED").cloned())
+            .map(|v| truthy(&serde_yaml::Value::String(v), false));
+        let enabled = enabled_explicit.or(enabled_env).unwrap_or(false);
         let mut cors_origins = Vec::new();
         let raw_origins = extra
             .get("cors_origins")
@@ -424,9 +446,253 @@ impl ApiServerSettings {
             host,
             port,
             key,
+            model_name,
             cors_origins,
             allowed_hosts,
         }
+    }
+}
+
+/// `platforms.telegram`: Telegram Bot gateway & cron delivery settings.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TelegramSettings {
+    pub enabled: bool,
+    /// `Some(false)` when `platforms.telegram.enabled` was explicitly disabled in `config.yaml`.
+    pub enabled_explicit: Option<bool>,
+    pub bot_token: Option<String>,
+    /// Numeric Telegram user IDs allowed to interact with the bot (empty = fail-closed unless `allow_all_users`).
+    pub allowed_users: Vec<i64>,
+    /// Numeric Telegram user IDs permitted to run admin slash commands (`/model`, `/sethome`).
+    /// Empty means all `allowed_users` are treated as admins.
+    pub admin_users: Vec<i64>,
+    /// Explicit opt-in to allow any Telegram user when `allowed_users` is empty (default `false`).
+    pub allow_all_users: bool,
+    /// Default target chat (or `chat_id:thread_id`) for cron delivery (`TELEGRAM_HOME_CHANNEL`).
+    pub home_channel: Option<String>,
+    /// In group/supergroup chats, require `@bot_username` mention or direct reply (default `true`).
+    pub require_mention: bool,
+    /// Group chat IDs where the bot replies without requiring an explicit mention.
+    pub free_response_channels: Vec<i64>,
+    /// Telegram Bot API base URL (defaults to `https://api.telegram.org`).
+    pub api_base_url: String,
+    /// Long-polling timeout for `getUpdates` in seconds (default `30`, clamped `1..=60`).
+    pub poll_timeout_secs: u64,
+    /// Stream partial output via throttled `editMessageText` calls (default `true`).
+    pub stream_edits: bool,
+}
+
+impl Default for TelegramSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            enabled_explicit: None,
+            bot_token: None,
+            allowed_users: Vec::new(),
+            admin_users: Vec::new(),
+            allow_all_users: false,
+            home_channel: None,
+            require_mention: true,
+            free_response_channels: Vec::new(),
+            api_base_url: "https://api.telegram.org".to_owned(),
+            poll_timeout_secs: 30,
+            stream_edits: true,
+        }
+    }
+}
+
+impl TelegramSettings {
+    pub fn from_config(config: &serde_yaml::Value, secrets: &HashMap<String, String>) -> Self {
+        let section = config
+            .get("platforms")
+            .and_then(|p| p.get("telegram"))
+            .unwrap_or(&serde_yaml::Value::Null);
+        let extra = section.get("extra").unwrap_or(&serde_yaml::Value::Null);
+
+        let str_opt = |key: &str| {
+            extra
+                .get(key)
+                .or_else(|| section.get(key))
+                .and_then(serde_yaml::Value::as_str)
+                .map(|s| expand_env(s, secrets))
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        };
+        let env_opt = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| secrets.get(name).filter(|s| !s.trim().is_empty()).cloned())
+        };
+        let parse_i64_list = |keys: &[&str], env_names: &[&str]| -> Vec<i64> {
+            let mut out = Vec::new();
+            for key in keys {
+                let raw = extra.get(*key).or_else(|| section.get(*key));
+                match raw {
+                    Some(serde_yaml::Value::Sequence(items)) => {
+                        for item in items {
+                            if let Some(n) = item.as_i64() {
+                                out.push(n);
+                            } else if let Some(s) = item.as_str() {
+                                for part in expand_env(s, secrets).split(',') {
+                                    if let Ok(n) = part.trim().parse::<i64>() {
+                                        out.push(n);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(serde_yaml::Value::Number(n)) => {
+                        if let Some(id) = n.as_i64() {
+                            out.push(id);
+                        }
+                    }
+                    Some(serde_yaml::Value::String(s)) => {
+                        for part in expand_env(s, secrets).split(',') {
+                            if let Ok(n) = part.trim().parse::<i64>() {
+                                out.push(n);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if !out.is_empty() {
+                    break;
+                }
+            }
+            if out.is_empty() {
+                for env_name in env_names {
+                    if let Some(val) = env_opt(env_name) {
+                        for part in val.split(',') {
+                            if let Ok(n) = part.trim().parse::<i64>() {
+                                out.push(n);
+                            }
+                        }
+                    }
+                    if !out.is_empty() {
+                        break;
+                    }
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+            out
+        };
+
+        let bot_token = str_opt("bot_token")
+            .or_else(|| str_opt("token"))
+            .or_else(|| env_opt("TELEGRAM_BOT_TOKEN"));
+
+        let enabled_val = section.get("enabled").filter(|v| !v.is_null());
+        let enabled_explicit = enabled_val.map(|v| truthy(v, false));
+        let enabled_env =
+            env_opt("TELEGRAM_ENABLED").map(|v| truthy(&serde_yaml::Value::String(v), false));
+        let enabled = enabled_explicit
+            .or(enabled_env)
+            .unwrap_or_else(|| bot_token.is_some());
+
+        let allowed_users = parse_i64_list(
+            &["allowed_users", "allow_from"],
+            &["TELEGRAM_ALLOWED_USERS"],
+        );
+        let admin_users = parse_i64_list(
+            &["allow_admin_from", "admin_users"],
+            &["TELEGRAM_ADMIN_USERS", "TELEGRAM_ALLOW_ADMIN_FROM"],
+        );
+        let allow_all_users = extra
+            .get("allow_all_users")
+            .or_else(|| section.get("allow_all_users"))
+            .filter(|v| !v.is_null())
+            .map(|v| truthy(v, false))
+            .or_else(|| {
+                env_opt("TELEGRAM_ALLOW_ALL_USERS")
+                    .map(|v| truthy(&serde_yaml::Value::String(v), false))
+            })
+            .unwrap_or(false);
+
+        let home_channel = extra
+            .get("home_channel")
+            .or_else(|| section.get("home_channel"))
+            .and_then(|v| {
+                v.as_str()
+                    .map(|s| expand_env(s, secrets).trim().to_owned())
+                    .or_else(|| v.as_i64().map(|n| n.to_string()))
+            })
+            .filter(|s| !s.is_empty())
+            .or_else(|| env_opt("TELEGRAM_HOME_CHANNEL"));
+
+        let require_mention = extra
+            .get("require_mention")
+            .or_else(|| section.get("require_mention"))
+            .filter(|v| !v.is_null())
+            .map(|v| truthy(v, true))
+            .or_else(|| {
+                env_opt("TELEGRAM_REQUIRE_MENTION")
+                    .map(|v| truthy(&serde_yaml::Value::String(v), true))
+            })
+            .unwrap_or(true);
+
+        let free_response_channels = parse_i64_list(
+            &["free_response_channels", "free_response_chats"],
+            &[
+                "TELEGRAM_FREE_RESPONSE_CHANNELS",
+                "TELEGRAM_FREE_RESPONSE_CHATS",
+            ],
+        );
+
+        let api_base_url = str_opt("api_base_url")
+            .or_else(|| env_opt("TELEGRAM_API_BASE_URL"))
+            .unwrap_or_else(|| "https://api.telegram.org".to_owned())
+            .trim_end_matches('/')
+            .to_owned();
+
+        let poll_timeout_secs = extra
+            .get("poll_timeout")
+            .or_else(|| section.get("poll_timeout"))
+            .and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+            })
+            .unwrap_or(30)
+            .clamp(1, 60);
+
+        let stream_edits = extra
+            .get("stream_edits")
+            .or_else(|| section.get("stream_edits"))
+            .filter(|v| !v.is_null())
+            .map(|v| truthy(v, true))
+            .unwrap_or(true);
+
+        Self {
+            enabled,
+            enabled_explicit,
+            bot_token,
+            allowed_users,
+            admin_users,
+            allow_all_users,
+            home_channel,
+            require_mention,
+            free_response_channels,
+            api_base_url,
+            poll_timeout_secs,
+            stream_edits,
+        }
+    }
+
+    pub fn is_user_allowed(&self, user_id: i64) -> bool {
+        if self.allowed_users.is_empty() {
+            return self.allow_all_users;
+        }
+        self.allowed_users.contains(&user_id)
+    }
+
+    pub fn is_user_admin(&self, user_id: i64) -> bool {
+        if !self.is_user_allowed(user_id) {
+            return false;
+        }
+        if self.admin_users.is_empty() {
+            return true;
+        }
+        self.admin_users.contains(&user_id)
     }
 }
 
@@ -544,6 +810,7 @@ impl Default for ChatSettings {
             tools: ToolPolicy::allow_all(),
             image_input_mode_text: false,
             api_server: ApiServerSettings::default(),
+            telegram: TelegramSettings::default(),
             vertex: crate::providers::vertex::VertexSettings::default(),
             bedrock: crate::providers::bedrock::BedrockSettings::default(),
             openai_api_key: None,
@@ -1076,6 +1343,7 @@ pub fn load_chat_settings(home: Option<&Path>) -> Result<ChatSettings, String> {
         .and_then(serde_yaml::Value::as_str)
         .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("text"));
     settings.api_server = ApiServerSettings::from_config(&config, &secrets);
+    settings.telegram = TelegramSettings::from_config(&config, &secrets);
     settings.clarify_timeout_secs = clarify_timeout(&config);
     settings.prompt.memory_tool = settings.tools.allows("memory");
     settings.terminal_env = crate::terminal::TerminalSettings::from_config(&config);

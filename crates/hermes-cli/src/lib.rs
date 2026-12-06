@@ -9,6 +9,8 @@ mod browser;
 mod chat;
 mod cron;
 mod gateway;
+mod gateway_openai;
+mod gateway_telegram;
 mod owner;
 #[cfg(target_os = "linux")]
 mod profile;

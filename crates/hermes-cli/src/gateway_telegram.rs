@@ -1,0 +1,1527 @@
+//! Telegram Bot API long-polling gateway adapter for `hsr gateway run`.
+//!
+//! Features:
+//! - Fail-closed user allowlist (`TELEGRAM_ALLOWED_USERS`) + admin split (`allow_admin_from`)
+//! - Group/supergroup mention gating (`require_mention`) & `free_response_channels`
+//! - Per-chat and per-forum-topic persistent sessions (`state.db`) with per-chat serialization
+//! - Slash commands: `/start`, `/help`, `/whoami`, `/new`, `/reset`, `/stop`, `/status`,
+//!   `/model [name|reset]`, `/compress [focus]`, `/sethome`
+//! - Throttled live streaming edits (`editMessageText`) + `typing` chat action heartbeat
+//! - Inline keyboard callbacks for `clarify` and interactive tool `approval`
+//! - Inbound photo & document downloads saved under `<profile>/cache/telegram_media/`
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+
+use hermes_runtime::config::TelegramSettings;
+use hermes_runtime::mcp::McpPool;
+use hermes_runtime::telegram::{
+    markdown_to_telegram_html, resolve_home_channel, save_home_channel, truncate_chars,
+    TelegramClient, TelegramTarget, TgCallbackQuery, TgInlineKeyboardButton, TgMessage, TgUpdate,
+    TELEGRAM_MAX_DOWNLOAD_BYTES,
+};
+use hermes_runtime::turn::{
+    ApprovalAction, ApprovalDecision, ApprovalRequest, CompactionGuard, TurnEvent, TurnHistory,
+};
+use serde_json::Value;
+use tokio::sync::{oneshot, Notify, Semaphore};
+
+use crate::chat::{self, GatewayTurnStatus};
+use crate::gateway::{write_session_link, SessionEntry, SessionStore};
+
+const STREAM_EDIT_INTERVAL_MS: u64 = 1200;
+const STREAM_DRAFT_MAX_CHARS: usize = 3900;
+const TYPING_INTERVAL_SECS: u64 = 4;
+const MAX_CONCURRENT_TG_TURNS: usize = 10;
+
+struct ActiveTurn {
+    cancel: Arc<AtomicBool>,
+}
+
+enum PendingPromptKind {
+    Clarify {
+        tx: oneshot::Sender<String>,
+        choices: Vec<String>,
+    },
+    Approval {
+        tx: oneshot::Sender<ApprovalDecision>,
+    },
+}
+
+struct PendingPrompt {
+    owner_user_id: i64,
+    chat_id: i64,
+    message_id: i64,
+    kind: PendingPromptKind,
+}
+
+#[derive(Clone)]
+struct TelegramState {
+    home: Option<PathBuf>,
+    root: PathBuf,
+    settings: TelegramSettings,
+    client: TelegramClient,
+    bot_id: i64,
+    bot_username: Option<String>,
+    mcp_pool: Arc<McpPool>,
+    sessions: Arc<StdMutex<SessionStore>>,
+    model_overrides: Arc<StdMutex<HashMap<String, String>>>,
+    active_turns: Arc<StdMutex<HashMap<String, ActiveTurn>>>,
+    pending_prompts: Arc<StdMutex<HashMap<String, PendingPrompt>>>,
+    prompt_seq: Arc<AtomicU64>,
+    run_semaphore: Arc<Semaphore>,
+}
+
+impl TelegramState {
+    fn session_key(chat_id: i64, thread_id: Option<i64>) -> String {
+        match thread_id {
+            Some(tid) => format!("tg:{chat_id}:topic:{tid}"),
+            None => format!("tg:{chat_id}"),
+        }
+    }
+
+    fn get_model_override(&self, session_key: &str) -> Option<String> {
+        self.model_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_key)
+            .cloned()
+    }
+
+    fn set_model_override(&self, session_key: &str, model: Option<String>) {
+        let mut guard = self
+            .model_overrides
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        match model {
+            Some(m) => {
+                guard.insert(session_key.to_owned(), m);
+            }
+            None => {
+                guard.remove(session_key);
+            }
+        }
+    }
+
+    fn clear_session(&self, session_key: &str) {
+        {
+            let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            let entry = sessions.get_or_create(session_key);
+            let mut guard = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+            guard.history = TurnHistory::default();
+            guard.db_session_id = None;
+            guard.caller_compaction = None;
+        }
+        if let Some(home) = self.home.as_deref() {
+            let links = home.join("cache").join("gateway_sessions");
+            let digest = hermes_runtime::sha256_hex(session_key.as_bytes());
+            let _ = std::fs::remove_file(links.join(format!("{digest}.json")));
+        }
+    }
+}
+
+fn offset_path(home: &Path) -> PathBuf {
+    home.join("cache").join("telegram_offset.txt")
+}
+
+fn load_offset(home: Option<&Path>) -> Option<i64> {
+    let path = offset_path(home?);
+    std::fs::read_to_string(path)
+        .ok()?
+        .trim()
+        .parse::<i64>()
+        .ok()
+}
+
+fn save_offset(home: Option<&Path>, offset: i64) {
+    let Some(home) = home else { return };
+    let path = offset_path(home);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("txt.tmp");
+    if std::fs::write(&tmp, offset.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+pub(crate) async fn serve_telegram(
+    home: Option<PathBuf>,
+    root: PathBuf,
+    settings: TelegramSettings,
+    mcp_pool: Arc<McpPool>,
+    shutdown: Arc<Notify>,
+) -> Result<(), String> {
+    let client = TelegramClient::from_settings(&settings)?;
+    let me = client.get_me().await?;
+    let username_display = me
+        .username
+        .as_deref()
+        .map(|u| format!("@{u}"))
+        .unwrap_or_else(|| format!("id:{}", me.id));
+    eprintln!(
+        "Hermes Telegram gateway connected as {username_display} (allowed_users={})",
+        if settings.allowed_users.is_empty() {
+            if settings.allow_all_users {
+                "ALL".to_owned()
+            } else {
+                "NONE (fail-closed)".to_owned()
+            }
+        } else {
+            settings.allowed_users.len().to_string()
+        }
+    );
+
+    let state = TelegramState {
+        home: home.clone(),
+        root,
+        settings: settings.clone(),
+        client: client.clone(),
+        bot_id: me.id,
+        bot_username: me.username,
+        mcp_pool,
+        sessions: Arc::new(StdMutex::new(SessionStore::from_profile(home.as_deref()))),
+        model_overrides: Arc::new(StdMutex::new(HashMap::new())),
+        active_turns: Arc::new(StdMutex::new(HashMap::new())),
+        pending_prompts: Arc::new(StdMutex::new(HashMap::new())),
+        prompt_seq: Arc::new(AtomicU64::new(1)),
+        run_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_TG_TURNS)),
+    };
+
+    let mut offset = load_offset(home.as_deref());
+    let mut backoff_secs = 1u64;
+
+    loop {
+        let poll = tokio::select! {
+            biased;
+            _ = shutdown.notified() => {
+                // Cancel any active turns cleanly before exiting.
+                let turns = state.active_turns.lock().unwrap_or_else(|p| p.into_inner());
+                for active in turns.values() {
+                    active.cancel.store(true, Ordering::SeqCst);
+                }
+                return Ok(());
+            }
+            res = client.get_updates(offset, settings.poll_timeout_secs) => res,
+        };
+
+        match poll {
+            Ok(updates) => {
+                backoff_secs = 1;
+                for update in updates {
+                    let next_offset = update.update_id.saturating_add(1);
+                    if offset.is_none_or(|cur| next_offset > cur) {
+                        offset = Some(next_offset);
+                        save_offset(home.as_deref(), next_offset);
+                    }
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        handle_update(st, update).await;
+                    });
+                }
+            }
+            Err(err) => {
+                eprintln!("Telegram polling error (retrying in {backoff_secs}s): {err}");
+                tokio::select! {
+                    biased;
+                    _ = shutdown.notified() => return Ok(()),
+                    _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                }
+                backoff_secs = (backoff_secs * 2).min(30);
+            }
+        }
+    }
+}
+
+async fn handle_update(state: TelegramState, update: TgUpdate) {
+    if let Some(cb) = update.callback_query {
+        handle_callback_query(state, cb).await;
+        return;
+    }
+    if let Some(msg) = update.message {
+        handle_message(state, msg).await;
+    }
+}
+
+async fn handle_callback_query(state: TelegramState, cb: TgCallbackQuery) {
+    let user_id = cb.from.id;
+    if !state.settings.is_user_allowed(user_id) {
+        let _ = state
+            .client
+            .answer_callback_query(&cb.id, Some("Unauthorized"))
+            .await;
+        return;
+    }
+    let Some(data) = cb.data.as_deref() else {
+        let _ = state.client.answer_callback_query(&cb.id, None).await;
+        return;
+    };
+    let mut parts = data.splitn(3, ':');
+    let kind = parts.next().unwrap_or("");
+    let prompt_id = parts.next().unwrap_or("");
+    let choice_raw = parts.next().unwrap_or("");
+
+    let pending = {
+        let mut guard = state
+            .pending_prompts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let allowed = guard
+            .get(prompt_id)
+            .is_some_and(|p| p.owner_user_id == user_id || state.settings.is_user_admin(user_id));
+        if allowed {
+            guard.remove(prompt_id)
+        } else {
+            None
+        }
+    };
+
+    let Some(pending) = pending else {
+        let _ = state
+            .client
+            .answer_callback_query(&cb.id, Some("Prompt already settled or unauthorized"))
+            .await;
+        return;
+    };
+
+    match (kind, pending.kind) {
+        ("clarify", PendingPromptKind::Clarify { tx, choices }) => {
+            let answer = if choice_raw == "skip" {
+                String::new()
+            } else if let Ok(idx) = choice_raw.parse::<usize>() {
+                choices.get(idx).cloned().unwrap_or_default()
+            } else {
+                choice_raw.to_owned()
+            };
+            let label = if answer.is_empty() {
+                "Skipped".to_owned()
+            } else {
+                format!("Selected: {answer}")
+            };
+            let _ = tx.send(answer);
+            let _ = state
+                .client
+                .answer_callback_query(&cb.id, Some(&label))
+                .await;
+            let _ = state
+                .client
+                .edit_message_text(pending.chat_id, pending.message_id, &label, None, Some(&[]))
+                .await;
+        }
+        ("approve", PendingPromptKind::Approval { tx }) => {
+            let (decision, label) = if choice_raw == "allow" {
+                (ApprovalDecision::Approved, "Approved")
+            } else {
+                (ApprovalDecision::Denied, "Denied")
+            };
+            let _ = tx.send(decision);
+            let _ = state
+                .client
+                .answer_callback_query(&cb.id, Some(label))
+                .await;
+            let _ = state
+                .client
+                .edit_message_text(
+                    pending.chat_id,
+                    pending.message_id,
+                    &format!("Decision: {label}"),
+                    None,
+                    Some(&[]),
+                )
+                .await;
+        }
+        _ => {
+            let _ = state
+                .client
+                .answer_callback_query(&cb.id, Some("Invalid callback action"))
+                .await;
+        }
+    }
+}
+
+async fn handle_message(state: TelegramState, msg: TgMessage) {
+    let Some(sender) = msg.from.as_ref() else {
+        return;
+    };
+    if sender.is_bot {
+        return;
+    }
+
+    let user_id = sender.id;
+    let chat_id = msg.chat.id;
+    let thread_id = msg.message_thread_id;
+    let is_group = matches!(msg.chat.chat_type.as_str(), "group" | "supergroup");
+
+    let raw_text = msg
+        .text
+        .as_deref()
+        .or(msg.caption.as_deref())
+        .unwrap_or("")
+        .trim();
+
+    // Allow `/whoami` even before allowlist setup so the owner can discover their numeric user ID.
+    if is_command(raw_text, "whoami", state.bot_username.as_deref()) {
+        let allowed = state.settings.is_user_allowed(user_id);
+        let role = if state.settings.is_user_admin(user_id) {
+            "admin"
+        } else if allowed {
+            "user"
+        } else {
+            "unauthorized"
+        };
+        let topic_line = thread_id
+            .map(|t| format!("\nThread ID: `{t}`"))
+            .unwrap_or_default();
+        let reply =
+            format!("User ID: `{user_id}`\nChat ID: `{chat_id}`{topic_line}\nRole: **{role}**");
+        let _ = state
+            .client
+            .send_formatted_chunks(chat_id, thread_id, &reply, Some(msg.message_id), None)
+            .await;
+        return;
+    }
+
+    if !state.settings.is_user_allowed(user_id) {
+        if !is_group {
+            let notice = format!(
+                "Unauthorized. Your Telegram user ID is `{user_id}`. Add it to `TELEGRAM_ALLOWED_USERS` (or `platforms.telegram.allowed_users`) to grant access."
+            );
+            let _ = state
+                .client
+                .send_formatted_chunks(chat_id, thread_id, &notice, Some(msg.message_id), None)
+                .await;
+        }
+        return;
+    }
+
+    // Group/supergroup mention gating.
+    let mut prompt_text = raw_text.to_owned();
+    if is_group
+        && state.settings.require_mention
+        && !state.settings.free_response_channels.contains(&chat_id)
+    {
+        let replied_to_bot = msg
+            .reply_to_message
+            .as_ref()
+            .and_then(|r| r.from.as_ref())
+            .is_some_and(|u| u.id == state.bot_id);
+        let mentioned = state.bot_username.as_deref().is_some_and(|uname| {
+            let tag = format!("@{}", uname.to_ascii_lowercase());
+            raw_text.to_ascii_lowercase().contains(&tag)
+        });
+        if !replied_to_bot && !mentioned {
+            return;
+        }
+        if let Some(uname) = state.bot_username.as_deref() {
+            prompt_text = strip_bot_mention(&prompt_text, uname);
+        }
+    }
+
+    let session_key = TelegramState::session_key(chat_id, thread_id);
+
+    // Handle slash commands.
+    if prompt_text.starts_with('/')
+        && handle_slash_command(
+            &state,
+            user_id,
+            chat_id,
+            thread_id,
+            msg.message_id,
+            &session_key,
+            &prompt_text,
+        )
+        .await
+    {
+        return;
+    }
+
+    // Download inbound photo or document if present.
+    let mut media_notes = Vec::new();
+    if let Some(photo) = msg.photo.last() {
+        match download_media(&state, &photo.file_id, None).await {
+            Ok(saved) => {
+                media_notes.push(format!(
+                    "[User attached a photo saved at: {} — inspect it with vision_analyze or read_file]",
+                    saved.display()
+                ));
+            }
+            Err(err) => {
+                media_notes.push(format!("[Failed downloading attached photo: {err}]"));
+            }
+        }
+    }
+    if let Some(doc) = msg.document.as_ref() {
+        match download_media(&state, &doc.file_id, doc.file_name.as_deref()).await {
+            Ok(saved) => {
+                let name = doc.file_name.as_deref().unwrap_or("document");
+                media_notes.push(format!(
+                    "[User attached file '{}' saved at: {}]",
+                    name,
+                    saved.display()
+                ));
+            }
+            Err(err) => {
+                media_notes.push(format!("[Failed downloading attached file: {err}]"));
+            }
+        }
+    }
+
+    if !media_notes.is_empty() {
+        if prompt_text.is_empty() {
+            prompt_text = format!(
+                "{}\nPlease inspect the attached media and help the user.",
+                media_notes.join("\n")
+            );
+        } else {
+            prompt_text = format!("{}\n\n{prompt_text}", media_notes.join("\n"));
+        }
+    }
+
+    if prompt_text.trim().is_empty() {
+        return;
+    }
+
+    let session = {
+        let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
+        sessions.get_or_create(&session_key)
+    };
+    run_telegram_turn(
+        state,
+        session,
+        session_key,
+        user_id,
+        chat_id,
+        thread_id,
+        msg.message_id,
+        prompt_text,
+    )
+    .await;
+}
+
+async fn download_media(
+    state: &TelegramState,
+    file_id: &str,
+    preferred_name: Option<&str>,
+) -> Result<PathBuf, String> {
+    let (remote_path, bytes) = state
+        .client
+        .download_file(file_id, TELEGRAM_MAX_DOWNLOAD_BYTES)
+        .await?;
+    let media_dir = state
+        .home
+        .as_deref()
+        .map(|h| h.join("cache").join("telegram_media"))
+        .unwrap_or_else(|| std::env::temp_dir().join("hermes-telegram-media"));
+    std::fs::create_dir_all(&media_dir)
+        .map_err(|e| format!("failed creating media dir {}: {e}", media_dir.display()))?;
+    let raw_name = preferred_name
+        .or_else(|| Path::new(&remote_path).file_name().and_then(|s| s.to_str()))
+        .unwrap_or("attachment.bin");
+    let safe_name: String = raw_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let seq = state.prompt_seq.fetch_add(1, Ordering::Relaxed);
+    let dest = media_dir.join(format!("tg_{seq}_{safe_name}"));
+    std::fs::write(&dest, bytes).map_err(|e| format!("failed writing {}: {e}", dest.display()))?;
+    Ok(dest)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_slash_command(
+    state: &TelegramState,
+    user_id: i64,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    reply_to: i64,
+    session_key: &str,
+    raw: &str,
+) -> bool {
+    let mut parts = raw.splitn(2, char::is_whitespace);
+    let head = parts.next().unwrap_or("");
+    let arg = parts.next().unwrap_or("").trim();
+    let cmd_raw = head.trim_start_matches('/');
+    let (cmd, target_bot) = match cmd_raw.split_once('@') {
+        Some((c, b)) => (c.to_ascii_lowercase(), Some(b.to_ascii_lowercase())),
+        None => (cmd_raw.to_ascii_lowercase(), None),
+    };
+    if let Some(target) = target_bot {
+        if let Some(mine) = state.bot_username.as_deref() {
+            if target != mine.to_ascii_lowercase() {
+                return false;
+            }
+        }
+    }
+
+    let reply = match cmd.as_str() {
+        "start" | "help" => "**Hermes Agent (Telegram Gateway)**\n\n\
+             Commands:\n\
+             `/help` — show this help\n\
+             `/whoami` — show your Telegram user/chat ID and role\n\
+             `/new` or `/reset` — start a fresh conversation in this chat\n\
+             `/stop` — cancel the active turn\n\
+             `/status` — show active model, session, and home channel\n\
+             `/model [name|reset]` — view or switch model (admin)\n\
+             `/compress [focus]` — compress saved conversation history\n\
+             `/sethome` — set this chat as the default cron delivery target (admin)"
+            .to_owned(),
+        "new" | "reset" => {
+            if let Some(active) = state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session_key)
+            {
+                active.cancel.store(true, Ordering::SeqCst);
+            }
+            state.clear_session(session_key);
+            "Started a fresh session for this chat.".to_owned()
+        }
+        "stop" => {
+            let cancelled = state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session_key)
+                .map(|a| {
+                    a.cancel.store(true, Ordering::SeqCst);
+                    true
+                })
+                .unwrap_or(false);
+            if cancelled {
+                "Stopping the active turn...".to_owned()
+            } else {
+                "No active turn is running in this chat.".to_owned()
+            }
+        }
+        "status" => {
+            let active = state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains_key(session_key);
+            let db_id = {
+                let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
+                let entry = sessions.get_or_create(session_key);
+                let guard = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.db_session_id.clone()
+            };
+            let model = state
+                .get_model_override(session_key)
+                .unwrap_or_else(|| "(profile default)".to_owned());
+            let home_ch = resolve_home_channel(state.home.as_deref(), &state.settings)
+                .ok()
+                .flatten()
+                .map(|t| t.display())
+                .unwrap_or_else(|| "(not set)".to_owned());
+            format!(
+                "Status: **{}**\nModel: `{}`\nSession: `{}`\nHome channel: `{}`",
+                if active { "running" } else { "idle" },
+                model,
+                db_id.as_deref().unwrap_or("(new)"),
+                home_ch
+            )
+        }
+        "model" => {
+            if arg.is_empty() {
+                let current = state
+                    .get_model_override(session_key)
+                    .unwrap_or_else(|| "(profile default)".to_owned());
+                format!("Current chat model: `{current}`")
+            } else if !state.settings.is_user_admin(user_id) {
+                "Only admins can switch the model.".to_owned()
+            } else if arg.eq_ignore_ascii_case("reset") || arg.eq_ignore_ascii_case("default") {
+                state.set_model_override(session_key, None);
+                "Reset chat model to profile default.".to_owned()
+            } else {
+                state.set_model_override(session_key, Some(arg.to_owned()));
+                format!("Switched chat model to `{arg}`.")
+            }
+        }
+        "sethome" => {
+            if !state.settings.is_user_admin(user_id) {
+                "Only admins can set the home channel.".to_owned()
+            } else if let Some(home) = state.home.as_deref() {
+                let target = TelegramTarget { chat_id, thread_id };
+                match save_home_channel(home, &target) {
+                    Ok(()) => format!(
+                        "Home channel set to `{}`. Cron jobs with `--deliver telegram` will deliver here.",
+                        target.display()
+                    ),
+                    Err(err) => format!("Failed saving home channel: {err}"),
+                }
+            } else {
+                "No profile home directory available to save home channel.".to_owned()
+            }
+        }
+        "compress" | "compact" => {
+            let db_id = {
+                let mut sessions = state.sessions.lock().unwrap_or_else(|p| p.into_inner());
+                let entry = sessions.get_or_create(session_key);
+                let guard = entry.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.db_session_id.clone()
+            };
+            match (state.home.as_deref(), db_id) {
+                (Some(home), Some(sid)) => {
+                    let model_override = state.get_model_override(session_key);
+                    match chat::prepare_platform_request(
+                        Some(home),
+                        &state.root,
+                        "telegram",
+                        String::new(),
+                        session_key.to_owned(),
+                        None,
+                        model_override,
+                    ) {
+                        Ok(req) => {
+                            let guard = StdMutex::new(CompactionGuard::default());
+                            let focus = (!arg.is_empty()).then_some(arg);
+                            match chat::compress_session(home, &req, &sid, focus, &guard).await {
+                                Ok(chat::ManualCompress::Applied { archived }) => format!(
+                                    "Compressed session `{sid}` ({archived} messages archived)."
+                                ),
+                                Ok(
+                                    chat::ManualCompress::Unchanged | chat::ManualCompress::Skipped,
+                                ) => {
+                                    format!("Session `{sid}` did not need compression.")
+                                }
+                                Err(err) => format!("Compression failed: {err}"),
+                            }
+                        }
+                        Err(err) => format!("Compression setup failed: {err}"),
+                    }
+                }
+                _ => "No saved conversation yet to compress.".to_owned(),
+            }
+        }
+        _ => return false,
+    };
+
+    let _ = state
+        .client
+        .send_formatted_chunks(chat_id, thread_id, &reply, Some(reply_to), None)
+        .await;
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_telegram_turn(
+    state: TelegramState,
+    session: Arc<SessionEntry>,
+    session_key: String,
+    user_id: i64,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    reply_to: i64,
+    input: String,
+) {
+    let _session_guard = session.lock.lock().await;
+    let Ok(_run_permit) = state.run_semaphore.acquire().await else {
+        return;
+    };
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    {
+        state
+            .active_turns
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                session_key.clone(),
+                ActiveTurn {
+                    cancel: Arc::clone(&cancel),
+                },
+            );
+    }
+
+    // Typing heartbeat while turn runs.
+    let typing_done = Arc::new(Notify::new());
+    let typing_handle = {
+        let client = state.client.clone();
+        let done = Arc::clone(&typing_done);
+        tokio::spawn(async move {
+            loop {
+                let _ = client.send_chat_action(chat_id, thread_id, "typing").await;
+                tokio::select! {
+                    biased;
+                    _ = done.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(TYPING_INTERVAL_SECS)) => {}
+                }
+            }
+        })
+    };
+
+    let model_override = state.get_model_override(&session_key);
+    let request = match chat::prepare_platform_request(
+        state.home.as_deref(),
+        &state.root,
+        "telegram",
+        input,
+        session_key.clone(),
+        None,
+        model_override,
+    ) {
+        Ok(req) => req,
+        Err(err) => {
+            typing_done.notify_one();
+            let _ = typing_handle.await;
+            state
+                .active_turns
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&session_key);
+            let _ = state
+                .client
+                .send_formatted_chunks(
+                    chat_id,
+                    thread_id,
+                    &format!("Error: {err}"),
+                    Some(reply_to),
+                    None,
+                )
+                .await;
+            return;
+        }
+    };
+
+    let (mut history, mut db_session_id, mut caller_compaction) = {
+        let guard = session.state.lock().unwrap_or_else(|p| p.into_inner());
+        (
+            guard.history.clone(),
+            guard.db_session_id.clone(),
+            guard.caller_compaction.clone(),
+        )
+    };
+
+    // Optional live streaming editor task.
+    let (draft_tx, mut draft_rx) = tokio::sync::mpsc::channel::<String>(128);
+    let draft_msg_id: Arc<StdMutex<Option<i64>>> = Arc::new(StdMutex::new(None));
+    let stream_edits = state.settings.stream_edits;
+    let draft_task = if stream_edits {
+        let client = state.client.clone();
+        let draft_slot = Arc::clone(&draft_msg_id);
+        Some(tokio::spawn(async move {
+            let mut acc = String::new();
+            let mut last_edit = Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now);
+            let mut sent_len = 0usize;
+            while let Some(delta) = draft_rx.recv().await {
+                acc.push_str(&delta);
+                if acc.len() == sent_len {
+                    continue;
+                }
+                if last_edit.elapsed() < Duration::from_millis(STREAM_EDIT_INTERVAL_MS) {
+                    continue;
+                }
+                let preview = truncate_chars(acc.trim(), STREAM_DRAFT_MAX_CHARS);
+                if preview.is_empty() {
+                    continue;
+                }
+                let existing = *draft_slot.lock().unwrap_or_else(|p| p.into_inner());
+                match existing {
+                    None => {
+                        if let Ok(m) = client
+                            .send_message(chat_id, thread_id, &preview, None, Some(reply_to), None)
+                            .await
+                        {
+                            *draft_slot.lock().unwrap_or_else(|p| p.into_inner()) =
+                                Some(m.message_id);
+                            sent_len = acc.len();
+                            last_edit = Instant::now();
+                        }
+                    }
+                    Some(mid) => {
+                        if client
+                            .edit_message_text(chat_id, mid, &preview, None, None)
+                            .await
+                            .is_ok()
+                        {
+                            sent_len = acc.len();
+                            last_edit = Instant::now();
+                        }
+                    }
+                }
+            }
+        }))
+    } else {
+        None
+    };
+
+    let approve_state = state.clone();
+    let approve_cancel = Arc::clone(&cancel);
+    let turn_res = chat::run_gateway_turn(
+        state.home.as_deref(),
+        request,
+        &mut history,
+        &mut db_session_id,
+        &mut caller_compaction,
+        None,
+        state.mcp_pool.as_ref(),
+        cancel.as_ref(),
+        move |event| {
+            if stream_edits {
+                if let TurnEvent::Text(delta) = event {
+                    if !delta.is_empty() {
+                        let _ = draft_tx.try_send(delta.to_owned());
+                    }
+                }
+            }
+        },
+        move |req: ApprovalRequest| {
+            let st = approve_state.clone();
+            let c = Arc::clone(&approve_cancel);
+            async move {
+                handle_telegram_approval(st, user_id, chat_id, thread_id, reply_to, c, req).await
+            }
+        },
+    )
+    .await;
+
+    // Stop streaming draft editor before sending final formatted message.
+    if let Some(handle) = draft_task {
+        let _ = handle.await;
+    }
+    typing_done.notify_one();
+    let _ = typing_handle.await;
+
+    state
+        .active_turns
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .remove(&session_key);
+
+    if let (Some(home), Some(db_id)) = (state.home.as_deref(), db_session_id.clone()) {
+        let links = home.join("cache").join("gateway_sessions");
+        let sk = session_key.clone();
+        let _ = tokio::task::spawn_blocking(move || write_session_link(&links, &sk, &db_id)).await;
+    }
+    {
+        let mut guard = session.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.history = history;
+        guard.db_session_id = db_session_id;
+        guard.caller_compaction = caller_compaction;
+    }
+
+    let final_text = match turn_res {
+        Ok(res) => match res.status {
+            GatewayTurnStatus::Completed => res.output,
+            GatewayTurnStatus::Interrupted => {
+                if res.output.trim().is_empty() {
+                    "(Stopped)".to_owned()
+                } else {
+                    format!("{}\n\n_(stopped)_", res.output)
+                }
+            }
+            GatewayTurnStatus::Failed(err) => format!("Error: {err}"),
+        },
+        Err(err) => format!("Error: {err}"),
+    };
+
+    let existing_draft = *draft_msg_id.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(mid) = existing_draft {
+        let html = markdown_to_telegram_html(final_text.trim());
+        if html.chars().count() <= 4096 {
+            let edited = match state
+                .client
+                .edit_message_text(chat_id, mid, &html, Some("HTML"), None)
+                .await
+            {
+                Ok(()) => true,
+                Err(err) if err.contains("(400)") => state
+                    .client
+                    .edit_message_text(
+                        chat_id,
+                        mid,
+                        &truncate_chars(final_text.trim(), 4096),
+                        None,
+                        None,
+                    )
+                    .await
+                    .is_ok(),
+                Err(_) => false,
+            };
+            if edited {
+                return;
+            }
+        }
+    }
+
+    let _ = state
+        .client
+        .send_formatted_chunks(chat_id, thread_id, &final_text, Some(reply_to), None)
+        .await;
+}
+
+async fn handle_telegram_approval(
+    state: TelegramState,
+    user_id: i64,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    reply_to: i64,
+    cancel: Arc<AtomicBool>,
+    req: ApprovalRequest,
+) -> ApprovalDecision {
+    if cancel.load(Ordering::SeqCst) {
+        return ApprovalDecision::Denied;
+    }
+    let timeout_secs = u64::from(req.timeout_secs.max(1));
+
+    if matches!(req.action, ApprovalAction::Clarify) {
+        let questions: Vec<Value> = match serde_json::from_str(&req.content) {
+            Ok(Value::Array(items)) if !items.is_empty() => items,
+            _ => return ApprovalDecision::Unavailable,
+        };
+        let mut answers = serde_json::Map::new();
+        for (idx, q) in questions.iter().enumerate() {
+            if cancel.load(Ordering::SeqCst) {
+                return ApprovalDecision::Denied;
+            }
+            let qid = q["qid"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("q{idx}"));
+            let text = q["question"].as_str().unwrap_or("").trim();
+            if text.is_empty() {
+                continue;
+            }
+            let choices: Vec<String> = q
+                .get("choices")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if choices.is_empty() {
+                return ApprovalDecision::Unavailable;
+            }
+            let pid = format!("c{}", state.prompt_seq.fetch_add(1, Ordering::Relaxed));
+            let mut rows: Vec<Vec<TgInlineKeyboardButton>> = choices
+                .iter()
+                .enumerate()
+                .map(|(i, label)| {
+                    vec![TgInlineKeyboardButton {
+                        text: truncate_chars(label, 60),
+                        callback_data: format!("clarify:{pid}:{i}"),
+                    }]
+                })
+                .collect();
+            rows.push(vec![TgInlineKeyboardButton {
+                text: "Skip".to_owned(),
+                callback_data: format!("clarify:{pid}:skip"),
+            }]);
+            let Ok(sent) = state
+                .client
+                .send_message(
+                    chat_id,
+                    thread_id,
+                    &format!("Question: {text}"),
+                    None,
+                    Some(reply_to),
+                    Some(&rows),
+                )
+                .await
+            else {
+                return ApprovalDecision::Unavailable;
+            };
+            let (tx, rx) = oneshot::channel::<String>();
+            {
+                state
+                    .pending_prompts
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(
+                        pid.clone(),
+                        PendingPrompt {
+                            owner_user_id: user_id,
+                            chat_id,
+                            message_id: sent.message_id,
+                            kind: PendingPromptKind::Clarify { tx, choices },
+                        },
+                    );
+            }
+            match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
+                Ok(Ok(ans)) => {
+                    answers.insert(qid, Value::String(ans));
+                }
+                _ => {
+                    state
+                        .pending_prompts
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&pid);
+                    return ApprovalDecision::TimedOut;
+                }
+            }
+        }
+        return ApprovalDecision::Answered(
+            serde_json::json!({ "answers": answers, "outcome": "answered" }).to_string(),
+        );
+    }
+
+    // Tool approval inline keyboard.
+    let pid = format!("a{}", state.prompt_seq.fetch_add(1, Ordering::Relaxed));
+    let action_name = match req.action {
+        ApprovalAction::CreateFile => "Create file",
+        ApprovalAction::ReplaceFile => "Edit file",
+        ApprovalAction::RunCommand => "Run command",
+        ApprovalAction::RunCode => "Run Python code",
+        ApprovalAction::ManageSkills => "Modify skills",
+        ApprovalAction::McpCall => "Call MCP tool",
+        ApprovalAction::Clarify => "Clarify",
+    };
+    let preview = truncate_chars(&req.content, 800);
+    let body = format!(
+        "Approval required ({action_name})\nTarget: {}\n\n{preview}",
+        req.target
+    );
+    let rows = vec![vec![
+        TgInlineKeyboardButton {
+            text: "Allow".to_owned(),
+            callback_data: format!("approve:{pid}:allow"),
+        },
+        TgInlineKeyboardButton {
+            text: "Deny".to_owned(),
+            callback_data: format!("approve:{pid}:deny"),
+        },
+    ]];
+    let Ok(sent) = state
+        .client
+        .send_message(chat_id, thread_id, &body, None, Some(reply_to), Some(&rows))
+        .await
+    else {
+        return ApprovalDecision::Denied;
+    };
+    let (tx, rx) = oneshot::channel::<ApprovalDecision>();
+    {
+        state
+            .pending_prompts
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                pid.clone(),
+                PendingPrompt {
+                    owner_user_id: user_id,
+                    chat_id,
+                    message_id: sent.message_id,
+                    kind: PendingPromptKind::Approval { tx },
+                },
+            );
+    }
+    match tokio::time::timeout(Duration::from_secs(timeout_secs), rx).await {
+        Ok(Ok(dec)) => dec,
+        Ok(Err(_)) => ApprovalDecision::Denied,
+        Err(_) => {
+            state
+                .pending_prompts
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&pid);
+            let _ = state
+                .client
+                .edit_message_text(
+                    chat_id,
+                    sent.message_id,
+                    "Approval timed out (denied).",
+                    None,
+                    Some(&[]),
+                )
+                .await;
+            ApprovalDecision::TimedOut
+        }
+    }
+}
+
+fn is_command(text: &str, name: &str, bot_username: Option<&str>) -> bool {
+    let Some(first) = text.split_whitespace().next() else {
+        return false;
+    };
+    let Some(rest) = first.strip_prefix('/') else {
+        return false;
+    };
+    match rest.split_once('@') {
+        Some((cmd, target)) => {
+            cmd.eq_ignore_ascii_case(name)
+                && bot_username.is_none_or(|u| target.eq_ignore_ascii_case(u))
+        }
+        None => rest.eq_ignore_ascii_case(name),
+    }
+}
+
+fn strip_bot_mention(text: &str, bot_username: &str) -> String {
+    let needle = format!("@{}", bot_username.to_ascii_lowercase());
+    let lower = text.to_ascii_lowercase();
+    if let Some(pos) = lower.find(&needle) {
+        let mut out = String::with_capacity(text.len());
+        out.push_str(&text[..pos]);
+        out.push_str(&text[pos + needle.len()..]);
+        out.trim().to_owned()
+    } else {
+        text.trim().to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    async fn read_simple_http(stream: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
+        let mut reader = BufReader::new(stream);
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).await.ok()? == 0 {
+            return None;
+        }
+        let path = req_line.split_whitespace().nth(1)?.to_owned();
+        let mut content_len = 0usize;
+        loop {
+            let mut h = String::new();
+            if reader.read_line(&mut h).await.ok()? == 0 {
+                break;
+            }
+            if h == "\r\n" || h == "\n" {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        if content_len > 0 {
+            reader.read_exact(&mut body).await.ok()?;
+        }
+        Some((path, body))
+    }
+
+    async fn write_simple_json(stream: &mut tokio::net::TcpStream, val: &Value) {
+        let body = serde_json::to_vec(val).unwrap();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(&body).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn telegram_gateway_allowlist_commands_chat_and_cron_delivery() {
+        // 1. Mock OpenAI LLM server.
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let llm_calls = Arc::new(AtomicU64::new(0));
+        let llm_calls_srv = Arc::clone(&llm_calls);
+        let llm_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let counter = Arc::clone(&llm_calls_srv);
+                tokio::spawn(async move {
+                    let Some((_path, body)) = read_simple_http(&mut stream).await else {
+                        return;
+                    };
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    let last_user = req["messages"]
+                        .as_array()
+                        .and_then(|arr| arr.iter().rev().find(|m| m["role"] == "user"))
+                        .and_then(|m| m["content"].as_str())
+                        .unwrap_or("");
+                    let text = format!("Agent reply #{n}: {last_user}");
+                    let is_stream = req["stream"].as_bool().unwrap_or(false);
+                    if is_stream {
+                        let sse = format!(
+                            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+                            serde_json::json!({"choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": null}]}),
+                            serde_json::json!({"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+                        );
+                        let head = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            sse.len()
+                        );
+                        let _ = stream.write_all(head.as_bytes()).await;
+                        let _ = stream.write_all(sse.as_bytes()).await;
+                        let _ = stream.flush().await;
+                    } else {
+                        write_simple_json(
+                            &mut stream,
+                            &serde_json::json!({
+                                "choices": [{"message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
+                                "usage": {"prompt_tokens": 5, "completion_tokens": 5}
+                            }),
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+
+        // 2. Mock Telegram Bot API server.
+        let tg_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tg_addr = tg_listener.local_addr().unwrap();
+        let token = "123456:TEST_SECRET_TOKEN_XYZ";
+        let queued_updates = Arc::new(StdMutex::new(VecDeque::<Value>::from(vec![
+            // Unauthorized user DM -> rejected without invoking LLM.
+            serde_json::json!({
+                "update_id": 1,
+                "message": {
+                    "message_id": 10,
+                    "from": {"id": 999, "is_bot": false, "first_name": "Mallory"},
+                    "chat": {"id": 999, "type": "private"},
+                    "text": "steal secrets"
+                }
+            }),
+            // Unauthorized user /whoami -> reveals user ID.
+            serde_json::json!({
+                "update_id": 2,
+                "message": {
+                    "message_id": 11,
+                    "from": {"id": 999, "is_bot": false, "first_name": "Mallory"},
+                    "chat": {"id": 999, "type": "private"},
+                    "text": "/whoami"
+                }
+            }),
+            // Group message WITHOUT @mention -> ignored.
+            serde_json::json!({
+                "update_id": 3,
+                "message": {
+                    "message_id": 12,
+                    "from": {"id": 101, "is_bot": false, "first_name": "Admin"},
+                    "chat": {"id": -100555, "type": "supergroup", "title": "Team"},
+                    "text": "casual chat without mention"
+                }
+            }),
+            // Group message WITH @mention -> stripped & answered by agent.
+            serde_json::json!({
+                "update_id": 4,
+                "message": {
+                    "message_id": 13,
+                    "from": {"id": 101, "is_bot": false, "first_name": "Admin"},
+                    "chat": {"id": -100555, "type": "supergroup", "title": "Team"},
+                    "text": "@hermes_test_bot hello group"
+                }
+            }),
+            // Non-admin user tries /sethome -> rejected.
+            serde_json::json!({
+                "update_id": 5,
+                "message": {
+                    "message_id": 14,
+                    "from": {"id": 202, "is_bot": false, "first_name": "Member"},
+                    "chat": {"id": 202, "type": "private"},
+                    "text": "/sethome"
+                }
+            }),
+            // Admin sets home channel in a forum topic.
+            serde_json::json!({
+                "update_id": 6,
+                "message": {
+                    "message_id": 15,
+                    "message_thread_id": 77,
+                    "from": {"id": 101, "is_bot": false, "first_name": "Admin"},
+                    "chat": {"id": -100555, "type": "supergroup", "title": "Team"},
+                    "text": "@hermes_test_bot /sethome"
+                }
+            }),
+        ])));
+        let sent_messages = Arc::new(StdMutex::new(Vec::<Value>::new()));
+        let updates_srv = Arc::clone(&queued_updates);
+        let sent_srv = Arc::clone(&sent_messages);
+        let next_msg_id = Arc::new(AtomicU64::new(1000));
+        let next_msg_id_srv = Arc::clone(&next_msg_id);
+        let tg_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = tg_listener.accept().await else {
+                    break;
+                };
+                let updates = Arc::clone(&updates_srv);
+                let sent = Arc::clone(&sent_srv);
+                let mid_gen = Arc::clone(&next_msg_id_srv);
+                tokio::spawn(async move {
+                    let Some((path, body)) = read_simple_http(&mut stream).await else {
+                        return;
+                    };
+                    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                    if path.ends_with("/getMe") {
+                        write_simple_json(
+                            &mut stream,
+                            &serde_json::json!({
+                                "ok": true,
+                                "result": {"id": 77777, "is_bot": true, "first_name": "Hermes", "username": "hermes_test_bot"}
+                            }),
+                        )
+                        .await;
+                    } else if path.ends_with("/getUpdates") {
+                        let batch: Vec<Value> = {
+                            let mut q = updates.lock().unwrap();
+                            q.drain(..).collect()
+                        };
+                        if batch.is_empty() {
+                            tokio::time::sleep(Duration::from_millis(80)).await;
+                        }
+                        write_simple_json(
+                            &mut stream,
+                            &serde_json::json!({"ok": true, "result": batch}),
+                        )
+                        .await;
+                    } else if path.ends_with("/sendMessage") {
+                        let mid = mid_gen.fetch_add(1, Ordering::SeqCst) as i64;
+                        sent.lock().unwrap().push(req.clone());
+                        write_simple_json(
+                            &mut stream,
+                            &serde_json::json!({
+                                "ok": true,
+                                "result": {
+                                    "message_id": mid,
+                                    "chat": {"id": req["chat_id"], "type": "private"},
+                                    "text": req["text"]
+                                }
+                            }),
+                        )
+                        .await;
+                    } else {
+                        write_simple_json(
+                            &mut stream,
+                            &serde_json::json!({"ok": true, "result": true}),
+                        )
+                        .await;
+                    }
+                });
+            }
+        });
+
+        // 3. Configure profile & run serve_telegram.
+        let tmp = std::env::temp_dir().join(format!(
+            "hsr-tg-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(
+            tmp.join("config.yaml"),
+            format!(
+                "model:\n  default: mock-model\n  base_url: http://{llm_addr}/v1\n  api_key: dummy\n"
+            ),
+        )
+        .unwrap();
+
+        let tg_settings = TelegramSettings {
+            enabled: true,
+            enabled_explicit: Some(true),
+            bot_token: Some(token.to_owned()),
+            allowed_users: vec![101, 202],
+            admin_users: vec![101],
+            allow_all_users: false,
+            home_channel: None,
+            require_mention: true,
+            free_response_channels: Vec::new(),
+            api_base_url: format!("http://{tg_addr}"),
+            poll_timeout_secs: 1,
+            stream_edits: false,
+        };
+
+        let shutdown = Arc::new(Notify::new());
+        let bot_task = tokio::spawn(serve_telegram(
+            Some(tmp.clone()),
+            tmp.clone(),
+            tg_settings.clone(),
+            Arc::new(McpPool::new()),
+            Arc::clone(&shutdown),
+        ));
+
+        // Wait until all 5 expected replies arrive.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if sent_messages.lock().unwrap().len() >= 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        shutdown.notify_waiters();
+        let _ = tokio::time::timeout(Duration::from_secs(5), bot_task).await;
+
+        // Verify exact behaviors.
+        assert_eq!(
+            llm_calls.load(Ordering::SeqCst),
+            1,
+            "Only the @mentioned authorized group message should invoke the LLM"
+        );
+        let msgs = sent_messages.lock().unwrap().clone();
+        assert_eq!(msgs.len(), 5, "expected 5 outbound messages: {msgs:?}");
+        assert!(
+            msgs.iter().any(|m| m["chat_id"] == 999
+                && m["text"].as_str().unwrap_or("").contains("Unauthorized")),
+            "unauthorized DM should be rejected: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m["chat_id"] == 999
+                && m["text"].as_str().unwrap_or("").contains("999")
+                && m["text"].as_str().unwrap_or("").contains("unauthorized")),
+            "/whoami should report numeric user ID: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m["chat_id"] == -100555
+                && m["text"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("Agent reply #0: hello group")),
+            "group @mention should be stripped and answered: {msgs:?}"
+        );
+        assert!(
+            msgs.iter()
+                .any(|m| m["chat_id"] == 202
+                    && m["text"].as_str().unwrap_or("").contains("Only admins")),
+            "non-admin /sethome must be rejected: {msgs:?}"
+        );
+        assert!(
+            msgs.iter().any(|m| m["chat_id"] == -100555
+                && m["message_thread_id"] == 77
+                && m["text"].as_str().unwrap_or("").contains("-100555:77")),
+            "admin /sethome should persist chat + thread: {msgs:?}"
+        );
+
+        // 4. Verify cron delivery uses the persisted `/sethome` target (-100555:77).
+        let delivered = hermes_runtime::telegram::deliver_cron_message(
+            Some(&tmp),
+            &tg_settings,
+            "telegram",
+            "Daily **digest** ok",
+        )
+        .await
+        .unwrap();
+        assert!(delivered.contains("-100555:77"), "{delivered}");
+        let all_msgs = sent_messages.lock().unwrap();
+        let cron_msg = all_msgs.last().unwrap();
+        assert_eq!(cron_msg["chat_id"], -100555);
+        assert_eq!(cron_msg["message_thread_id"], 77);
+        assert!(
+            cron_msg["text"]
+                .as_str()
+                .unwrap_or("")
+                .contains("<b>digest</b>"),
+            "cron delivery should format Markdown to Telegram HTML: {cron_msg}"
+        );
+
+        tg_task.abort();
+        llm_task.abort();
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

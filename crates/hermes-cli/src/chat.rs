@@ -552,6 +552,26 @@ pub(crate) fn prepare_gateway_request(
     session_id: String,
     instructions: Option<String>,
 ) -> Result<ChatRequest, String> {
+    prepare_platform_request(
+        home,
+        root,
+        "api_server",
+        input,
+        session_id,
+        instructions,
+        None,
+    )
+}
+
+pub(crate) fn prepare_platform_request(
+    home: Option<&Path>,
+    root: &Path,
+    platform: &str,
+    input: String,
+    session_id: String,
+    instructions: Option<String>,
+    model_override: Option<String>,
+) -> Result<ChatRequest, String> {
     let args = ChatArgs {
         query: Some(input),
         oneshot: false,
@@ -560,7 +580,7 @@ pub(crate) fn prepare_gateway_request(
         continue_last: false,
         max_turns: None,
         base_url: None,
-        model: None,
+        model: model_override,
         api_key: None,
         yolo: false,
         debug_log: None,
@@ -574,7 +594,7 @@ pub(crate) fn prepare_gateway_request(
     request.save_session = true;
     request.state_scope = Some(session_id);
     request.approval_timeout_secs = Some(request.approval_timeout_secs.unwrap_or(300));
-    request.tools = hermes_runtime::config::load_tool_policy(home, "api_server")?;
+    request.tools = hermes_runtime::config::load_tool_policy(home, platform)?;
     request.prompt.memory_tool = request.tools.allows("memory");
     if let Some(extra) = instructions
         .map(|s| s.trim().to_owned())

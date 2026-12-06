@@ -58,6 +58,7 @@ pub mod stall_guards;
 pub mod storage;
 mod syntax_lint;
 pub mod system_prompt;
+pub mod telegram;
 pub mod terminal;
 mod terminal_init;
 mod todo_tool;

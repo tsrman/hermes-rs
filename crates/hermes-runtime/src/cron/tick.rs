@@ -105,8 +105,11 @@ pub fn unsupported_reason(job: &Value) -> Option<String> {
         return Some("has no prompt".into());
     }
     let deliver = job["deliver"].as_str().unwrap_or("local");
-    (deliver != "local")
-        .then(|| format!("delivers to '{deliver}', and only local delivery is supported"))
+    let supported_deliver =
+        deliver == "local" || crate::telegram::parse_telegram_delivery_spec(deliver).is_ok();
+    (!supported_deliver).then(|| {
+        format!("delivers to '{deliver}', and only local or telegram delivery is supported")
+    })
 }
 
 /// This machine's claim stamp: `HERMES_MACHINE_ID`, or `host:pid`.
@@ -539,6 +542,8 @@ pub struct Outcome<'a> {
     /// The fire claim this run holds. A completion whose claim has since changed hands is
     /// discarded, as the reference does (`expected_fire_owner`).
     pub owner: Option<&'a str>,
+    /// Optional remote delivery error saved to `last_delivery_error`.
+    pub delivery_error: Option<&'a str>,
 }
 
 /// `mark_job_run`: stamp the run, count it, and move the schedule on (or retire a finished
@@ -607,7 +612,15 @@ pub fn mark_job_run(
                 json!({"at": now_iso, "detail": error_text.clone().unwrap_or_else(|| status.to_owned())}),
             );
         }
-        record.insert("last_delivery_error".into(), Value::Null);
+        record.insert(
+            "last_delivery_error".into(),
+            match outcome.delivery_error {
+                Some(err) if !err.trim().is_empty() => {
+                    json!(err.chars().take(1000).collect::<String>())
+                }
+                _ => Value::Null,
+            },
+        );
         record.insert("fire_claim".into(), Value::Null);
         record.shift_remove("pending_slot");
         if record
@@ -852,11 +865,19 @@ mod tests {
             unsupported_reason(&json!({"skills": ["x"], "workdir": "/tmp", "deliver": "local"})),
             None
         );
+        assert_eq!(
+            unsupported_reason(&json!({"prompt": "p", "deliver": "telegram"})),
+            None
+        );
+        assert_eq!(
+            unsupported_reason(&json!({"prompt": "p", "deliver": "telegram:-100123456:7"})),
+            None
+        );
         for (field, value, needle) in [
             ("context_from", json!("other"), "context_from"),
             ("provider", json!("openrouter"), "provider override"),
             ("enabled_toolsets", json!(["web"]), "enabled_toolsets"),
-            ("deliver", json!("telegram"), "only local delivery"),
+            ("deliver", json!("discord"), "local or telegram delivery"),
         ] {
             let mut job = plain.clone();
             job[field] = value;
@@ -888,6 +909,7 @@ mod tests {
             error: None,
             status: None,
             owner,
+            delivery_error: None,
         };
         // The run that held the claim before it expired reports late: nothing changes.
         mark_job_run(home.path(), now, "a", &outcome(Some("old:owner"))).unwrap();
