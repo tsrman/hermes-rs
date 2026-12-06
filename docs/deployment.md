@@ -71,21 +71,38 @@ API_SERVER_CORS_ORIGINS=https://app.example
 API_SERVER_MODEL_NAME=hermes-agent
 ```
 
-API server поддерживает OpenAI-совместимые клиенты (`GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses` с заголовком `X-Hermes-Session-Key` и `previous_response_id`) и Runs API (`/v1/runs`, `/events`, `/stop`, `/clarify`, `/approval`).
+API server поддерживает OpenAI-совместимые клиенты (`GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses` с заголовком `X-Hermes-Session-Key` и `previous_response_id`), Runs API (`/v1/runs`, `/events`, `/stop`, `/clarify`, `/approval`) и встроенный **Web Dashboard** на `http://127.0.0.1:8642/` (чат, просмотр сессий SQLite, статус платформ, MCP и cron).
 
-### Подключение Telegram-бота и доставки cron
+### Подключение Telegram, Discord, Slack и голосового ввода (STT)
 
-`hsr gateway run` может запускать HTTP API и Telegram-бота одновременно (или раздельно через `--only api` / `--only telegram`). По умолчанию доступ **fail-closed**: укажите числовые Telegram ID разрешённых пользователей (свой ID можно узнать командой `/whoami` боту):
+`hsr gateway run` может запускать HTTP API, Web Dashboard, Telegram, Discord и Slack одновременно (или выборочно через `--only api|telegram|discord|slack`). По умолчанию доступ во всех мессенджерах **fail-closed** (узнать свой ID можно командой `/whoami` или `!whoami`):
 
 ```bash
+# Telegram (+ автоматическая расшифровка голосовых сообщений через STT)
 export TELEGRAM_BOT_TOKEN="123456:AA..."
 export TELEGRAM_ALLOWED_USERS="123456789"
-# Опционально: чат или топик форума (<chat_id> или <chat_id>:<thread_id>) для доставки cron
 export TELEGRAM_HOME_CHANNEL="-1001234567890"
+# Опционально для STT (голосовые сообщения): GROQ_API_KEY, VOICE_TOOLS_OPENAI_KEY/OPENAI_API_KEY или stt.command в config.yaml
+
+# Discord (Gateway WebSocket v10)
+export DISCORD_BOT_TOKEN="..."
+export DISCORD_ALLOWED_USERS="123456789012345678"
+export DISCORD_HOME_CHANNEL="123456789012345678"
+
+# Slack (Socket Mode)
+export SLACK_BOT_TOKEN="xoxb-..."
+export SLACK_APP_TOKEN="xapp-..."
+export SLACK_ALLOWED_USERS="U01234567"
+export SLACK_HOME_CHANNEL="C01234567"
+
 hsr gateway run
 ```
 
-В Telegram доступны `/help`, `/whoami`, `/new`, `/stop`, `/status`, `/model`, `/compress` и `/sethome` (сохраняет текущий чат/топик как цель по умолчанию для `hsr cron add ... --deliver telegram`).
+Доставка результатов cron поддерживается для `--deliver local`, `telegram[:<chat_id>[:<thread_id>]]`, `discord[:<channel_id>]` и `slack[:<channel_id>]` (плюс `--failure-deliver`).
+
+### Подключение к IDE по ACP (`hsr acp`)
+
+Редакторы с поддержкой Agent Client Protocol (Zed, JetBrains, VS Code, Neovim) могут запускать `hsr acp` напрямую как локального агента по JSON-RPC 2.0 stdio (`hsr acp [--cwd <path>] [--yolo]`).
 
 ---
 

@@ -44,8 +44,8 @@ jobs:
           context: .
           load: true
           tags: hsr:smoke
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=linux-amd64
+          cache-to: type=gha,mode=max,scope=linux-amd64
 
       - name: Smoke-test CLI and gateway container
         run: |
@@ -78,11 +78,21 @@ jobs:
           code=$(docker inspect -f '{{.State.ExitCode}}' "$cid")
           test "$code" = "0"
 
-  publish:
-    name: Publish multi-arch image to GHCR
+  publish-arch:
+    name: Build native ${{ matrix.platform }} image
     needs: [build-and-smoke]
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -90,9 +100,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -104,30 +111,80 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute image tags
+      - name: Resolve image repository
         id: meta
+        env:
+          REPO: ${{ github.repository }}
+        run: echo "image=ghcr.io/${REPO,,}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push native image by digest
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=linux-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=linux-${{ matrix.arch }}
+
+      - name: Save image digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          mkdir -p /tmp/digests
+          touch "/tmp/digests/${DIGEST#sha256:}"
+          echo "$DIGEST" > "/tmp/digests/digest-${ARCH}.txt"
+
+      - name: Upload image digest
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: docker-digest-${{ matrix.arch }}
+          path: /tmp/digests/digest-${{ matrix.arch }}.txt
+          retention-days: 1
+
+  publish:
+    name: Publish multi-arch manifest to GHCR
+    needs: [publish-arch]
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Download image digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          path: /tmp/digests
+          pattern: docker-digest-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest
         env:
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
         run: |
-          repo_lc="${REPO,,}"
+          set -euo pipefail
+          image="ghcr.io/${REPO,,}"
           ver="${TAG#v}"
           minor="${ver%.*}"
-          {
-            echo "tags<<EOF"
-            echo "ghcr.io/${repo_lc}:${TAG}"
-            echo "ghcr.io/${repo_lc}:${ver}"
-            echo "ghcr.io/${repo_lc}:${minor}"
-            echo "ghcr.io/${repo_lc}:latest"
-            echo "EOF"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Build and push multi-arch image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          amd64_digest=$(tr -d '[:space:]' < /tmp/digests/digest-amd64.txt)
+          arm64_digest=$(tr -d '[:space:]' < /tmp/digests/digest-arm64.txt)
+          docker buildx imagetools create \
+            -t "${image}:${TAG}" \
+            -t "${image}:${ver}" \
+            -t "${image}:${minor}" \
+            -t "${image}:latest" \
+            "${image}@${amd64_digest}" \
+            "${image}@${arm64_digest}"
+          docker buildx imagetools inspect "${image}:${TAG}"

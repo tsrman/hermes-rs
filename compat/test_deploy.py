@@ -82,9 +82,13 @@ class DockerArtifactsTest(unittest.TestCase):
         path = REPO_ROOT / ".github" / "workflows" / "docker.yml"
         text = path.read_text(encoding="utf-8")
         self.assertIn("build-and-smoke:", text)
+        self.assertIn("publish-arch:", text)
         self.assertIn("publish:", text)
         self.assertIn("ghcr.io", text)
-        self.assertIn("linux/amd64,linux/arm64", text)
+        self.assertIn("linux/amd64", text)
+        self.assertIn("linux/arm64", text)
+        self.assertIn("ubuntu-24.04-arm", text)
+        self.assertIn("imagetools create", text)
         try:
             import yaml  # type: ignore[import-untyped]
         except ImportError:
