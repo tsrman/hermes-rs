@@ -196,6 +196,11 @@ pub(crate) fn merge(
 pub enum StreamDelta<'a> {
     Text(&'a str),
     Reasoning(&'a str),
+    /// Progress while the model is actively streaming a tool call's arguments.
+    ToolCallProgress {
+        name: &'a str,
+        args_bytes: usize,
+    },
 }
 
 impl Provider {

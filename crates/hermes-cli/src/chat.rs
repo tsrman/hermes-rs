@@ -1668,6 +1668,7 @@ where
                             event,
                             TurnEvent::ContextUsage { .. }
                                 | TurnEvent::Reasoning(_)
+                                | TurnEvent::ToolCallProgress { .. }
                                 | TurnEvent::ToolOutput { .. }
                         ) && (json_mode || !detailed)
                         {
@@ -1844,7 +1845,9 @@ fn format_json_event(event: TurnEvent<'_>) -> Event {
             fields.insert("text".into(), serde_json::json!(text));
             json_event("text", fields)
         }
-        TurnEvent::Reasoning(_) | TurnEvent::ToolOutput { .. } => String::new(),
+        TurnEvent::Reasoning(_)
+        | TurnEvent::ToolCallProgress { .. }
+        | TurnEvent::ToolOutput { .. } => String::new(),
         TurnEvent::Fallback(model) => {
             fields.insert("model".into(), serde_json::json!(model));
             json_event("fallback", fields)
@@ -1880,6 +1883,9 @@ fn format_event(event: TurnEvent<'_>, detailed: bool) -> Event {
             "Reasoning: {}",
             serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
         )),
+        TurnEvent::ToolCallProgress { name, args_bytes } => {
+            Event::Stderr(format!("Preparing tool: {name:?}\t{args_bytes}"))
+        }
         TurnEvent::Fallback(model) => Event::Stderr(format!("Model fallback: {model:?}")),
         TurnEvent::ToolStarted { name, detail, .. } => match detail.filter(|_| detailed) {
             Some(detail) => Event::Stderr(format!("Tool started: {name:?}\t{detail}")),

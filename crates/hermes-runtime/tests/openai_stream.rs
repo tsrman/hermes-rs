@@ -488,3 +488,51 @@ async fn stalled_stream_still_times_out_after_read_timeout() {
     }
     handle.join().unwrap();
 }
+
+#[tokio::test]
+async fn emits_reasoning_variants_and_tool_call_streaming_progress() {
+    use hermes_runtime::providers::StreamDelta;
+
+    let big_arg = "x".repeat(600);
+    let body = format!(
+        concat!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"thinking\":\"step one \"}},\"finish_reason\":null}}]}}\n\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_details\":[{{\"text\":\"step two\"}}]}},\"finish_reason\":null}}]}}\n\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{{\"name\":\"write_file\",\"arguments\":\"{{\\\"content\\\":\\\"\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n",
+            "data: [DONE]\n\n"
+        ),
+        big_arg
+    );
+    let (base, handle) = server(ok_response(&body));
+    let provider = OpenAiProvider::new(&base, "fixture", Duration::from_secs(5)).unwrap();
+    let mut thoughts = String::new();
+    let mut tool_progress: Vec<(String, usize)> = Vec::new();
+    let completion = provider
+        .complete_stream(
+            &json!({"model":"test", "messages":[]}),
+            |delta| match delta {
+                StreamDelta::Text(_) => {}
+                StreamDelta::Reasoning(t) => thoughts.push_str(t),
+                StreamDelta::ToolCallProgress { name, args_bytes } => {
+                    tool_progress.push((name.to_owned(), args_bytes));
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(thoughts, "step one step two");
+    assert_eq!(completion.tool_calls.len(), 1);
+    assert_eq!(completion.tool_calls[0].name, "write_file");
+    assert!(
+        tool_progress.len() >= 2,
+        "expected initial + argument growth progress deltas, got: {tool_progress:?}"
+    );
+    assert_eq!(tool_progress[0].0, "write_file");
+    assert!(
+        tool_progress.last().unwrap().1 >= 600,
+        "expected growing args_bytes: {tool_progress:?}"
+    );
+    handle.join().unwrap();
+}

@@ -250,6 +250,7 @@ impl ResponsesProvider {
         let mut completion = Completion::default();
         // Finished function calls keyed by output index, so order follows the model output.
         let mut calls = BTreeMap::<u64, ToolCall>::new();
+        let mut pending_call_names = BTreeMap::<u64, (String, usize, usize)>::new();
         let mut done = false;
         while let Some(bytes) = response.chunk().await.map_err(ProviderError::Http)? {
             for data in decoder.push(&bytes).map_err(ProviderError::InvalidSse)? {
@@ -270,6 +271,44 @@ impl ResponsesProvider {
                         if let Some(thought) = event.get("delta").and_then(Value::as_str) {
                             if !thought.is_empty() {
                                 on_delta(super::StreamDelta::Reasoning(thought));
+                            }
+                        }
+                    }
+                    Some("response.output_item.added") => {
+                        if let (Some(idx), Some(item)) = (
+                            event.get("output_index").and_then(Value::as_u64),
+                            event.get("item"),
+                        ) {
+                            if item.get("type").and_then(Value::as_str) == Some("function_call") {
+                                if let Some(name) = item
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .filter(|n| !n.is_empty())
+                                {
+                                    pending_call_names.insert(idx, (name.to_owned(), 0, 0));
+                                    on_delta(super::StreamDelta::ToolCallProgress {
+                                        name,
+                                        args_bytes: 0,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Some("response.function_call_arguments.delta") => {
+                        if let (Some(idx), Some(chunk)) = (
+                            event.get("output_index").and_then(Value::as_u64),
+                            event.get("delta").and_then(Value::as_str),
+                        ) {
+                            if let Some((name, total, reported)) = pending_call_names.get_mut(&idx)
+                            {
+                                *total += chunk.len();
+                                if total.saturating_sub(*reported) >= 256 {
+                                    *reported = *total;
+                                    on_delta(super::StreamDelta::ToolCallProgress {
+                                        name,
+                                        args_bytes: *total,
+                                    });
+                                }
                             }
                         }
                     }

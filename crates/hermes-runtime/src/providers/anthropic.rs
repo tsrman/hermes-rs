@@ -173,6 +173,7 @@ impl AnthropicProvider {
         let mut decoder = SseDecoder::new();
         let mut completion = Completion::default();
         let mut calls = BTreeMap::<u64, ToolCall>::new();
+        let mut reported_arg_bytes = BTreeMap::<u64, usize>::new();
         let mut done = false;
         while let Some(bytes) = response.chunk().await.map_err(ProviderError::Http)? {
             for data in decoder.push(&bytes).map_err(ProviderError::InvalidSse)? {
@@ -184,7 +185,8 @@ impl AnthropicProvider {
                             .get("content_block")
                             .ok_or(ProviderError::InvalidEvent)?;
                         if block.get("type").and_then(Value::as_str) == Some("tool_use") {
-                            let call = calls.entry(index(&event)?).or_default();
+                            let idx = index(&event)?;
+                            let call = calls.entry(idx).or_default();
                             call.id = string(block, "id")?;
                             let raw_name = string(block, "name")?;
                             call.name = if self.oauth_identity {
@@ -194,6 +196,13 @@ impl AnthropicProvider {
                             } else {
                                 raw_name
                             };
+                            reported_arg_bytes.insert(idx, 0);
+                            if !call.name.is_empty() {
+                                on_delta(super::StreamDelta::ToolCallProgress {
+                                    name: &call.name,
+                                    args_bytes: 0,
+                                });
+                            }
                         }
                     }
                     Some("content_block_delta") => {
@@ -212,11 +221,21 @@ impl AnthropicProvider {
                                     .get("partial_json")
                                     .and_then(Value::as_str)
                                     .ok_or(ProviderError::InvalidEvent)?;
-                                calls
-                                    .get_mut(&index(&event)?)
-                                    .ok_or(ProviderError::InvalidEvent)?
-                                    .arguments
-                                    .push_str(part);
+                                let idx = index(&event)?;
+                                let call =
+                                    calls.get_mut(&idx).ok_or(ProviderError::InvalidEvent)?;
+                                call.arguments.push_str(part);
+                                if !call.name.is_empty() {
+                                    let last = reported_arg_bytes.entry(idx).or_insert(0);
+                                    let current = call.arguments.len();
+                                    if current.saturating_sub(*last) >= 256 {
+                                        *last = current;
+                                        on_delta(super::StreamDelta::ToolCallProgress {
+                                            name: &call.name,
+                                            args_bytes: current,
+                                        });
+                                    }
+                                }
                             }
                             Some("thinking_delta") => {
                                 if let Some(thought) = delta.get("thinking").and_then(Value::as_str)

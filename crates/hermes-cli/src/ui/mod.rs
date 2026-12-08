@@ -401,6 +401,10 @@ pub enum ParsedStderr {
         summary: Option<String>,
     },
     Reasoning(String),
+    ToolCallProgress {
+        name: String,
+        args_bytes: usize,
+    },
     Fallback(String),
     ContextCompressed(String),
     IterationLimit(String),
@@ -532,6 +536,16 @@ pub fn parse_stderr_event(text: &str) -> ParsedStderr {
     if let Some(raw) = text.strip_prefix("Reasoning: ") {
         let chunk = serde_json::from_str::<String>(raw).unwrap_or_else(|_| raw.to_owned());
         return ParsedStderr::Reasoning(chunk);
+    }
+    if let Some(raw) = text.strip_prefix("Preparing tool: ") {
+        if let Some((name_raw, bytes_raw)) = raw.split_once('\t') {
+            if let Ok(args_bytes) = bytes_raw.trim().parse::<usize>() {
+                return ParsedStderr::ToolCallProgress {
+                    name: unquote_debug_str(name_raw),
+                    args_bytes,
+                };
+            }
+        }
     }
     if let Some(raw) = text.strip_prefix("Tool completed: ") {
         let (name, summary) = split_name_and_extra(raw);

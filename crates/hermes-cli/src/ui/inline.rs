@@ -882,6 +882,22 @@ pub async fn run(
                                     }
                                     true
                                 }
+                                ParsedStderr::ToolCallProgress { name, args_bytes } => {
+                                    if styled && !has_printed_text {
+                                        let label = if args_bytes >= 1024 {
+                                            format!(
+                                                "Preparing {name}… ({:.1} KB)",
+                                                args_bytes as f64 / 1024.0
+                                            )
+                                        } else if args_bytes > 0 {
+                                            format!("Preparing {name}… ({args_bytes} B)")
+                                        } else {
+                                            format!("Preparing {name}…")
+                                        };
+                                        sp_for_events.start(label);
+                                    }
+                                    true
+                                }
                                 ParsedStderr::ToolFinished {
                                     name,
                                     succeeded,

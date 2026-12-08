@@ -684,6 +684,21 @@ pub(super) fn render_feed(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, state
             )
         };
 
+        let preparing_label = app.preparing_tool.as_ref().map(|(name, bytes)| {
+            if *bytes >= 1024 * 1024 {
+                format!(
+                    "Preparing {name}… ({:.1} MB)",
+                    *bytes as f64 / (1024.0 * 1024.0)
+                )
+            } else if *bytes >= 1024 {
+                format!("Preparing {name}… ({:.1} KB)", *bytes as f64 / 1024.0)
+            } else if *bytes > 0 {
+                format!("Preparing {name}… ({bytes} B)")
+            } else {
+                format!("Preparing {name}…")
+            }
+        });
+
         if !visible_stream.is_empty() {
             if prev_ended_non_empty {
                 dynamic_lines.push(Line::from(""));
@@ -699,11 +714,21 @@ pub(super) fn render_feed(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, state
             ]));
             let cleaned = visible_stream.trim_start_matches(['\r', '\n']);
             dynamic_lines.extend(render_markdown_lines(cleaned, state.color));
+            if let Some(prep) = preparing_label {
+                dynamic_lines.push(Line::from(vec![
+                    Span::styled(spinner_glyph, Style::default().fg(Color::Cyan)),
+                    Span::styled(format!(" {prep}"), Style::default().fg(Color::DarkGray)),
+                ]));
+            }
         } else if has_thinking {
             if prev_ended_non_empty {
                 dynamic_lines.push(Line::from(""));
             }
-            let busy_label = app.background_status.as_deref().unwrap_or("Thinking…");
+            let busy_label = app
+                .background_status
+                .as_deref()
+                .or(preparing_label.as_deref())
+                .unwrap_or("Thinking…");
             dynamic_lines.push(Line::from(vec![
                 Span::styled(spinner_glyph, Style::default().fg(Color::Cyan)),
                 Span::styled(

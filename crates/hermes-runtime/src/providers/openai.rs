@@ -165,6 +165,7 @@ impl OpenAiProvider {
         let mut decoder = SseDecoder::new();
         let mut completion = Completion::default();
         let mut calls = BTreeMap::<u64, ToolCall>::new();
+        let mut reported_arg_bytes = BTreeMap::<u64, usize>::new();
         let mut done = false;
         while let Some(bytes) = response.chunk().await.map_err(ProviderError::Http)? {
             for data in decoder.push(&bytes).map_err(ProviderError::InvalidSse)? {
@@ -201,15 +202,7 @@ impl OpenAiProvider {
                     let Some(delta) = choice.get("delta") else {
                         continue;
                     };
-                    if let Some(thought) = delta
-                        .get("reasoning_content")
-                        .or_else(|| delta.get("reasoning"))
-                        .and_then(Value::as_str)
-                    {
-                        if !thought.is_empty() {
-                            on_delta(super::StreamDelta::Reasoning(thought));
-                        }
-                    }
+                    emit_reasoning_deltas(delta, &mut on_delta);
                     if let Some(text) = delta.get("content").and_then(Value::as_str) {
                         on_delta(super::StreamDelta::Text(text));
                         completion.content.push_str(text);
@@ -221,18 +214,33 @@ impl OpenAiProvider {
                                 .and_then(Value::as_u64)
                                 .ok_or(ProviderError::InvalidEvent)?;
                             let call = calls.entry(index).or_default();
+                            let mut name_arrived = false;
                             if let Some(id) = tool.get("id").and_then(Value::as_str) {
                                 call.id.push_str(id);
                             }
                             if let Some(name) =
                                 tool.pointer("/function/name").and_then(Value::as_str)
                             {
+                                if call.name.is_empty() && !name.is_empty() {
+                                    name_arrived = true;
+                                }
                                 call.name.push_str(name);
                             }
                             if let Some(args) =
                                 tool.pointer("/function/arguments").and_then(Value::as_str)
                             {
                                 call.arguments.push_str(args);
+                            }
+                            if !call.name.is_empty() {
+                                let last_reported = reported_arg_bytes.entry(index).or_insert(0);
+                                let current = call.arguments.len();
+                                if name_arrived || current.saturating_sub(*last_reported) >= 256 {
+                                    *last_reported = current;
+                                    on_delta(super::StreamDelta::ToolCallProgress {
+                                        name: &call.name,
+                                        args_bytes: current,
+                                    });
+                                }
                             }
                         }
                     }
@@ -294,19 +302,9 @@ where
             .unwrap_or("stop")
             .to_owned(),
     );
-    let message = choice
-        .get("message")
-        .and_then(Value::as_object)
-        .ok_or(ProviderError::InvalidEvent)?;
-    if let Some(thought) = message
-        .get("reasoning_content")
-        .or_else(|| message.get("reasoning"))
-        .and_then(Value::as_str)
-    {
-        if !thought.is_empty() {
-            on_delta(super::StreamDelta::Reasoning(thought));
-        }
-    }
+    let message_val = choice.get("message").ok_or(ProviderError::InvalidEvent)?;
+    let message = message_val.as_object().ok_or(ProviderError::InvalidEvent)?;
+    emit_reasoning_deltas(message_val, &mut on_delta);
     if let Some(text) = message.get("content").and_then(Value::as_str) {
         if !text.is_empty() {
             on_delta(super::StreamDelta::Text(text));
@@ -419,6 +417,36 @@ pub(super) async fn open_stream_bytes(
     }
 }
 
+fn emit_reasoning_deltas<F>(container: &Value, on_delta: &mut F)
+where
+    F: FnMut(super::StreamDelta<'_>),
+{
+    if let Some(thought) = container
+        .get("reasoning_content")
+        .or_else(|| container.get("reasoning"))
+        .or_else(|| container.get("thinking"))
+        .and_then(Value::as_str)
+    {
+        if !thought.is_empty() {
+            on_delta(super::StreamDelta::Reasoning(thought));
+            return;
+        }
+    }
+    if let Some(details) = container.get("reasoning_details").and_then(Value::as_array) {
+        for item in details {
+            if let Some(text) = item
+                .get("text")
+                .or_else(|| item.get("summary"))
+                .and_then(Value::as_str)
+            {
+                if !text.is_empty() {
+                    on_delta(super::StreamDelta::Reasoning(text));
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn build_client(timeout: Duration) -> Result<reqwest::Client, ProviderError> {
     // Use per-read idle timeout rather than a total request lifetime timeout so long, actively
     // streaming responses do not fail mid-body with `Decode { Body { TimedOut } }`, while stalled
@@ -431,6 +459,7 @@ pub(super) fn build_client(timeout: Duration) -> Result<reqwest::Client, Provide
         .tls_built_in_native_certs(true)
         .connect_timeout(connect_timeout)
         .read_timeout(timeout)
+        .tcp_keepalive(Some(Duration::from_secs(30)))
         .build()
         .map_err(ProviderError::Http)
 }
