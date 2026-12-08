@@ -162,6 +162,61 @@ impl ResumeDisplaySettings {
     }
 }
 
+/// Default per-read HTTP timeout for LLM provider requests (seconds).
+/// Matches the OpenAI Python SDK default (10 minutes) so slow reasoning models and
+/// non-streaming endpoints do not abort prematurely, while stalled sockets still time out.
+pub const DEFAULT_MODEL_TIMEOUT_SECS: u64 = 600;
+
+fn parse_timeout_str(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(n) = trimmed.parse::<u64>() {
+        return (n > 0).then_some(n);
+    }
+    let f = trimmed.parse::<f64>().ok()?;
+    if f.is_finite() && f > 0.0 && f <= (u64::MAX as f64) {
+        Some(f.ceil() as u64)
+    } else {
+        None
+    }
+}
+
+fn parse_timeout_secs(value: &serde_yaml::Value) -> Option<u64> {
+    match value {
+        serde_yaml::Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                return (u > 0).then_some(u);
+            }
+            let f = n.as_f64()?;
+            if f.is_finite() && f > 0.0 && f <= (u64::MAX as f64) {
+                Some(f.ceil() as u64)
+            } else {
+                None
+            }
+        }
+        serde_yaml::Value::String(s) => parse_timeout_str(s),
+        _ => None,
+    }
+}
+
+fn env_model_timeout_secs(secrets: &HashMap<String, String>) -> Option<u64> {
+    [
+        "HERMES_MODEL_TIMEOUT",
+        "HERMES_API_TIMEOUT",
+        "OPENAI_TIMEOUT",
+    ]
+    .into_iter()
+    .find_map(|var| {
+        std::env::var(var)
+            .ok()
+            .or_else(|| secrets.get(var).cloned())
+            .as_deref()
+            .and_then(parse_timeout_str)
+    })
+}
+
 pub struct ChatSettings {
     /// Interactive console UI mode (`ui.mode` / `HERMES_UI`).
     pub ui_mode: UiModeSetting,
@@ -209,6 +264,10 @@ pub struct ChatSettings {
     pub misplaced_keys: Vec<String>,
     /// `model_overrides`: context windows by provider and model.
     pub model_overrides: ModelOverrides,
+    /// `model.timeout`, else named provider's `timeout`, else `timeouts.model` / `timeouts.api`,
+    /// else `HERMES_MODEL_TIMEOUT` / `HERMES_API_TIMEOUT` / `OPENAI_TIMEOUT` (seconds).
+    /// Defaults to [`DEFAULT_MODEL_TIMEOUT_SECS`] when unset.
+    pub model_timeout_secs: Option<u64>,
     pub api_max_attempts: u32,
     pub max_turns: u32,
     pub fallbacks: Vec<FallbackSettings>,
@@ -1150,6 +1209,7 @@ pub struct FallbackSettings {
     pub responses: bool,
     pub base_url: String,
     pub api_key: Option<String>,
+    pub timeout_secs: Option<u64>,
 }
 
 impl Default for ChatSettings {
@@ -1178,6 +1238,7 @@ impl Default for ChatSettings {
             custom_providers: Vec::new(),
             misplaced_keys: Vec::new(),
             model_overrides: ModelOverrides::default(),
+            model_timeout_secs: None,
             api_max_attempts: 3,
             max_turns: 90,
             fallbacks: Vec::new(),
@@ -1466,6 +1527,7 @@ pub fn load_chat_settings(home: Option<&Path>) -> Result<ChatSettings, String> {
         let ui_mode = UiModeSetting::from_config(&serde_yaml::Value::Null, &HashMap::new());
         return Ok(ChatSettings {
             ui_mode,
+            model_timeout_secs: env_model_timeout_secs(&HashMap::new()),
             terminal_local: terminal_env
                 .as_deref()
                 .is_none_or(|backend| backend == "local"),
@@ -1562,6 +1624,11 @@ pub fn load_chat_settings(home: Option<&Path>) -> Result<ChatSettings, String> {
             if settings.base_url.as_deref().is_none_or(str::is_empty) {
                 settings.base_url = default_base_url(provider).map(str::to_owned);
             }
+            settings.model_timeout_secs = model
+                .get("timeout")
+                .or_else(|| model.get("timeout_secs"))
+                .and_then(parse_timeout_secs)
+                .or_else(|| named.as_ref().and_then(|entry| entry.timeout_secs));
         } else if !model.is_null() {
             return Err("invalid model settings in config.yaml".into());
         }
@@ -1594,6 +1661,17 @@ pub fn load_chat_settings(home: Option<&Path>) -> Result<ChatSettings, String> {
         }
     }
     settings.secrets = secrets.clone();
+    if settings.model_timeout_secs.is_none() {
+        settings.model_timeout_secs = config
+            .get("timeouts")
+            .and_then(|t| {
+                t.get("model")
+                    .or_else(|| t.get("api"))
+                    .or_else(|| t.get("provider"))
+            })
+            .and_then(parse_timeout_secs)
+            .or_else(|| env_model_timeout_secs(&secrets));
+    }
     settings.ui_mode = UiModeSetting::from_config(&config, &secrets);
     settings.streaming = config
         .get("display")
@@ -1822,6 +1900,10 @@ fn fallback_settings(
         responses,
         base_url: base_url.to_owned(),
         api_key,
+        timeout_secs: entry
+            .get("timeout")
+            .or_else(|| entry.get("timeout_secs"))
+            .and_then(parse_timeout_secs),
     })
 }
 
@@ -2332,6 +2414,7 @@ pub struct CustomProvider {
     api_key: Option<String>,
     key_env: Option<String>,
     api_mode: Option<String>,
+    timeout_secs: Option<u64>,
     extra_body: Option<serde_json::Map<String, serde_json::Value>>,
     extra_headers: Vec<(String, String)>,
 }
@@ -2480,6 +2563,10 @@ fn custom_provider(key: Option<&str>, entry: &serde_yaml::Value) -> Option<Custo
         api_key: text(&["api_key"]).map(str::to_owned),
         key_env: text(&["key_env", "api_key_env"]).map(str::to_owned),
         api_mode: text(&["api_mode", "transport"]).map(canonical_api_mode),
+        timeout_secs: entry
+            .get("timeout")
+            .or_else(|| entry.get("timeout_secs"))
+            .and_then(parse_timeout_secs),
         extra_body,
         extra_headers: entry
             .get("extra_headers")
@@ -3227,5 +3314,81 @@ mod mcp_timeout_tests {
         sl.admin_users = vec!["U_ADMIN".to_owned()];
         assert!(sl.is_user_admin("U_ADMIN"));
         assert!(!sl.is_user_admin("U1"));
+    }
+
+    #[test]
+    fn model_timeout_precedence_and_parsing() {
+        // 1. `model.timeout` wins over provider timeout, `timeouts.model`, and `.env`.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".env"), "HERMES_API_TIMEOUT=450\n").unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            r#"
+providers:
+  slow_local:
+    base_url: http://127.0.0.1:8080/v1
+    model: local-qwen
+    timeout: 720
+model:
+  provider: slow_local
+  timeout: 900
+timeouts:
+  model: 500
+fallback_model:
+  - provider: custom
+    model: backup
+    base_url: http://127.0.0.1:8081/v1
+    timeout: 330
+"#,
+        )
+        .unwrap();
+        let settings = load_chat_settings(Some(dir.path())).unwrap();
+        assert_eq!(settings.model_timeout_secs, Some(900));
+        assert_eq!(settings.fallbacks.len(), 1);
+        assert_eq!(settings.fallbacks[0].timeout_secs, Some(330));
+
+        // 2. Named provider's `timeout` wins when `model.timeout` is unset.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            r#"
+providers:
+  slow_local:
+    base_url: http://127.0.0.1:8080/v1
+    model: local-qwen
+    timeout: 720
+model:
+  provider: slow_local
+timeouts:
+  model: 500
+"#,
+        )
+        .unwrap();
+        let settings = load_chat_settings(Some(dir.path())).unwrap();
+        assert_eq!(settings.model_timeout_secs, Some(720));
+
+        // 3. `timeouts.model` wins over `.env` when neither `model.timeout` nor provider sets it.
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  default: m\ntimeouts:\n  model: '500'\n",
+        )
+        .unwrap();
+        let settings = load_chat_settings(Some(dir.path())).unwrap();
+        assert_eq!(settings.model_timeout_secs, Some(500));
+
+        // 4. `.env` fallback (`HERMES_API_TIMEOUT`) applies when config leaves timeout unset.
+        std::fs::write(dir.path().join("config.yaml"), "model:\n  default: m\n").unwrap();
+        let settings = load_chat_settings(Some(dir.path())).unwrap();
+        assert_eq!(settings.model_timeout_secs, Some(450));
+
+        // 5. Zero, negative, or invalid values are ignored (falls back to DEFAULT_MODEL_TIMEOUT_SECS).
+        std::fs::remove_file(dir.path().join(".env")).unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "model:\n  default: m\n  timeout: 0\ntimeouts:\n  model: nope\n",
+        )
+        .unwrap();
+        let settings = load_chat_settings(Some(dir.path())).unwrap();
+        assert_eq!(settings.model_timeout_secs, None);
+        assert_eq!(DEFAULT_MODEL_TIMEOUT_SECS, 600);
     }
 }

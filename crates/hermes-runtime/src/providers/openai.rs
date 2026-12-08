@@ -151,10 +151,9 @@ impl OpenAiProvider {
             request.insert("stream".into(), Value::Bool(false));
             request.remove("stream_options");
             let response = self.open_stream(&request).await?;
-            let payload: Value = response
-                .json()
-                .await
-                .map_err(|_| ProviderError::InvalidEvent)?;
+            let bytes = response.bytes().await.map_err(ProviderError::Http)?;
+            let payload: Value =
+                serde_json::from_slice(&bytes).map_err(|_| ProviderError::InvalidEvent)?;
             return parse_non_streaming_completion(&payload, on_delta);
         }
         request.insert("stream".into(), Value::Bool(true));
@@ -421,12 +420,17 @@ pub(super) async fn open_stream_bytes(
 }
 
 pub(super) fn build_client(timeout: Duration) -> Result<reqwest::Client, ProviderError> {
+    // Use per-read idle timeout rather than a total request lifetime timeout so long, actively
+    // streaming responses do not fail mid-body with `Decode { Body { TimedOut } }`, while stalled
+    // streams and unresponsive upstreams still abort after `timeout` seconds of silence.
+    let connect_timeout = timeout.min(Duration::from_secs(30));
     reqwest::Client::builder()
         .use_rustls_tls()
         // Keep OS trust as the only source even if another dependency enables bundled roots.
         .tls_built_in_root_certs(false)
         .tls_built_in_native_certs(true)
-        .timeout(timeout)
+        .connect_timeout(connect_timeout)
+        .read_timeout(timeout)
         .build()
         .map_err(ProviderError::Http)
 }
