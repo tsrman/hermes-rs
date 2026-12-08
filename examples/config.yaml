@@ -1,0 +1,558 @@
+# ==============================================================================
+# Hermes Agent (hsr) — полный пример конфигурации профиля (`config.yaml`)
+# ==============================================================================
+#
+# Расположение по умолчанию:
+#   ~/.hsr/config.yaml                  (или ~/.hermes/config.yaml, если существует)
+#   ~/.hsr/profiles/<имя>/config.yaml   (при запуске с `-p <имя>`)
+#
+# Секреты (API-ключи, токены ботов) рекомендуется хранить в `.env` рядом с
+# `config.yaml` или в переменных окружения и ссылаться на них через `${VAR}`
+# или `${env:VAR}` — подстановка работает во всех строковых значениях.
+#
+# В этом файле активны безопасные значения по умолчанию, а расширенные и
+# опциональные секции показаны в комментариях. Файл можно скопировать целиком
+# и раскомментировать нужные блоки.
+# ==============================================================================
+
+
+# ------------------------------------------------------------------------------
+# 1. Основная модель и провайдер
+# ------------------------------------------------------------------------------
+model:
+  # Встроенный провайдер:
+  #   custom, openai, anthropic, openrouter, nvidia, bedrock, vertex,
+  #   openai-codex, nous, xai-oauth, qwen-oauth, minimax-oauth,
+  #   а также любой из 32 встроенных профилей (deepseek, groq, mistral, xai,
+  #   google, ollama, lmstudio, together, fireworks, zai и др.)
+  #   либо имя/ключ вашей записи из секции `providers:` ниже.
+  provider: custom
+
+  # Имя модели по умолчанию (можно переопределить флагом `--model` или `/model`).
+  default: gpt-4o-mini
+
+  # Базовый URL API (для `custom` или переопределения стандартного адреса).
+  base_url: https://api.openai.com/v1
+
+  # API-ключ (приоритет: `--api-key` > `model.api_key` > `HERMES_API_KEY` > ключ провайдера).
+  # Лучше задавать через `.env` и `${HERMES_API_KEY}`.
+  # api_key: "${HERMES_API_KEY}"
+
+  # Режим API:
+  #   chat_completions    — стандартный OpenAI Chat Completions (`/chat/completions`)
+  #   codex_responses     — OpenAI Responses API (`/responses`)
+  #   anthropic_messages  — Anthropic Messages API (`/messages`, для записей в `providers:`)
+  # api_mode: chat_completions
+
+  # Таймаут ожидания данных от провайдера в секундах (per-read idle timeout).
+  # По умолчанию 600 с: активный стрим не обрывается на длинных ответах,
+  # а зависшее соединение или долгий thinking без байтов ждёт до `timeout` секунд.
+  # Приоритет: model.timeout > providers.<name>.timeout > timeouts.model >
+  #            HERMES_MODEL_TIMEOUT / HERMES_API_TIMEOUT / OPENAI_TIMEOUT > 600.
+  # Удобно менять командой: `hsr config set model.timeout 900`
+  timeout: 600
+
+  # Явный размер контекстного окна модели в токенах (для расчёта автосжатия).
+  # context_length: 128000
+
+  # Дополнительные HTTP-заголовки, отправляемые с каждым запросом к модели.
+  # default_headers:
+  #   X-Title: "Hermes Agent"
+  #   HTTP-Referer: "https://example.com"
+
+
+# ------------------------------------------------------------------------------
+# 2. Именованные кастомные провайдеры (`providers:`)
+# ------------------------------------------------------------------------------
+# На запись можно сослаться в `model.provider: local_vllm`.
+# Поддерживаются также camelCase-алиасы (`baseUrl`, `apiKey`, `apiMode`, `keyEnv`,
+# `defaultModel`, `contextLength`).
+# providers:
+#   local_vllm:
+#     enabled: true                       # false отключает провайдер
+#     base_url: http://127.0.0.1:8000/v1
+#     model: Qwen/Qwen3-Coder-30B-A3B     # или `default_model`
+#     api_key: "${LOCAL_VLLM_KEY}"        # либо `key_env: LOCAL_VLLM_KEY`
+#     api_mode: chat_completions          # chat_completions | codex_responses | anthropic_messages
+#     timeout: 900                        # таймаут (сек) специально для этого провайдера
+#     context_length: 131072
+#     # Каталог моделей и их контекстные окна:
+#     models:
+#       Qwen/Qwen3-Coder-30B-A3B:
+#         context_length: 131072
+#     # Дополнительные поля тела JSON-запроса (отправляются в основном ходе, но не в сжатии):
+#     extra_body:
+#       chat_template_kwargs:
+#         enable_thinking: true
+#     # Дополнительные заголовки только для этого провайдера:
+#     extra_headers:
+#       X-Custom-Client: "hsr"
+
+
+# ------------------------------------------------------------------------------
+# 3. Резервные модели (fallback при 429 / 5xx / обрыве потока / таймауте)
+# ------------------------------------------------------------------------------
+# fallback_model:
+#   - provider: openrouter
+#     model: anthropic/claude-sonnet-4
+#     # base_url: https://openrouter.ai/api/v1
+#     # api_key: "${OPENROUTER_API_KEY}"
+#     # key_env: OPENROUTER_API_KEY
+#     # api_mode: chat_completions
+#     # timeout: 600
+
+
+# ------------------------------------------------------------------------------
+# 4. Переопределения контекстных окон (`model_overrides`)
+# ------------------------------------------------------------------------------
+# model_overrides:
+#   openai/gpt-4.1:
+#     context_length: 1047576
+#   my-local-model:
+#     context_length: 65536
+
+
+# ------------------------------------------------------------------------------
+# 5. Глобальные таймауты (`timeouts`)
+# ------------------------------------------------------------------------------
+timeouts:
+  # Общий запасной таймаут для запросов к LLM, если не задан `model.timeout` (сек).
+  # Также принимаются синонимы `api` и `provider`.
+  model: 600
+  mcp:
+    # Таймаут вызова MCP-инструмента по умолчанию (сек, по умолчанию 300).
+    tool_call: 300
+
+
+# ------------------------------------------------------------------------------
+# 6. Облачные провайдеры: Google Vertex AI и AWS Bedrock
+# ------------------------------------------------------------------------------
+# vertex:
+#   project_id: my-gcp-project            # или env GOOGLE_CLOUD_PROJECT
+#   region: global                        # или us-central1 / europe-west4
+#   credentials_path: /path/to/sa.json    # или env GOOGLE_APPLICATION_CREDENTIALS
+#
+# bedrock:
+#   region: us-east-1                     # или env AWS_REGION / AWS_DEFAULT_REGION
+#   guardrail:
+#     guardrail_identifier: gr-xxxxxxxx   # или `id`
+#     guardrail_version: "1"              # или `version` (по умолчанию DRAFT)
+#     stream_processing_mode: sync        # sync | async
+#     trace: enabled                      # enabled | disabled
+
+
+# ------------------------------------------------------------------------------
+# 7. Поведение агента (`agent`) и рассуждения (reasoning)
+# ------------------------------------------------------------------------------
+agent:
+  # Максимальное число итераций (tool calls + ответы) за один ход (по умолчанию 90).
+  max_turns: 90
+
+  # Количество попыток при сетевых сбоях / 5xx / 429 до перехода на fallback (по умолчанию 3).
+  api_max_retries: 3
+
+  # Уровень рассуждений (reasoning): off | minimal | low | medium | high | xhigh | auto.
+  # reasoning_effort: medium
+
+  # Индивидуальный уровень рассуждений по имени модели:
+  # reasoning_overrides:
+  #   o3-mini: high
+  #   deepseek-reasoner: high
+
+  # Подробность текстовых ответов для моделей с поддержкой verbosity: low | medium | high.
+  # text_verbosity: medium
+
+  # Таймаут ожидания ответа пользователя на `clarify` в секундах (0 — без ограничения; по умолч. 90).
+  # Также поддерживается старый ключ верхнего уровня `clarify: { timeout: 90 }`.
+  clarify_timeout: 90
+
+  # Защита от зацикливания одинаковых вызовов и «пустых обещаний» без действий (по умолчанию true).
+  stall_guards: true
+
+  # Повторный пинок при пустом «сейчас сделаю» без tool call: auto | on | off.
+  intent_ack_continuation: auto
+
+  # Как передавать изображения из инструментов в диалог:
+  #   multimodal (по умолчанию) | text (только метаданные; модель смотрит через `vision_analyze`)
+  # image_input_mode: text
+
+  # Подсказки системного промпта (по умолчанию auto / true):
+  # task_completion_guidance: true
+  # parallel_tool_call_guidance: true
+  # tool_use_enforcement: auto            # auto | always | never
+  # execution_guidance: auto              # auto | always | never
+  # coding_context: auto                  # auto | on | off
+  # coding_instructions:                  # строка или список строк
+  #   - "Всегда запускай тесты перед завершением задачи."
+  # environment_hint: "Production staging VM (Ubuntu 24.04)"
+
+  # Файл с предзаполненными сообщениями после системного промпта (JSON/YAML).
+  # Также поддерживается верхний ключ `prefill_messages_file` и `HERMES_PREFILL_MESSAGES_FILE`.
+  # prefill_messages_file: prefill.json
+
+# Часовой пояс для системного промпта и расписания cron (IANA, напр. "Europe/Moscow", "Asia/Novosibirsk").
+# timezone: UTC
+
+# Дополнительные инструкции для CLI-платформы:
+# platform_hints:
+#   cli:
+#     append: "Отвечай кратко и по делу."
+#     # replace: "..."
+
+
+# ------------------------------------------------------------------------------
+# 8. Интерфейс (`ui`, `display`)
+# ------------------------------------------------------------------------------
+ui:
+  # Режим интерфейса `hsr chat`: auto | tui | inline | plain (или env `HERMES_UI`).
+  mode: auto
+
+display:
+  # Потоковый вывод ответов (SSE streaming). По умолчанию true (рекомендуется оставлять true).
+  # Также поддерживается `streaming: { enabled: true }`.
+  streaming: true
+
+  # Настройки краткого показа истории при `--resume` / `--continue`:
+  resume_max_user_chars: 280
+  resume_max_assistant_chars: 420
+  resume_max_assistant_lines: 6
+  resume_skip_tool_only: true
+
+
+# ------------------------------------------------------------------------------
+# 9. Сжатие контекста (`compression`) и вспомогательные модели (`auxiliary`)
+# ------------------------------------------------------------------------------
+compression:
+  enabled: true
+  # Доля заполнения контекстного окна для запуска автосжатия (0.0..1.0; по умолчанию 0.5).
+  threshold: 0.5
+  # Абсолютный порог в токенах (берётся минимум из `threshold * context_length` и `threshold_tokens`).
+  # threshold_tokens: 80000
+  # Переопределения доли `threshold` для конкретных моделей:
+  # model_thresholds:
+  #   gpt-4o: 0.6
+  # Целевой размер сжатого контекста (0.10..0.80).
+  # target_ratio: 0.25
+  # Сколько первых и последних сообщений защищать от сжатия:
+  protect_first_n: 3
+  protect_last_n: 20
+  # Режим хвоста: smart (по умолчанию) | legacy
+  # tail_mode: smart
+  min_tail_user_messages: 1
+  max_attempts: 3
+  in_place: true
+  checkpoint_required: false
+
+# Выделенные маршруты для побочных задач (сжатие контекста и анализ изображений):
+# auxiliary:
+#   compression:
+#     provider: auto                      # auto — использовать основного провайдера
+#     model: gpt-4o-mini
+#     # base_url: https://api.openai.com/v1
+#     # api_key: "${OPENAI_API_KEY}"
+#     # key_env: OPENAI_API_KEY
+#     # api_mode: chat_completions
+#     # timeout: 120
+#     # extra_body: {}
+#   vision:
+#     provider: auto
+#     model: gpt-4o
+#     # timeout: 180
+
+
+# ------------------------------------------------------------------------------
+# 10. Подагенты (`delegation`)
+# ------------------------------------------------------------------------------
+delegation:
+  # Максимальное число параллельных подагентов и лимиты их работы:
+  max_concurrent_children: 3
+  oneshot_max_children: 3
+  max_iterations: 50
+  max_spawn_depth: 2                      # или env DELEGATION_MAX_SPAWN_DEPTH
+  # child_timeout_seconds: 600            # или env DELEGATION_CHILD_TIMEOUT_SECONDS
+  subagent_auto_approve: false
+  # Можно задать отдельную модель/провайдера для подагентов:
+  # provider: openai
+  # model: gpt-4o-mini
+  # base_url: https://api.openai.com/v1
+  # api_key: "${OPENAI_API_KEY}"
+  # key_env: OPENAI_API_KEY
+  # api_mode: chat_completions
+
+
+# ------------------------------------------------------------------------------
+# 11. Подтверждения действий (`approvals`) и безопасность (`security`)
+# ------------------------------------------------------------------------------
+approvals:
+  # Режим подтверждений: ask (по умолчанию) | off (аналог `--yolo`; hardline и `deny` действуют всегда).
+  mode: ask
+  # Таймаут ожидания подтверждения в секундах (по умолчанию 300).
+  timeout: 300
+  # Подтверждение запуска Python (`execute_code`): auto | ask | off.
+  code: auto
+  # Подтверждение правок файлов (`write_file`, `patch`): ask (по умолчанию) | off.
+  edits: ask
+  # Подтверждение создания/изменения/удаления навыков (`skill_manage`): off (по умолч.) | ask.
+  skills: off
+  # Белый и чёрный списки шаблонов команд (`*`, `?`; `deny` всегда побеждает `--yolo`):
+  allow: []
+  deny: []
+  # Поведение для помеченных команд без интерактивного пользователя (`-q` / `cron`): deny | approve.
+  single_query_mode: deny
+  cron_mode: deny
+
+# Постоянный список одобренных команд / ключей детектора (пополняется ответом "always"):
+# command_allowlist:
+#   - "git status*"
+
+security:
+  # Автоматическая редакция секретов в логах/выводе инструментов (или env `HERMES_REDACT_SECRETS`).
+  redact_secrets: true
+  # Редакция телефонных номеров в ответах (`false` — сохранять номера).
+  redact_phone_numbers: true
+  # Разрешать ли веб-инструментам и браузеру обращаться к localhost / приватным IP (SSRF-защита).
+  # Также управляется env `HERMES_ALLOW_PRIVATE_URLS`.
+  allow_private_urls: false
+  # Блокировка доменов для `web_search` / `web_extract` / `vision_analyze` / `browser`:
+  website_blocklist:
+    enabled: false
+    domains: []
+    # shared_file: /path/to/blocked_domains.txt
+
+
+# ------------------------------------------------------------------------------
+# 12. Терминал, выполнение кода и лимиты вывода
+# ------------------------------------------------------------------------------
+terminal:
+  # Таймаут одной foreground-команды по умолчанию (1..=600 сек; или env `TERMINAL_TIMEOUT`).
+  timeout: 180
+  # Дополнительные переменные окружения, пробрасываемые в shell (кроме ключей LLM):
+  env_passthrough: []
+  # Файлы инициализации shell (если не заданы — стандартные `.bashrc`/`.profile` на Unix):
+  # shell_init_files:
+  #   - ~/.bashrc
+  auto_source_bashrc: true
+
+code_execution:
+  # Таймаут одного вызова `execute_code` (сек) и лимит вложенных вызовов инструментов:
+  timeout: 300
+  max_tool_calls: 50
+
+tool_output:
+  # Ограничения размера вывода инструментов (с сохранением начала и конца):
+  max_bytes: 50000
+  max_lines: 500
+  max_line_length: 2000
+
+# Лимит символов для `read_file` за один вызов:
+# file_read_max_chars: 100000
+
+tool_budget:
+  # Порог вытеснения крупных ответов MCP на диск (`<профиль>/cache/spillover`, 50 000..100 000).
+  mcp_result_size_chars: 50000
+
+
+# ------------------------------------------------------------------------------
+# 13. Память (`memory`), навыки (`skills`) и политика инструментов (`tools`)
+# ------------------------------------------------------------------------------
+memory:
+  memory_enabled: true
+  user_profile_enabled: true
+  memory_char_limit: 2200
+  user_char_limit: 1375
+
+skills:
+  disabled: []
+  # platform_disabled:
+  #   cli: []
+  auto_load: []                           # навыки, загружаемые в системный промпт автоматически
+  project_discovery: true                 # искать навыки в `.hermes/skills` проекта
+  trusted_project_dirs: []
+  external_dirs: []
+  # create_dir: ~/.hsr/skills
+  # index_desc_limit: 160
+  guard_agent_created: false
+  write_approval: false
+  template_vars: true
+  inline_shell: false
+  ledger: true
+  # config: {}                            # произвольные параметры для отдельных навыков
+
+tools:
+  # Отложенная загрузка инструментов через `tool_search`:
+  tool_search:
+    defer_mcp: false
+    max_search_limit: 25
+    search_default_limit: 5
+    listing: true
+    listing_max_tokens: 4000
+    threshold_pct: 5.0
+  # Список инструментов/наборов, скрываемых до поиска через `tool_search`:
+  # defer:
+  #   - mcp
+
+# Наборы инструментов по платформам (если не заданы — используются встроенные `hermes-<platform>`):
+# platform_toolsets:
+#   cli: [hermes-cli]
+#   api_server: [hermes-api-server]
+#   telegram: [hermes-telegram]
+#   discord: [hermes-discord]
+#   slack: [hermes-slack]
+#   cron: [hermes-cron]
+
+
+# ------------------------------------------------------------------------------
+# 14. Веб-поиск, браузер (CDP), зрение, генерация изображений, TTS, STT, X Search
+# ------------------------------------------------------------------------------
+web:
+  # Общий или раздельный бэкенд:
+  #   tavily | perplexity | exa | parallel | keenable | firecrawl |
+  #   searxng | brave-free | ddgs | xai | openai-native
+  # Если не указано — выбирается автоматически по доступным ключам в `.env`.
+  # backend: tavily
+  # search_backend: tavily
+  # extract_backend: firecrawl
+  # extract_char_limit: 20000
+  # xai:
+  #   model: grok-4-fast
+  #   timeout: 60
+
+browser:
+  # URL запущенного Chromium с `--remote-debugging-port=9222` (или `hsr browser connect --save`,
+  # или env `BROWSER_CDP_URL`).
+  # cdp_url: http://127.0.0.1:9222
+  allow_private_urls: false
+
+vision:
+  # Нативное прикрепление изображений к основному ходу (если не задан `auxiliary.vision`).
+  native: true
+
+# image_gen:
+#   # Требует `FAL_KEY` в `.env`.
+#   model: fal-ai/flux-2/flash
+#   aspect_ratio: "1:1"
+#   # base_url: https://fal.run
+
+# tts:
+#   # Провайдер: openai | elevenlabs | имя из `tts.providers` (например, локальная команда)
+#   provider: openai
+#   openai:
+#     model: gpt-4o-mini-tts
+#     voice: alloy
+#   # elevenlabs:
+#   #   voice_id: "..."
+#   #   model_id: eleven_multilingual_v2
+#   # providers:
+#   #   local_piper:
+#   #     type: command
+#   #     extension: wav
+#   #     command: ["piper", "--output_file", "{output}"]
+
+# stt:
+#   # Распознавание голосовых/аудиосообщений (в т.ч. автоматически в Telegram).
+#   enabled: true
+#   provider: auto                        # auto | groq | openai | custom | command
+#   # model: whisper-large-v3-turbo       # groq: whisper-large-v3-turbo; openai: whisper-1
+#   # base_url: http://127.0.0.1:8080/v1  # для provider: custom (ключ берётся только из stt.api_key)
+#   # api_key: "${STT_API_KEY}"
+#   # language: ru
+#   # command: ["whisper-cli", "-f", "{file}", "--output-txt"]
+#   timeout_secs: 60
+
+# x_search:
+#   # Требует `XAI_API_KEY` или `hsr auth login xai-oauth`.
+#   model: grok-4-fast
+#   # base_url: https://api.x.ai/v1
+#   # reasoning_effort: medium
+#   timeout_seconds: 180
+#   retries: 2
+
+
+# ------------------------------------------------------------------------------
+# 15. MCP-серверы (`mcp_servers`)
+# ------------------------------------------------------------------------------
+# mcp_servers:
+#   filesystem:
+#     enabled: true
+#     command: npx
+#     args: ["-y", "@modelcontextprotocol/server-filesystem", "/workspace"]
+#     env:
+#       NODE_ENV: production
+#     timeout: 120                        # таймаут вызова инструмента (сек)
+#     connect_timeout: 60                 # таймаут подключения (сек)
+#     defer: false                        # true — скрыть инструменты за `tool_search`
+#     trust: untrusted                    # full | untrusted (fail-closed -> writes)
+#     approval: writes                    # off | writes | ask | true | false
+#     tools:
+#       include: []                       # белый список инструментов (если задан)
+#       exclude: []                       # чёрный список инструментов
+#       resources: true                   # включить tools для MCP resources и подписок
+#       prompts: true                     # включить tools для MCP prompts
+#     sampling: false                     # или {enabled: true, max_rpm: 10, timeout: 60, max_tokens_cap: 4096, model: "...", allowed_models: [...]}
+#     elicitation: false                  # или {enabled: true}
+#
+#   remote_api:
+#     url: https://mcp.example.com/mcp
+#     transport: streamable_http          # streamable_http (по умолч.) | sse (legacy)
+#     headers:
+#       Authorization: "Bearer ${MCP_TOKEN}"  # либо интерактивно: `hsr auth login mcp:remote_api`
+#     timeout: 120
+
+
+# ------------------------------------------------------------------------------
+# 16. Единый шлюз (`hsr gateway run`): HTTP API, Web Dashboard, боты
+# ------------------------------------------------------------------------------
+# platforms:
+#   api_server:
+#     enabled: true
+#     extra:
+#       host: 127.0.0.1                   # или env API_SERVER_HOST
+#       port: 8642                        # или env API_SERVER_PORT
+#       key: "${API_SERVER_KEY}"          # обязателен (Bearer-токен для /v1/* и дашборда)
+#       cors_origins: []                  # или env API_SERVER_CORS_ORIGINS
+#       model_name: hermes-agent          # имя модели в GET /v1/models
+#       interactive_approvals: false      # true — запрашивать подтверждения через POST /v1/runs/{id}/approval
+#
+#   telegram:
+#     enabled: false
+#     extra:
+#       bot_token: "${TELEGRAM_BOT_TOKEN}"
+#       allowed_users: [123456789]        # fail-closed: пустой список запрещает всем
+#       admin_users: [123456789]          # при allow_all_users: true пустой список НЕ даёт прав админа
+#       allow_all_users: false
+#       home_channel: "-1001234567890"    # цель по умолчанию для `--deliver telegram` (или /sethome)
+#       require_mention: true             # требовать @упоминание бота в группах
+#       free_response_channels: []        # ID чатов/групп, где бот отвечает без @упоминания
+#       poll_timeout: 30                  # long-polling timeout (1..=60 сек)
+#       stream_edits: true                # плавное редактирование ответа во время генерации
+#
+#   discord:
+#     enabled: false
+#     extra:
+#       bot_token: "${DISCORD_BOT_TOKEN}"
+#       allowed_users: ["123456789012345678"]
+#       admin_users: ["123456789012345678"]
+#       allow_all_users: false
+#       home_channel: "987654321098765432"
+#       require_mention: true
+#       free_response_channels: []
+#
+#   slack:
+#     enabled: false
+#     extra:
+#       bot_token: "${SLACK_BOT_TOKEN}"   # xoxb-...
+#       app_token: "${SLACK_APP_TOKEN}"   # xapp-... (Socket Mode)
+#       allowed_users: ["U0123456789"]
+#       admin_users: ["U0123456789"]
+#       allow_all_users: false
+#       home_channel: "C0123456789"
+#       require_mention: true
+#       free_response_channels: []
+
+
+# ------------------------------------------------------------------------------
+# 17. Планировщик задач (`cron`)
+# ------------------------------------------------------------------------------
+cron:
+  # Догонять ли пропущенные запуски при старте `hsr cron tick` (по умолчанию true).
+  catch_up_missed: true

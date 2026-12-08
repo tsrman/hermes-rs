@@ -183,7 +183,7 @@ hermes-rs/
 │   └── hermes-gui/      # Standalone GPUI desktop app (`hsr-gui`) with embedded owner (and Python worker on Windows / `--features embedded-python`)
 ├── compat/              # Local fixture model server, Python end-to-end compat suite, release packaging
 ├── docs/                # Extension interface docs and migration plans
-└── examples/            # Python SDK wrapper (`--events-json`) and MCP plugin example
+└── examples/            # Annotated full `config.yaml`, Python SDK wrapper (`--events-json`), and MCP plugin example
 ```
 
 ## Development & Testing

@@ -3391,4 +3391,22 @@ timeouts:
         assert_eq!(settings.model_timeout_secs, None);
         assert_eq!(DEFAULT_MODEL_TIMEOUT_SECS, 600);
     }
+
+    #[test]
+    fn example_config_yaml_parses_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw = include_str!("../../../examples/config.yaml");
+        std::fs::write(dir.path().join("config.yaml"), raw).unwrap();
+        let settings = load_chat_settings(Some(dir.path())).unwrap();
+        assert!(
+            settings.misplaced_keys.is_empty(),
+            "examples/config.yaml must not contain misplaced keys: {:?}",
+            settings.misplaced_keys
+        );
+        assert_eq!(
+            settings.model_timeout_secs,
+            Some(DEFAULT_MODEL_TIMEOUT_SECS)
+        );
+        assert!(settings.streaming);
+    }
 }
