@@ -594,6 +594,16 @@ async fn run_managed_turn(
                 ParsedStderr::Reasoning(text) => {
                     emitter.emit(TurnStreamEvent::ReasoningDelta { text })
                 }
+                ParsedStderr::ToolCallProgress { name, args_bytes } => {
+                    let text = if args_bytes >= 1024 {
+                        format!("Preparing {name}… ({:.1} KB)", args_bytes as f64 / 1024.0)
+                    } else if args_bytes > 0 {
+                        format!("Preparing {name}… ({args_bytes} B)")
+                    } else {
+                        format!("Preparing {name}…")
+                    };
+                    emitter.emit(TurnStreamEvent::Status { text })
+                }
                 _ => emitter.emit(TurnStreamEvent::Status { text }),
             },
             Event::Approval { .. } | Event::Exit(_) => {}

@@ -993,6 +993,11 @@ pub enum TurnEvent<'a> {
     Text(&'a str),
     /// Incremental model reasoning / thinking delta (ephemeral live preview, not stored in reply).
     Reasoning(&'a str),
+    /// Live progress while the model is streaming a tool call's arguments before execution starts.
+    ToolCallProgress {
+        name: &'a str,
+        args_bytes: usize,
+    },
     Fallback(&'a str),
     ToolStarted {
         name: &'a str,
@@ -1391,6 +1396,11 @@ where
                         crate::providers::StreamDelta::Reasoning(thought) => {
                             if !thought.is_empty() {
                                 on_event(TurnEvent::Reasoning(thought));
+                            }
+                        }
+                        crate::providers::StreamDelta::ToolCallProgress { name, args_bytes } => {
+                            if !name.is_empty() {
+                                on_event(TurnEvent::ToolCallProgress { name, args_bytes });
                             }
                         }
                     }),

@@ -1018,6 +1018,19 @@ fn renders_live_reasoning_and_tool_output_preview_lines_and_clears_when_done() {
     assert!(screen1.contains("thought 3"), "{screen1}");
     assert!(screen1.contains("thought 4"), "{screen1}");
 
+    // 1b. Tool-call argument streaming renders live "Preparing <tool>…" indicator
+    handle_turn_event(
+        &mut app,
+        &mut state,
+        ChatEvent::Stderr("Preparing tool: \"write_file\"\t2048".into()),
+    );
+    terminal.draw(|f| render_frame(f, &app, &state)).unwrap();
+    let screen1b = buffer_text(&terminal);
+    assert!(
+        screen1b.contains("Preparing write_file… (2.0 KB)"),
+        "{screen1b}"
+    );
+
     // 2. Live tool output preview shows last 3 lines under running tool card
     handle_turn_event(
         &mut app,

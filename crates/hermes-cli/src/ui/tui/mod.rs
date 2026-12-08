@@ -297,6 +297,7 @@ pub struct TuiApp {
     pub(super) streaming_assistant: String,
     pub(super) streaming_reasoning_lines: Vec<String>,
     pub(super) streaming_reasoning_partial: String,
+    pub(super) preparing_tool: Option<(String, usize)>,
     pub(super) active_tools: HashMap<String, Instant>,
     pub(super) active_tool_output: HashMap<String, (Vec<String>, String)>,
     pub(super) turn_started: Option<Instant>,
@@ -332,6 +333,7 @@ impl TuiApp {
             streaming_assistant: String::new(),
             streaming_reasoning_lines: Vec::new(),
             streaming_reasoning_partial: String::new(),
+            preparing_tool: None,
             active_tools: HashMap::new(),
             active_tool_output: HashMap::new(),
             turn_started: None,
@@ -1048,6 +1050,7 @@ pub(super) fn handle_turn_event(app: &mut TuiApp, state: &mut ReplState, ev: Cha
             if !chunk.trim().is_empty() {
                 app.streaming_reasoning_lines.clear();
                 app.streaming_reasoning_partial.clear();
+                app.preparing_tool = None;
             }
             if app.streaming_assistant.is_empty() {
                 let trimmed = chunk.trim_start_matches(['\r', '\n']);
@@ -1073,9 +1076,13 @@ pub(super) fn handle_turn_event(app: &mut TuiApp, state: &mut ReplState, ev: Cha
                     3,
                 );
             }
+            ParsedStderr::ToolCallProgress { name, args_bytes } => {
+                app.preparing_tool = Some((name, args_bytes));
+            }
             ParsedStderr::ToolStarted { name, detail } => {
                 app.streaming_reasoning_lines.clear();
                 app.streaming_reasoning_partial.clear();
+                app.preparing_tool = None;
                 let flushed = std::mem::take(&mut app.streaming_assistant);
                 let cleaned = flushed.trim_start_matches(['\r', '\n']).trim_end();
                 if !cleaned.is_empty() {
@@ -1174,6 +1181,7 @@ pub(super) fn finish_turn(app: &mut TuiApp, state: &mut ReplState, result: Resul
     app.active_tool_output.clear();
     app.streaming_reasoning_lines.clear();
     app.streaming_reasoning_partial.clear();
+    app.preparing_tool = None;
     let final_text = std::mem::take(&mut app.streaming_assistant);
     let cleaned = final_text.trim_start_matches(['\r', '\n']).trim_end();
     if !cleaned.is_empty() {
@@ -1233,6 +1241,7 @@ fn start_turn(
     app.streaming_assistant.clear();
     app.streaming_reasoning_lines.clear();
     app.streaming_reasoning_partial.clear();
+    app.preparing_tool = None;
     app.active_tools.clear();
     app.active_tool_output.clear();
     app.turn_started = Some(Instant::now());

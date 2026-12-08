@@ -374,3 +374,165 @@ async fn asks_for_usage_and_reads_a_chunk_without_choices() {
     let request: serde_json::Value = serde_json::from_str(&handle.join().unwrap()).unwrap();
     assert_eq!(request["stream_options"]["include_usage"], true);
 }
+
+fn read_http_request(stream: &mut std::net::TcpStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 4096];
+    let body_start;
+    loop {
+        let read = stream.read(&mut buffer).unwrap();
+        assert!(read > 0);
+        bytes.extend_from_slice(&buffer[..read]);
+        if let Some(pos) = bytes.windows(4).position(|v| v == b"\r\n\r\n") {
+            body_start = pos + 4;
+            break;
+        }
+    }
+    let headers = String::from_utf8_lossy(&bytes[..body_start]);
+    let length: usize = headers
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().unwrap_or(0))
+        })
+        .unwrap_or(0);
+    while bytes.len() - body_start < length {
+        let read = stream.read(&mut buffer).unwrap();
+        assert!(read > 0);
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+}
+
+#[tokio::test]
+async fn active_stream_longer_than_read_timeout_completes_without_body_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_http_request(&mut stream);
+        stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        stream.flush().unwrap();
+        let chunks = [
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"one \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"two \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"three \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"four \"},\"finish_reason\":null}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"five\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        ];
+        // 5 chunks * 120ms = 600ms total wall-clock (> 300ms per-read timeout),
+        // proving active streams are never killed mid-body by a total request timeout.
+        for chunk in chunks {
+            thread::sleep(Duration::from_millis(120));
+            let frame = format!("{:x}\r\n{}\r\n", chunk.len(), chunk);
+            stream.write_all(frame.as_bytes()).unwrap();
+            stream.flush().unwrap();
+        }
+        stream.write_all(b"0\r\n\r\n").unwrap();
+        stream.flush().unwrap();
+    });
+
+    let base = format!("http://{address}/v1");
+    let provider = OpenAiProvider::new(&base, "fixture", Duration::from_millis(300))
+        .unwrap()
+        .with_max_attempts(1);
+    let completion = provider
+        .complete(&json!({"model":"test", "messages":[]}), |_| {})
+        .await
+        .expect("active stream exceeding total timeout should complete with read_timeout");
+    assert_eq!(completion.content, "one two three four five");
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn stalled_stream_still_times_out_after_read_timeout() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        read_http_request(&mut stream);
+        let first = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"start\"},\"finish_reason\":null}]}\n\n";
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{}\r\n",
+            first.len(),
+            first
+        );
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.flush();
+        thread::sleep(Duration::from_millis(800));
+    });
+
+    let base = format!("http://{address}/v1");
+    let provider = OpenAiProvider::new(&base, "fixture", Duration::from_millis(200))
+        .unwrap()
+        .with_max_attempts(1);
+    let err = provider
+        .complete(&json!({"model":"test", "messages":[]}), |_| {})
+        .await
+        .expect_err("stalled stream must time out");
+    match err {
+        ProviderError::Http(http_err) => {
+            assert!(
+                http_err.is_timeout(),
+                "expected timeout error, got: {http_err:?}"
+            );
+        }
+        other => panic!("expected ProviderError::Http timeout, got: {other:?}"),
+    }
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn emits_reasoning_variants_and_tool_call_streaming_progress() {
+    use hermes_runtime::providers::StreamDelta;
+
+    let big_arg = "x".repeat(600);
+    let body = format!(
+        concat!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"thinking\":\"step one \"}},\"finish_reason\":null}}]}}\n\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning_details\":[{{\"text\":\"step two\"}}]}},\"finish_reason\":null}}]}}\n\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{{\"name\":\"write_file\",\"arguments\":\"{{\\\"content\\\":\\\"\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"{}\"}}}}]}},\"finish_reason\":null}}]}}\n\n",
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"tool_calls\":[{{\"index\":0,\"function\":{{\"arguments\":\"\\\"}}\"}}}}]}},\"finish_reason\":\"tool_calls\"}}]}}\n\n",
+            "data: [DONE]\n\n"
+        ),
+        big_arg
+    );
+    let (base, handle) = server(ok_response(&body));
+    let provider = OpenAiProvider::new(&base, "fixture", Duration::from_secs(5)).unwrap();
+    let mut thoughts = String::new();
+    let mut tool_progress: Vec<(String, usize)> = Vec::new();
+    let completion = provider
+        .complete_stream(
+            &json!({"model":"test", "messages":[]}),
+            |delta| match delta {
+                StreamDelta::Text(_) => {}
+                StreamDelta::Reasoning(t) => thoughts.push_str(t),
+                StreamDelta::ToolCallProgress { name, args_bytes } => {
+                    tool_progress.push((name.to_owned(), args_bytes));
+                }
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(thoughts, "step one step two");
+    assert_eq!(completion.tool_calls.len(), 1);
+    assert_eq!(completion.tool_calls[0].name, "write_file");
+    assert!(
+        tool_progress.len() >= 2,
+        "expected initial + argument growth progress deltas, got: {tool_progress:?}"
+    );
+    assert_eq!(tool_progress[0].0, "write_file");
+    assert!(
+        tool_progress.last().unwrap().1 >= 600,
+        "expected growing args_bytes: {tool_progress:?}"
+    );
+    handle.join().unwrap();
+}
