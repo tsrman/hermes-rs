@@ -2452,32 +2452,37 @@ async fn execute_run(
         state.mcp_pool.as_ref(),
         cancel_flag.as_ref(),
         move |event| match event {
-            TurnEvent::ToolStarted { name, call_id, .. } => {
+            TurnEvent::ToolStarted {
+                name,
+                call_id,
+                detail,
+            } => {
                 event_entry.push_event(json!({
                     "event": "tool.started",
                     "run_id": event_entry.run_id,
                     "tool": name,
                     "call_id": call_id,
                     "tool_call_id": call_id,
+                    "preview": detail.unwrap_or(""),
                 }));
             }
             TurnEvent::ToolFinished {
                 name,
                 call_id,
                 succeeded,
-                ..
+                summary,
+                duration,
             } => {
-                let kind = if succeeded {
-                    "tool.completed"
-                } else {
-                    "tool.failed"
-                };
+                let duration_secs = (duration.as_secs_f64() * 1000.0).round() / 1000.0;
                 event_entry.push_event(json!({
-                    "event": kind,
+                    "event": "tool.completed",
                     "run_id": event_entry.run_id,
                     "tool": name,
                     "call_id": call_id,
                     "tool_call_id": call_id,
+                    "preview": summary.unwrap_or(""),
+                    "duration": duration_secs,
+                    "is_error": !succeeded,
                     "error": !succeeded,
                 }));
             }
@@ -3105,6 +3110,10 @@ mod tests {
                 e["event"] == "tool.started"
                     && e["tool"] == "read_file"
                     && e["call_id"] == "call_read_1"
+                    && e["tool_call_id"] == "call_read_1"
+                    && e["preview"]
+                        .as_str()
+                        .is_some_and(|p| p.contains("hello.txt"))
             }),
             "{events1:?}"
         );
@@ -3113,7 +3122,11 @@ mod tests {
                 e["event"] == "tool.completed"
                     && e["tool"] == "read_file"
                     && e["call_id"] == "call_read_1"
+                    && e["tool_call_id"] == "call_read_1"
+                    && e["is_error"] == false
                     && e["error"] == false
+                    && e["duration"].as_f64().is_some_and(|d| d >= 0.0)
+                    && e["preview"].is_string()
             }),
             "{events1:?}"
         );
@@ -4591,6 +4604,172 @@ mod tests {
         assert_eq!(
             st_cli, 404,
             "local CLI session transcript must not be readable via dashboard API"
+        );
+
+        gw_task.abort();
+        llm_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gateway_tool_events_emit_preview_duration_and_is_error_on_failure() {
+        let llm_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let llm_addr = llm_listener.local_addr().unwrap();
+        let step = Arc::new(AtomicUsize::new(0));
+        let step_srv = Arc::clone(&step);
+
+        // Mock LLM: step 0 calls `read_file` on a missing path (causes tool error),
+        // step 1 returns the final assistant reply.
+        let llm_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = llm_listener.accept().await else {
+                    break;
+                };
+                let sc = Arc::clone(&step_srv);
+                tokio::spawn(async move {
+                    let mut reader = BufReader::new(&mut stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut cl = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        if reader.read_line(&mut h).await.unwrap_or(0) == 0 || h == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = h.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                cl = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body = vec![0u8; cl];
+                    if cl > 0 {
+                        let _ = reader.read_exact(&mut body).await;
+                    }
+                    let idx = sc.fetch_add(1, Ordering::SeqCst);
+                    let payload = if idx == 0 {
+                        json!({
+                            "id": "chatcmpl-fail-1",
+                            "object": "chat.completion",
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": null,
+                                    "tool_calls": [{
+                                        "id": "call_missing_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_file",
+                                            "arguments": "{\"path\":\"does_not_exist.txt\"}"
+                                        }
+                                    }]
+                                },
+                                "finish_reason": "tool_calls"
+                            }]
+                        })
+                    } else {
+                        json!({
+                            "id": "chatcmpl-fail-2",
+                            "object": "chat.completion",
+                            "choices": [{
+                                "index": 0,
+                                "message": {"role": "assistant", "content": "File was missing."},
+                                "finish_reason": "stop"
+                            }]
+                        })
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
+        let root_guard = TempDirGuard::new("hsr-gw-issue51-root");
+        let home_guard = TempDirGuard::new("hsr-gw-issue51-home");
+        let root = root_guard.path().to_path_buf();
+        let home = home_guard.path().to_path_buf();
+        let api_key = "test-api-key-issue-51-0123456789";
+        std::fs::write(
+            home.join("config.yaml"),
+            format!(
+                "model:\n  provider: custom\n  default: mock-model\n  base_url: http://{llm_addr}/v1\n  api_key: dummy\ndisplay:\n  streaming: false\n"
+            ),
+        )
+        .unwrap();
+
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        let gw_task = tokio::spawn(serve_on_listener_full(
+            gw_listener,
+            Some(home),
+            root,
+            api_key.to_owned(),
+            "hermes-agent".to_owned(),
+            "127.0.0.1".to_owned(),
+            Vec::new(),
+            Vec::new(),
+            Arc::new(McpPool::new()),
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Arc::new(Notify::new()),
+        ));
+
+        let (st, created) = http_json(
+            gw_addr,
+            "POST",
+            "/v1/runs",
+            Some(api_key),
+            Some(json!({"input": "Read missing file"})),
+        )
+        .await;
+        assert_eq!(st, 200, "{created}");
+        let run_id = created["run_id"].as_str().unwrap().to_owned();
+
+        let (st, sse) = http_call(
+            gw_addr,
+            "GET",
+            &format!("/v1/runs/{run_id}/events"),
+            Some(api_key),
+            None,
+        )
+        .await;
+        assert_eq!(st, 200);
+        let events = parse_sse_events(&sse);
+
+        let started = events
+            .iter()
+            .find(|e| e["event"] == "tool.started" && e["tool_call_id"] == "call_missing_1")
+            .unwrap_or_else(|| panic!("missing tool.started: {events:?}"));
+        assert_eq!(started["tool"], "read_file");
+        assert_eq!(started["preview"], "does_not_exist.txt");
+
+        let completed = events
+            .iter()
+            .find(|e| e["event"] == "tool.completed" && e["tool_call_id"] == "call_missing_1")
+            .unwrap_or_else(|| {
+                panic!("failed tool must emit tool.completed with is_error: true: {events:?}")
+            });
+        assert_eq!(completed["tool"], "read_file");
+        assert_eq!(completed["is_error"], true);
+        assert_eq!(completed["error"], true);
+        assert!(
+            completed["duration"].as_f64().is_some_and(|d| d >= 0.0),
+            "expected numeric duration in seconds: {completed}"
+        );
+        assert!(
+            completed["preview"].as_str().is_some_and(|p| !p.is_empty()),
+            "expected non-empty error summary preview: {completed}"
+        );
+        assert!(
+            !events.iter().any(|e| e["event"] == "tool.failed"),
+            "tool.failed should not be emitted now that tool.completed carries is_error: {events:?}"
         );
 
         gw_task.abort();

@@ -163,6 +163,16 @@ class GatewayCliTest(unittest.TestCase):
         self.assertIn("tool.started", event_names, f"events={events}")
         self.assertIn("tool.completed", event_names, f"events={events}")
         self.assertIn("run.completed", event_names, f"events={events}")
+        started_ev = next(e for e in events if e.get("event") == "tool.started")
+        completed_ev = next(e for e in events if e.get("event") == "tool.completed")
+        self.assertTrue(
+            isinstance(started_ev.get("preview"), str) and started_ev["preview"],
+            f"tool.started must carry non-empty preview: {started_ev}",
+        )
+        self.assertIsInstance(completed_ev.get("duration"), (int, float))
+        self.assertGreaterEqual(completed_ev["duration"], 0.0)
+        self.assertIs(completed_ev.get("is_error"), False)
+        self.assertIsInstance(completed_ev.get("preview"), str)
 
         # Verify final run snapshot
         status, final = _http_json(f"{base_url}/v1/runs/{run_id}", key=api_key)
