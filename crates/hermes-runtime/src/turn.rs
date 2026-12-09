@@ -1014,6 +1014,7 @@ pub enum TurnEvent<'a> {
         call_id: &'a str,
         succeeded: bool,
         summary: Option<&'a str>,
+        duration: std::time::Duration,
     },
     IterationLimit(u32),
     /// The provider rejected the request as too large and the earlier steps of this turn were
@@ -1840,6 +1841,7 @@ where
             let succeeded = structured.get("error").is_none_or(Value::is_null)
                 && structured["success"].as_bool() != Some(false)
                 && (name != TERMINAL || structured["exit_code"].as_i64() == Some(0));
+            let elapsed = started.elapsed();
             if let Some(journal) = options.journal {
                 journal.record_for(
                     options.child,
@@ -1847,7 +1849,7 @@ where
                     json!({
                         "id": call.id, "name": name, "via": call.name, "arguments": arguments,
                         "output": content, "succeeded": succeeded,
-                        "millis": started.elapsed().as_millis() as u64,
+                        "millis": elapsed.as_millis() as u64,
                     }),
                 );
             }
@@ -1876,6 +1878,7 @@ where
                 call_id: &call.id,
                 succeeded,
                 summary: finish_summary.as_deref(),
+                duration: elapsed,
             });
         }
         if let Some(scope) = options.state_scope {
