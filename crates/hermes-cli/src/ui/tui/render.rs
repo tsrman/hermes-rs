@@ -1011,6 +1011,9 @@ pub(super) fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         Some(ActiveModal::SessionPicker { .. }) => {
             " ↑/↓ select session · Enter resume · Esc cancel"
         }
+        Some(ActiveModal::PromptRewind { .. }) => {
+            " ↑/↓ select prompt · Enter load into composer · Esc cancel"
+        }
         Some(_) => " Modal active · follow on-screen keys · Ctrl-C cancel turn",
         None if app.selection.is_some() => {
             " Selection active (copied) · Ctrl-C / Right-click copy · Esc or click clears"
@@ -1348,6 +1351,76 @@ pub(super) fn render_modal(
                     .border_style(Style::default().fg(Color::Cyan))
                     .title(Span::styled(
                         " Sessions ",
+                        Style::default()
+                            .fg(Color::Cyan)
+                            .add_modifier(Modifier::BOLD),
+                    )),
+            );
+            frame.render_widget(widget, rect);
+        }
+        ActiveModal::PromptRewind {
+            prompts,
+            cursor,
+            scroll,
+        } => {
+            let visible_rows = rect.height.saturating_sub(5).max(1) as usize;
+            let eff_scroll = if *cursor < *scroll {
+                *cursor
+            } else if *cursor >= *scroll + visible_rows {
+                *cursor + 1 - visible_rows
+            } else {
+                *scroll
+            };
+            let max_preview = rect.width.saturating_sub(12) as usize;
+            let mut lines = vec![Line::from(Span::styled(
+                format!(
+                    "Recall a previous prompt ({} of {} — newest first):",
+                    cursor.saturating_add(1).min(prompts.len()),
+                    prompts.len()
+                ),
+                Style::default().fg(Color::DarkGray),
+            ))];
+            for (idx, prompt) in prompts
+                .iter()
+                .enumerate()
+                .skip(eff_scroll)
+                .take(visible_rows)
+            {
+                let is_cur = idx == *cursor;
+                let mark = if is_cur { "▸" } else { " " };
+                let clean = approval::sanitize_terminal_text(prompt).replace('\n', " ↵ ");
+                let preview: String = if max_preview > 3 && clean.chars().count() > max_preview {
+                    let mut p: String = clean.chars().take(max_preview - 3).collect();
+                    p.push_str("...");
+                    p
+                } else {
+                    clean
+                };
+                let style = if is_cur {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::White)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!(" {mark} {:>2}. {}", idx + 1, preview),
+                    style,
+                )));
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                " ↑/↓ or j/k select · Enter edit in composer · Esc/q cancel",
+                Style::default().fg(Color::Cyan),
+            )));
+
+            let widget = Paragraph::new(lines).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Cyan))
+                    .title(Span::styled(
+                        " Rewind / Recall Prompt (Esc Esc) ",
                         Style::default()
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),

@@ -7,7 +7,7 @@ pub mod markdown;
 pub mod tui;
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -74,6 +74,91 @@ pub fn resolve_ui_mode(
 /// True when `NO_COLOR` is set in the process environment (per https://no-color.org/).
 pub fn env_no_color() -> bool {
     std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+/// Terminal status state reported via OSC 7501 (`\x1b]7501;state=...\x07`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminalStatus {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+}
+
+impl TerminalStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Working => "working",
+            Self::Blocked => "blocked",
+            Self::Done => "done",
+            Self::Error => "error",
+        }
+    }
+}
+
+fn sanitize_osc_param(text: &str, max_chars: usize) -> String {
+    text.chars()
+        .filter(|&c| !c.is_control() && c != ';' && c != '\x1b' && c != '\x07')
+        .take(max_chars)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Format an OSC 7501 program-status escape sequence (sanitizing control chars and delimiters).
+pub fn format_osc_7501(status: TerminalStatus, detail: Option<&str>) -> String {
+    let state = status.as_str();
+    match detail
+        .map(|d| sanitize_osc_param(d, 80))
+        .filter(|d| !d.is_empty())
+    {
+        Some(clean) => format!("\x1b]7501;state={state};detail={clean}\x07"),
+        None => format!("\x1b]7501;state={state}\x07"),
+    }
+}
+
+/// Format an OSC 7577 session-resume escape sequence for terminal multiplexers.
+pub fn format_osc_7577(session_id: &str) -> Option<String> {
+    let clean: String = session_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .take(128)
+        .collect();
+    if clean.is_empty() {
+        return None;
+    }
+    Some(format!("\x1b]7577;resume=hsr chat --resume {clean}\x07"))
+}
+
+/// Emit OSC 7501 status only when enabled, not in plain mode, and stdout is a real TTY.
+pub fn emit_terminal_status(
+    enabled: bool,
+    ui: ActiveUi,
+    status: TerminalStatus,
+    detail: Option<&str>,
+) {
+    if !enabled || ui == ActiveUi::Plain || !std::io::stdout().is_terminal() {
+        return;
+    }
+    let seq = format_osc_7501(status, detail);
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
+}
+
+/// Emit OSC 7577 session-resume hint only when enabled, not in plain mode, and stdout is a real TTY.
+pub fn emit_terminal_resume(enabled: bool, ui: ActiveUi, session_id: &str) {
+    if !enabled || ui == ActiveUi::Plain || !std::io::stdout().is_terminal() {
+        return;
+    }
+    let Some(seq) = format_osc_7577(session_id) else {
+        return;
+    };
+    let mut out = std::io::stdout().lock();
+    let _ = out.write_all(seq.as_bytes());
+    let _ = out.flush();
 }
 
 /// Metadata for a `/` interactive slash command, shared across `/help`, inline completion, and TUI palette.
@@ -166,6 +251,16 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "connect, inspect, or disconnect a live CDP browser session",
     },
     SlashCommand {
+        name: "/mcp",
+        usage: "/mcp [reload|reconnect]",
+        description: "show configured MCP servers or reload MCP connections",
+    },
+    SlashCommand {
+        name: "/reload",
+        usage: "/reload [mcp|skills]",
+        description: "reload MCP servers or installed skills from config/disk",
+    },
+    SlashCommand {
         name: "/palette",
         usage: "/palette",
         description: "list commands and installed skills (Ctrl-P in TUI)",
@@ -198,6 +293,8 @@ Commands:
   /retry                 send the last turn again when it was interrupted or failed
   /ui [inline|tui|plain] show or switch the console interface mode
   /browser [connect|status|disconnect] connect or manage a live CDP browser
+  /mcp [reload]          show configured MCP servers or reload connections
+  /reload [mcp|skills]   reload MCP servers or skills catalog from disk
   /palette               show commands & installed skills (Ctrl-P in TUI)
   /exit, /quit           leave (Ctrl-D also works)
 
@@ -1593,5 +1690,22 @@ mod tests {
         let (done_lines, answer) = split_streaming_think("<think>step 1</think>\nFinal answer", 3);
         assert!(done_lines.is_empty());
         assert_eq!(answer, "Final answer");
+    }
+
+    #[test]
+    fn osc_7501_and_7577_format_and_sanitize() {
+        assert_eq!(
+            format_osc_7501(TerminalStatus::Working, None),
+            "\x1b]7501;state=working\x07"
+        );
+        assert_eq!(
+            format_osc_7501(TerminalStatus::Blocked, Some("approval;\x1b[31mneeded\x07")),
+            "\x1b]7501;state=blocked;detail=approval[31mneeded\x07"
+        );
+        assert_eq!(
+            format_osc_7577("sess_2026-12.1"),
+            Some("\x1b]7577;resume=hsr chat --resume sess_2026-12.1\x07".to_owned())
+        );
+        assert_eq!(format_osc_7577(";;; \x1b"), None);
     }
 }

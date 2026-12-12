@@ -64,6 +64,11 @@ pub async fn run(home: Option<&Path>, request: ChatRequest) -> Result<u8, String
         }
     }
 
+    let osc = state.request.terminal_osc();
+    if let Some(id) = state.session.as_deref() {
+        ui::emit_terminal_resume(osc.resume, active, id);
+    }
+    ui::emit_terminal_status(osc.status, active, ui::TerminalStatus::Idle, None);
     state.mcp_pool.shutdown().await;
     let styled = active == ActiveUi::Inline && state.color;
     ui::inline::announce(&state.session, styled);

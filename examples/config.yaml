@@ -218,6 +218,10 @@ display:
   resume_max_assistant_lines: 6
   resume_skip_tool_only: true
 
+  # Сигналы терминала (OSC 7501 статус работы и OSC 7577 подсказка `--resume` для мультиплексоров):
+  program_status: true
+  program_resume: true
+
 
 # ------------------------------------------------------------------------------
 # 9. Prompt caching (`prompt_caching`), сжатие контекста (`compression`) и `auxiliary`
@@ -530,6 +534,7 @@ vision:
 #       free_response_channels: []        # ID чатов/групп, где бот отвечает без @упоминания
 #       poll_timeout: 30                  # long-polling timeout (1..=60 сек)
 #       stream_edits: true                # плавное редактирование ответа во время генерации
+#       dm_threads: separate              # "shared" — единая сессия во всех DM-тредах пользователя
 #
 #   discord:
 #     enabled: false

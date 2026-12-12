@@ -60,8 +60,14 @@ pub const MAX_SAMPLING_TOKENS: u64 = 4096;
 const MAX_RESOURCE_UPDATES: usize = 64;
 /// Consecutive transport/timeout/5xx failures before tripping the server circuit breaker.
 const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
-/// Cooldown duration while a server's circuit breaker is open.
-const CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
+/// Escalating cooldown ladder for repeated circuit-breaker trips (30s -> 1m -> 5m -> 15m -> 1h).
+const CIRCUIT_COOLDOWN_LADDER: &[Duration] = &[
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+    Duration::from_secs(900),
+    Duration::from_secs(3600),
+];
 /// The longest time the reference hands to a platform wait (`MAX_SAFE_TIMEOUT_S`, one year).
 pub const MAX_TIMEOUT_SECS: f64 = 31_536_000.0;
 /// What a tool call may take when neither the server nor `timeouts.mcp.tool_call` says (`_DEFAULT_TOOL_TIMEOUT`).
@@ -502,6 +508,7 @@ impl McpCallCallbacks {
 #[derive(Default)]
 struct CircuitState {
     consecutive_failures: u32,
+    trip_count: u32,
     open_until: Option<Instant>,
 }
 
@@ -609,14 +616,19 @@ impl ServerRuntime {
     fn record_success(&self) {
         let mut circuit = self.circuit.lock().unwrap_or_else(PoisonError::into_inner);
         circuit.consecutive_failures = 0;
+        circuit.trip_count = 0;
         circuit.open_until = None;
     }
 
     fn record_transport_failure(&self) {
         let mut circuit = self.circuit.lock().unwrap_or_else(PoisonError::into_inner);
         circuit.consecutive_failures = circuit.consecutive_failures.saturating_add(1);
-        if circuit.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD {
-            circuit.open_until = Some(Instant::now() + CIRCUIT_COOLDOWN);
+        if circuit.trip_count > 0 || circuit.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD {
+            let idx = (circuit.trip_count as usize).min(CIRCUIT_COOLDOWN_LADDER.len() - 1);
+            let cooldown = CIRCUIT_COOLDOWN_LADDER[idx];
+            circuit.open_until = Some(Instant::now() + cooldown);
+            circuit.trip_count = circuit.trip_count.saturating_add(1);
+            circuit.consecutive_failures = 0;
         }
     }
 }
@@ -3540,5 +3552,47 @@ mod tests {
         assert!(typo.contains("Unexpected argument(s)"), "{typo}");
         assert!(typo.contains("limti"), "{typo}");
         assert!(typo.contains("Allowed arguments: limit, query"), "{typo}");
+    }
+
+    #[test]
+    fn circuit_breaker_escalates_backoff_and_resets_on_success() {
+        let rt = ServerRuntime::from_config(&McpServerConfig {
+            name: "backoff-srv".into(),
+            ..McpServerConfig::default()
+        });
+        // First 2 failures stay closed.
+        rt.record_transport_failure();
+        rt.record_transport_failure();
+        assert_eq!(rt.circuit_remaining(), None);
+
+        // 3rd failure trips tier 0 (30s).
+        rt.record_transport_failure();
+        let first = rt.circuit_remaining().expect("trip 0");
+        assert!((25..=30).contains(&first), "expected ~30s, got {first}s");
+
+        // Next failure after half-open trips tier 1 (60s), then 300s, 900s, 3600s, clamped at 3600s.
+        for (min_s, max_s) in [(55, 60), (295, 300), (895, 900), (3595, 3600), (3595, 3600)] {
+            rt.circuit.lock().unwrap().open_until = None;
+            rt.record_transport_failure();
+            let rem = rt.circuit_remaining().expect("escalated trip");
+            assert!(
+                (min_s..=max_s).contains(&rem),
+                "expected {min_s}..={max_s}s, got {rem}s"
+            );
+        }
+
+        // Success resets ladder back to clean closed state (requires 3 failures for 30s again).
+        rt.record_success();
+        assert_eq!(rt.circuit_remaining(), None);
+        rt.record_transport_failure();
+        assert_eq!(rt.circuit_remaining(), None);
+        rt.record_transport_failure();
+        assert_eq!(rt.circuit_remaining(), None);
+        rt.record_transport_failure();
+        let reset_first = rt.circuit_remaining().expect("reset trip 0");
+        assert!(
+            (25..=30).contains(&reset_first),
+            "expected ~30s after reset, got {reset_first}s"
+        );
     }
 }

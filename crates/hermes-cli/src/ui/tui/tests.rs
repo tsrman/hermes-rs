@@ -1447,3 +1447,84 @@ fn incremental_feed_cache_matches_cold_render_across_tools_notices_and_streaming
     assert_eq!(inc_plain, cold_plain);
     assert_eq!(buffer_text(&term_inc), buffer_text(&term_cold));
 }
+
+#[tokio::test]
+async fn double_esc_opens_prompt_rewind_and_loads_selected_prompt() {
+    let mut state = sample_state();
+    state
+        .feed_entries
+        .push(FeedEntry::User("First prompt".into()));
+    state
+        .feed_entries
+        .push(FeedEntry::Assistant("First reply".into()));
+    state
+        .feed_entries
+        .push(FeedEntry::User("Second prompt".into()));
+
+    let mut app = TuiApp::new();
+    let mut handle = None;
+    let mut rx = None;
+
+    // First Esc arms double-Esc without opening modal yet.
+    handle_key_event(
+        &mut app,
+        &mut state,
+        None,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut handle,
+        &mut rx,
+    )
+    .await;
+    assert!(app.modal.is_none());
+    assert!(app.last_esc_at.is_some());
+
+    // Second Esc within window opens PromptRewind modal (newest first).
+    handle_key_event(
+        &mut app,
+        &mut state,
+        None,
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        &mut handle,
+        &mut rx,
+    )
+    .await;
+    assert!(matches!(
+        &app.modal,
+        Some(ActiveModal::PromptRewind { prompts, cursor: 0, .. })
+            if prompts == &vec![
+                "Second prompt".to_owned(),
+                "First prompt".to_owned(),
+                "Check Cargo.toml".to_owned(),
+            ]
+    ));
+
+    // Renders cleanly via TestBackend.
+    let mut terminal = Terminal::new(TestBackend::new(90, 24)).unwrap();
+    terminal.draw(|f| render_frame(f, &app, &state)).unwrap();
+    let rendered = buffer_text(&terminal);
+    assert!(rendered.contains("Rewind / Recall Prompt"), "{rendered}");
+    assert!(rendered.contains("Second prompt"), "{rendered}");
+
+    // Down selects "First prompt", Enter loads it into composer.
+    handle_key_event(
+        &mut app,
+        &mut state,
+        None,
+        KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+        &mut handle,
+        &mut rx,
+    )
+    .await;
+    handle_key_event(
+        &mut app,
+        &mut state,
+        None,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut handle,
+        &mut rx,
+    )
+    .await;
+    assert!(app.modal.is_none());
+    assert_eq!(app.input, "First prompt");
+    assert_eq!(app.cursor, "First prompt".len());
+}

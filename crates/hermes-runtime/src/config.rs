@@ -162,6 +162,41 @@ impl ResumeDisplaySettings {
     }
 }
 
+/// Terminal OSC 7501 (program status) and OSC 7577 (session resume) reporting settings
+/// (`display.program_status`, `display.program_resume`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct TerminalOscSettings {
+    /// Emit OSC 7501 terminal status hints (`idle`, `working`, `blocked`, `done`, `error`).
+    pub status: bool,
+    /// Emit OSC 7577 session resume command hints for multiplexers/terminals.
+    pub resume: bool,
+}
+
+impl Default for TerminalOscSettings {
+    fn default() -> Self {
+        Self {
+            status: true,
+            resume: true,
+        }
+    }
+}
+
+impl TerminalOscSettings {
+    pub fn from_config(config: &serde_yaml::Value) -> Self {
+        let mut out = Self::default();
+        let Some(display) = config.get("display") else {
+            return out;
+        };
+        if let Some(v) = display.get("program_status") {
+            out.status = truthy(v, true);
+        }
+        if let Some(v) = display.get("program_resume") {
+            out.resume = truthy(v, true);
+        }
+        out
+    }
+}
+
 /// Default per-read HTTP timeout for LLM provider requests (seconds).
 /// Matches the OpenAI Python SDK default (10 minutes) so slow reasoning models and
 /// non-streaming endpoints do not abort prematurely, while stalled sockets still time out.
@@ -289,6 +324,8 @@ pub struct ChatSettings {
     pub ui_mode: UiModeSetting,
     /// Resumed-session dialogue recap settings (`display.resume_*`).
     pub resume_display: ResumeDisplaySettings,
+    /// Terminal OSC 7501 / OSC 7577 status & resume hint settings (`display.program_*`).
+    pub terminal_osc: TerminalOscSettings,
     /// Whether OpenAI Chat Completions requests use SSE streaming (`display.streaming`, fallback
     /// `streaming.enabled`; default `true`).
     pub streaming: bool,
@@ -612,6 +649,9 @@ pub struct TelegramSettings {
     pub poll_timeout_secs: u64,
     /// Stream partial output via throttled `editMessageText` calls (default `true`).
     pub stream_edits: bool,
+    /// When `platforms.telegram.dm_threads: "shared"`, share one conversation session across all
+    /// private DM threads for a user instead of splitting sessions per `message_thread_id`.
+    pub dm_threads_shared: bool,
 }
 
 impl Default for TelegramSettings {
@@ -629,6 +669,7 @@ impl Default for TelegramSettings {
             api_base_url: "https://api.telegram.org".to_owned(),
             poll_timeout_secs: 30,
             stream_edits: true,
+            dm_threads_shared: false,
         }
     }
 }
@@ -795,6 +836,10 @@ impl TelegramSettings {
             .map(|v| truthy(v, true))
             .unwrap_or(true);
 
+        let dm_threads_shared = str_opt("dm_threads")
+            .or_else(|| env_opt("TELEGRAM_DM_THREADS"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("shared"));
+
         Self {
             enabled,
             enabled_explicit,
@@ -808,6 +853,7 @@ impl TelegramSettings {
             api_base_url,
             poll_timeout_secs,
             stream_edits,
+            dm_threads_shared,
         }
     }
 
@@ -1286,6 +1332,7 @@ impl Default for ChatSettings {
         Self {
             ui_mode: UiModeSetting::Auto,
             resume_display: ResumeDisplaySettings::default(),
+            terminal_osc: TerminalOscSettings::default(),
             streaming: true,
             prompt_cache_ttl: PromptCacheTtl::Auto,
             model: None,
@@ -1617,6 +1664,7 @@ pub fn load_chat_settings(home: Option<&Path>) -> Result<ChatSettings, String> {
     };
     settings.keep_phone_numbers = keeps_phone_numbers(&config);
     settings.resume_display = ResumeDisplaySettings::from_config(&config);
+    settings.terminal_osc = TerminalOscSettings::from_config(&config);
     settings.stall_guards = crate::stall_guards::parse_stall_guards(&config);
     settings.intent_ack_continuation =
         crate::stall_guards::IntentAckContinuation::from_config(&config);
@@ -2421,6 +2469,149 @@ fn clarify_timeout(config: &serde_yaml::Value) -> u32 {
             .unwrap_or(90),
     };
     u32::try_from(seconds.max(0)).unwrap_or(90)
+}
+
+/// Summary of an `mcp_servers.<name>` entry in `config.yaml` (including disabled entries).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct McpServerSummary {
+    pub name: String,
+    pub enabled: bool,
+    pub transport: String,
+    pub target: String,
+    pub trust: String,
+    pub defer: bool,
+}
+
+/// Read raw `config.yaml` and list all configured `mcp_servers` entries (both enabled and disabled).
+pub fn list_configured_mcp_servers(home: Option<&Path>) -> Result<Vec<McpServerSummary>, String> {
+    let Some(home) = home else {
+        return Ok(Vec::new());
+    };
+    let path = home.join("config.yaml");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let doc: serde_yaml::Value = serde_yaml::from_str(&raw)
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    let Some(map) = doc
+        .get("mcp_servers")
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (k, v) in map {
+        let Some(name) = k.as_str() else {
+            continue;
+        };
+        let enabled = v
+            .get("enabled")
+            .and_then(serde_yaml::Value::as_bool)
+            .unwrap_or(true);
+        let (transport, target) =
+            if let Some(url) = v.get("url").and_then(serde_yaml::Value::as_str) {
+                ("http".to_owned(), url.to_owned())
+            } else if let Some(cmd) = v.get("command").and_then(serde_yaml::Value::as_str) {
+                let args = v
+                    .get("args")
+                    .and_then(serde_yaml::Value::as_sequence)
+                    .map(|seq| {
+                        seq.iter()
+                            .filter_map(serde_yaml::Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let full = if args.is_empty() {
+                    cmd.to_owned()
+                } else {
+                    format!("{cmd} {args}")
+                };
+                ("stdio".to_owned(), full)
+            } else {
+                ("unconfigured".to_owned(), String::new())
+            };
+        let trust = v
+            .get("trust")
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                v.get("approval")
+                    .and_then(serde_yaml::Value::as_str)
+                    .map(|a| format!("approval:{a}"))
+            })
+            .unwrap_or_else(|| "default".to_owned());
+        let defer = v
+            .get("defer")
+            .and_then(serde_yaml::Value::as_bool)
+            .unwrap_or(false);
+        out.push(McpServerSummary {
+            name: name.to_owned(),
+            enabled,
+            transport,
+            target,
+            trust,
+            defer,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// Lightweight live HTTP probe (`GET /models`) used by `hsr fallback check --live`.
+/// Returns `Ok((status_code, latency_ms))` on HTTP 2xx or `Err((status_opt, latency_ms, message))`.
+pub async fn probe_models_endpoint(
+    base_url: &str,
+    provider: &str,
+    api_key: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<(u16, u64), (Option<u16>, u64, String)> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| (None, 0, format!("failed to build HTTP client: {e}")))?;
+    let trimmed = base_url.trim_end_matches('/');
+    let url = if provider == "anthropic" {
+        if trimmed.ends_with("/v1") {
+            format!("{trimmed}/models")
+        } else {
+            format!("{trimmed}/v1/models")
+        }
+    } else {
+        format!("{trimmed}/models")
+    };
+    let mut req = client.get(&url).timeout(timeout);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        if provider == "anthropic" {
+            req = req
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01");
+        } else {
+            req = req.bearer_auth(key);
+        }
+    }
+    let started = std::time::Instant::now();
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let elapsed = started.elapsed().as_millis() as u64;
+            if status.is_success() {
+                Ok((status.as_u16(), elapsed))
+            } else {
+                Err((
+                    Some(status.as_u16()),
+                    elapsed,
+                    format!("HTTP {}", status.as_u16()),
+                ))
+            }
+        }
+        Err(err) => {
+            let elapsed = started.elapsed().as_millis() as u64;
+            Err((None, elapsed, err.to_string()))
+        }
+    }
 }
 
 #[cfg(test)]

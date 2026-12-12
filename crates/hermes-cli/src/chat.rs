@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use clap::{Args, ValueEnum};
 use hermes_runtime::config::{
-    load_chat_settings, CompactionSettings, ResumeDisplaySettings, UiModeSetting,
+    load_chat_settings, CompactionSettings, ResumeDisplaySettings, TerminalOscSettings,
+    UiModeSetting,
 };
 use hermes_runtime::mcp::{McpClients, McpPool, McpServerConfig};
 use hermes_runtime::memory_tool::MemorySettings;
@@ -280,6 +281,8 @@ pub struct ChatRequest {
     ui_mode: UiModeSetting,
     #[serde(default)]
     resume_display: ResumeDisplaySettings,
+    #[serde(default)]
+    terminal_osc: TerminalOscSettings,
     #[serde(default)]
     startup_warnings: Vec<String>,
     #[serde(default)]
@@ -1323,6 +1326,7 @@ pub fn prepare(home: Option<&Path>, mut args: ChatArgs) -> Result<ChatRequest, S
         events_json: args.events_json,
         ui_mode: args.ui.map(UiModeSetting::from).unwrap_or(settings.ui_mode),
         resume_display: settings.resume_display.clone(),
+        terminal_osc: settings.terminal_osc,
         startup_warnings,
         state_scope: None,
         session_source: None,
@@ -2052,6 +2056,10 @@ impl ChatRequest {
         &self.resume_display
     }
 
+    pub fn terminal_osc(&self) -> TerminalOscSettings {
+        self.terminal_osc
+    }
+
     pub fn has_explicit_model_override(&self) -> bool {
         self.model_override.is_some()
     }
@@ -2082,6 +2090,14 @@ impl ChatRequest {
 
     pub fn set_browser_cdp_url(&mut self, url: Option<String>) {
         self.browser.cdp_url = url;
+    }
+
+    pub fn mcp_servers(&self) -> &[McpServerConfig] {
+        &self.mcp_servers
+    }
+
+    pub fn set_mcp_servers(&mut self, servers: Vec<McpServerConfig>) {
+        self.mcp_servers = servers;
     }
 
     pub fn set_root(&mut self, root: OsString) {

@@ -702,6 +702,63 @@ pub async fn run(
                         println!("{msg}");
                     }
                 }
+                "mcp" => {
+                    let sub = argument.to_ascii_lowercase();
+                    if matches!(sub.as_str(), "reload" | "reconnect") {
+                        let (is_err, msg) = crate::mcp_cmd::reload_mcp(home, state).await;
+                        if is_err {
+                            eprintln!("{msg}");
+                        } else {
+                            println!("{msg}");
+                        }
+                    } else {
+                        println!(
+                            "{}",
+                            crate::mcp_cmd::format_mcp_status(home, state.request.mcp_servers())
+                        );
+                    }
+                }
+                "reload" => match argument.to_ascii_lowercase().as_str() {
+                    "" | "all" => {
+                        let (is_err, mcp_msg) = crate::mcp_cmd::reload_mcp(home, state).await;
+                        let skills_msg = crate::mcp_cmd::reload_skills(home);
+                        if is_err {
+                            eprintln!("{mcp_msg}");
+                        } else {
+                            println!("{mcp_msg}");
+                        }
+                        println!("{skills_msg}");
+                    }
+                    "mcp" => {
+                        let (is_err, msg) = crate::mcp_cmd::reload_mcp(home, state).await;
+                        if is_err {
+                            eprintln!("{msg}");
+                        } else {
+                            println!("{msg}");
+                        }
+                    }
+                    "skills" | "skill" => {
+                        println!("{}", crate::mcp_cmd::reload_skills(home));
+                    }
+                    other => {
+                        eprintln!(
+                            "Unknown reload target '{other}'. Use `/reload mcp`, `/reload skills`, or `/reload all`."
+                        );
+                    }
+                },
+                "reload-mcp" => {
+                    eprintln!("Note: `/reload-mcp` is now `/reload mcp`.");
+                    let (is_err, msg) = crate::mcp_cmd::reload_mcp(home, state).await;
+                    if is_err {
+                        eprintln!("{msg}");
+                    } else {
+                        println!("{msg}");
+                    }
+                }
+                "reload-skills" => {
+                    eprintln!("Note: `/reload-skills` is now `/reload skills`.");
+                    println!("{}", crate::mcp_cmd::reload_skills(home));
+                }
                 "retry" => match state.unsaved.take() {
                     Some(previous) => rerun = Some(previous),
                     None => eprintln!(
@@ -745,6 +802,8 @@ pub async fn run(
         let started = Instant::now();
 
         let spinner = InlineSpinner::new(styled);
+        let osc = state.request.terminal_osc();
+        crate::ui::emit_terminal_status(osc.status, mode, crate::ui::TerminalStatus::Working, None);
         spinner.start("Thinking…");
         let spinner_task = if styled {
             let sp = spinner.clone();
@@ -996,7 +1055,20 @@ pub async fn run(
                     let sp = sp_for_approve.clone();
                     async move {
                         sp.pause_and_clear();
-                        approval::prompt(req).await
+                        crate::ui::emit_terminal_status(
+                            osc.status,
+                            mode,
+                            crate::ui::TerminalStatus::Blocked,
+                            Some("approval"),
+                        );
+                        let decision = approval::prompt(req).await;
+                        crate::ui::emit_terminal_status(
+                            osc.status,
+                            mode,
+                            crate::ui::TerminalStatus::Working,
+                            None,
+                        );
+                        decision
                     }
                 },
             ) => Some(result),
@@ -1021,6 +1093,12 @@ pub async fn run(
 
         match turn_outcome {
             None => {
+                crate::ui::emit_terminal_status(
+                    osc.status,
+                    mode,
+                    crate::ui::TerminalStatus::Idle,
+                    None,
+                );
                 hermes_runtime::mcp::flush_cancellations().await;
                 if styled {
                     eprintln!("\n{FG_YELLOW}interrupted{RESET} {DIM}(the turn is not saved; /retry sends it again){RESET}");
@@ -1030,6 +1108,12 @@ pub async fn run(
                 state.unsaved = Some(line.to_owned());
             }
             Some(Ok(status)) => {
+                crate::ui::emit_terminal_status(
+                    osc.status,
+                    mode,
+                    crate::ui::TerminalStatus::Done,
+                    None,
+                );
                 state.exit_code = status;
                 state.unsaved = None;
                 let cleaned = assistant_buf.trim_start_matches(['\r', '\n']).trim_end();
@@ -1081,6 +1165,12 @@ pub async fn run(
                 }
             }
             Some(Err(error)) => {
+                crate::ui::emit_terminal_status(
+                    osc.status,
+                    mode,
+                    crate::ui::TerminalStatus::Error,
+                    None,
+                );
                 if styled {
                     eprintln!("{FG_RED}Error:{RESET} {error}");
                 } else {
@@ -1097,6 +1187,7 @@ pub async fn run(
             }
         }
         if let Some(id) = saved {
+            crate::ui::emit_terminal_resume(osc.resume, mode, &id);
             state.session = Some(id);
         }
     }

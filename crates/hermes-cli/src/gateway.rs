@@ -54,6 +54,7 @@ const EARLY_DRAIN_MAX_BYTES: usize = MAX_HTTP_BODY_BYTES;
 const EARLY_DRAIN_TIMEOUT_MS: u64 = 1000;
 const MAX_EARLY_DRAINS: usize = 64;
 const ACCEPT_ERROR_BACKOFF_MS: u64 = 50;
+const GATEWAY_DRAIN_TIMEOUT_SECS: u64 = 30;
 pub(crate) const SSE_KEEPALIVE_SECS: u64 = 15;
 
 #[derive(Subcommand)]
@@ -1142,7 +1143,35 @@ async fn serve_on_listener_full(
         }
     };
 
-    // Cancel any active runs and shut down pooled MCP connections cleanly.
+    // Gracefully drain active runs (up to GATEWAY_DRAIN_TIMEOUT_SECS) before cancelling remaining runs.
+    let active_count = state
+        .runs
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .active_count();
+    if active_count > 0 {
+        eprintln!(
+            "Gateway shutting down: draining {active_count} active run(s) (up to {GATEWAY_DRAIN_TIMEOUT_SECS}s; Ctrl-C again to force stop)..."
+        );
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_secs(GATEWAY_DRAIN_TIMEOUT_SECS);
+        let force_interrupt = tokio::signal::ctrl_c();
+        tokio::pin!(force_interrupt);
+        loop {
+            let remaining = state
+                .runs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .active_count();
+            if remaining == 0 || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::select! {
+                _ = &mut force_interrupt => break,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    }
     let active_runs: Vec<Arc<RunEntry>> = state
         .runs
         .lock()
