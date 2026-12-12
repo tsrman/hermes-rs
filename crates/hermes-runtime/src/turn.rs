@@ -1831,12 +1831,18 @@ where
                 other => other,
             };
             // A tool may answer with ready-made text, such as the web tools' indented JSON.
+            // Strip invisible Unicode / bidi controls from every tool result before feeding it
+            // back to the model (upstream #151112).
             let (content, structured) = match output {
                 Value::String(text) => {
+                    let text = crate::unicode_sanitize::strip_invisible_unicode(&text).into_owned();
                     let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
                     (text, parsed)
                 }
-                other => (other.to_string(), other),
+                mut other => {
+                    crate::unicode_sanitize::strip_invisible_unicode_in_json(&mut other);
+                    (other.to_string(), other)
+                }
             };
             let succeeded = structured.get("error").is_none_or(Value::is_null)
                 && structured["success"].as_bool() != Some(false)

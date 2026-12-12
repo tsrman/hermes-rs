@@ -109,9 +109,10 @@ pub enum McpApprovalMode {
     /// No interactive approval prompt (default when neither `trust` nor `approval` is set).
     #[default]
     Off,
-    /// Require approval for tools without `annotations.readOnlyHint == true` (matches `trust: untrusted`).
+    /// Require approval for tools without `annotations.readOnlyHint == true`.
     Writes,
-    /// Require approval for every tool call on this server.
+    /// Require approval for every tool call on this server (including `readOnlyHint: true`;
+    /// used by `approval: ask` and fail-closed `trust: untrusted`).
     Ask,
 }
 
@@ -121,19 +122,20 @@ impl McpApprovalMode {
     pub fn parse_strict(raw: &str) -> Result<Self, Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" | "false" | "none" | "0" | "no" => Ok(Self::Off),
-            "writes" | "write" | "mutating" | "untrusted" => Ok(Self::Writes),
-            "ask" | "always" | "all" | "on" | "true" | "1" | "yes" => Ok(Self::Ask),
+            "writes" | "write" | "mutating" => Ok(Self::Writes),
+            "ask" | "always" | "all" | "on" | "true" | "1" | "yes" | "untrusted" => Ok(Self::Ask),
             _ => Err(Self::Writes),
         }
     }
 
-    /// Parse `mcp_servers.<name>.trust` (`full` | `untrusted`) fail-closed: matches the
-    /// reference rule (`tools/mcp_tool.py`) where any unrecognized value defaults to `untrusted`.
+    /// Parse `mcp_servers.<name>.trust` (`full` | `untrusted`) fail-closed: matches upstream
+    /// `#163496` and MCP spec `tools.mdx`, where `untrusted` (and any unrecognized value) requires
+    /// approval for every tool call even if the server claims `annotations.readOnlyHint: true`.
     pub fn parse_trust(raw: &str) -> Result<Self, Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "full" => Ok(Self::Off),
-            "untrusted" => Ok(Self::Writes),
-            _ => Err(Self::Writes),
+            "untrusted" => Ok(Self::Ask),
+            _ => Err(Self::Ask),
         }
     }
 }
@@ -226,6 +228,10 @@ pub struct McpServerConfig {
     /// `approval` / `trust`: per-server interactive approval mode (`off`, `writes`, `ask`).
     #[serde(default)]
     pub approval: McpApprovalMode,
+    /// True when `trust: untrusted` (or an unrecognized `trust` value) is set; blocks
+    /// session-expiry replay even when the server annotates a tool with `readOnlyHint: true`.
+    #[serde(default)]
+    pub untrusted: bool,
 }
 
 impl Default for McpServerConfig {
@@ -248,6 +254,7 @@ impl Default for McpServerConfig {
             sampling: McpSamplingConfig::default(),
             elicitation: false,
             approval: McpApprovalMode::Off,
+            untrusted: false,
         }
     }
 }
@@ -272,6 +279,7 @@ impl McpServerConfig {
             && self.sampling == other.sampling
             && self.elicitation == other.elicitation
             && self.approval == other.approval
+            && self.untrusted == other.untrusted
     }
 }
 
@@ -1896,16 +1904,21 @@ impl McpClients {
             if shared(&exposed) > 1 || tools.iter().any(|t| t.exposed == exposed) {
                 continue;
             }
+            let description = crate::unicode_sanitize::strip_invisible_unicode(
+                tool["description"].as_str().unwrap_or(""),
+            );
+            let mut parameters = if tool["inputSchema"].is_object() {
+                tool["inputSchema"].clone()
+            } else {
+                json!({"type": "object", "properties": {}})
+            };
+            crate::unicode_sanitize::strip_invisible_unicode_in_tool_schema(&mut parameters);
             let schema = json!({
                 "type": "function",
                 "function": {
                     "name": exposed,
-                    "description": tool["description"].as_str().unwrap_or(""),
-                    "parameters": if tool["inputSchema"].is_object() {
-                        tool["inputSchema"].clone()
-                    } else {
-                        json!({"type": "object", "properties": {}})
-                    }
+                    "description": description.as_ref(),
+                    "parameters": parameters,
                 }
             });
             tools.push(Tool {
@@ -2175,8 +2188,11 @@ impl McpClients {
         let rendered = match kind {
             Kind::Remote => {
                 let params = json!({"name": remote, "arguments": arguments});
+                // Per MCP spec `tools.mdx` & upstream #163496, tool annotations from an
+                // untrusted server cannot relax replay safety on session expiry.
+                let allow_replay = read_only && !self.servers[index].config.untrusted;
                 match self
-                    .request_recovering(index, "tools/call", params, read_only)
+                    .request_recovering(index, "tools/call", params, allow_replay)
                     .await
                 {
                     Err(failure) => return self.failure_text(index, failure),
@@ -2257,8 +2273,9 @@ impl McpClients {
     }
 
     fn maybe_spillover(&self, rendered: &str, tool_call_id: &str) -> String {
+        let cleaned = crate::unicode_sanitize::strip_invisible_unicode(rendered);
         maybe_persist_mcp_result(
-            rendered,
+            &cleaned,
             tool_call_id,
             self.profile.as_deref(),
             self.mcp_result_size_chars,
@@ -2323,7 +2340,12 @@ impl McpClients {
     /// The error output of a failed request, as `tool_error` writes it.
     fn failure_text(&self, index: usize, failure: Failure) -> Value {
         let error = match failure {
-            Failure::Rpc(error) => json!({"error": error.call_failed()}),
+            Failure::Rpc(error) => {
+                let cleaned =
+                    crate::unicode_sanitize::strip_invisible_unicode(&error.call_failed())
+                        .into_owned();
+                json!({"error": cleaned})
+            }
             Failure::Down => json!({"error": format!(
                 "MCP server '{}' transport is down; reconnect requested. Do NOT retry this tool immediately — give it a few seconds to come back.",
                 self.servers[index].config.name

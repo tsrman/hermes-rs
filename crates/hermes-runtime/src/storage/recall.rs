@@ -15,8 +15,7 @@ use rusqlite::{params_from_iter, Connection, OptionalExtension, Row};
 use serde_json::Value;
 
 use super::{
-    open_read_only, read_content, read_schema_version, StorageError, LEGACY_SCHEMA_VERSION,
-    SCHEMA_VERSION,
+    is_readable_schema_version, open_read_only, read_content, read_schema_version, StorageError,
 };
 
 const PREVIEW_HEAD_CHARS: usize = 63;
@@ -449,7 +448,7 @@ impl RecallStore {
     pub fn open(profile: &Path) -> Result<Self, StorageError> {
         let connection = open_read_only(profile)?;
         match read_schema_version(&connection)? {
-            LEGACY_SCHEMA_VERSION | SCHEMA_VERSION => Ok(Self { connection }),
+            version if is_readable_schema_version(version) => Ok(Self { connection }),
             version => Err(StorageError::UnsupportedSchema(version)),
         }
     }

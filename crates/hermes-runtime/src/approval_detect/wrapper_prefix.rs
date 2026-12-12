@@ -119,6 +119,7 @@ fn wrapper_prefix_end(text: &Text, start: usize) -> Result<usize, BudgetExceeded
         let wrapper_start = if seen_prefix { ws } else { start };
         seen_prefix = true;
         pos = we;
+        let mut flock_lockfile_seen = false;
         loop {
             pos = skip_redirects(text, pos)?;
             let (ows, owe, oword) = read_shell_word(text, pos)?;
@@ -162,6 +163,12 @@ fn wrapper_prefix_end(text: &Text, start: usize) -> Result<usize, BudgetExceeded
                 continue;
             }
             if base == "timeout" && duration_word(&oword) {
+                pos = owe;
+                continue;
+            }
+            if base == "flock" && !flock_lockfile_seen {
+                // `flock [options] <lockfile> <command> [args...]`
+                flock_lockfile_seen = true;
                 pos = owe;
                 continue;
             }

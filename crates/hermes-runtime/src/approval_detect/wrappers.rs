@@ -1,9 +1,9 @@
 //! Exec-wrapper tables and option helpers (`approval_wrappers.py` and the wrapper tables of
 //! `approval_detection.py`). Only the pieces the command-position walkers need so far.
 
-pub const WRAPPER_WORDS: [&str; 14] = [
+pub const WRAPPER_WORDS: [&str; 18] = [
     "sudo", "env", "exec", "nohup", "setsid", "time", "command", "builtin", "nice", "timeout",
-    "stdbuf", "ionice", "chrt", "taskset",
+    "stdbuf", "ionice", "chrt", "taskset", "prlimit", "flock", "unbuffer", "screen",
 ];
 
 /// `_COMMAND_WRAPPER_WORDS` also holds `chroot`.
@@ -48,6 +48,46 @@ pub fn command_wrapper_options_with_arg(wrapper: &str) -> &'static [&'static str
         "timeout" => &["-k", "--kill-after", "-s", "--signal"],
         "stdbuf" => &["-e", "--error", "-i", "--input", "-o", "--output"],
         "ionice" => &["-c", "--class", "-n", "--classdata"],
+        "prlimit" => &[
+            "-p",
+            "--pid",
+            "-o",
+            "--output",
+            "-c",
+            "--core",
+            "-d",
+            "--data",
+            "-e",
+            "--nice",
+            "-f",
+            "--fsize",
+            "-i",
+            "--sigpending",
+            "-l",
+            "--memlock",
+            "-m",
+            "--rss",
+            "-n",
+            "--nofile",
+            "-q",
+            "--msgqueue",
+            "-r",
+            "--rtprio",
+            "-s",
+            "--stack",
+            "-t",
+            "--cpu",
+            "-u",
+            "--nproc",
+            "-v",
+            "--as",
+            "-x",
+            "--locks",
+            "-y",
+            "--rttime",
+        ],
+        "flock" => &["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"],
+        "screen" => &["-S", "-c", "-e", "-h", "-p", "-s", "-t", "-T", "-Logfile"],
         _ => &[],
     }
 }
@@ -59,6 +99,8 @@ pub fn non_executing_options(wrapper: &str) -> &'static [&'static str] {
         "chrt" => &["-p", "--pid"],
         "ionice" => &["-p", "--pid", "--pgid", "--uid"],
         "taskset" => &["-p", "--pid"],
+        "prlimit" => &["-p", "--pid"],
+        "screen" => &["-ls", "-list", "-wipe", "-r", "-R", "-x"],
         "sudo" => &[
             "-l",
             "--list",
@@ -74,7 +116,7 @@ pub fn non_executing_options(wrapper: &str) -> &'static [&'static str] {
 /// `_COMMAND_WRAPPER_POSITIONAL_ARGS`.
 pub fn positional_args(wrapper: &str) -> usize {
     match wrapper {
-        "chroot" | "chrt" | "taskset" | "timeout" => 1,
+        "chroot" | "chrt" | "taskset" | "timeout" | "flock" => 1,
         _ => 0,
     }
 }
@@ -124,6 +166,46 @@ pub fn str_operand(base: &str) -> &'static [&'static str] {
         "stdbuf" => &["-i", "-o", "-e", "--input", "--output", "--error"],
         "time" => &["-f", "-o", "--format", "--output"],
         "timeout" => &["-s", "-k", "--signal", "--kill-after"],
+        "prlimit" => &[
+            "-p",
+            "--pid",
+            "-o",
+            "--output",
+            "-c",
+            "--core",
+            "-d",
+            "--data",
+            "-e",
+            "--nice",
+            "-f",
+            "--fsize",
+            "-i",
+            "--sigpending",
+            "-l",
+            "--memlock",
+            "-m",
+            "--rss",
+            "-n",
+            "--nofile",
+            "-q",
+            "--msgqueue",
+            "-r",
+            "--rtprio",
+            "-s",
+            "--stack",
+            "-t",
+            "--cpu",
+            "-u",
+            "--nproc",
+            "-v",
+            "--as",
+            "-x",
+            "--locks",
+            "-y",
+            "--rttime",
+        ],
+        "flock" => &["-w", "--wait", "--timeout", "-E", "--conflict-exit-code"],
+        "screen" => &["-S", "-c", "-e", "-h", "-p", "-s", "-t", "-T", "-Logfile"],
         "xargs" => &[
             "-a",
             "-d",
@@ -159,6 +241,8 @@ pub fn query_options(base: &str) -> &'static [&'static str] {
     match base {
         "command" => &["-v", "-V"],
         "ionice" => &["-p", "--pid", "--pgid", "--uid"],
+        "prlimit" => &["-p", "--pid"],
+        "screen" => &["-ls", "-list", "-wipe", "-r", "-R", "-x"],
         "sudo" => &[
             "-l",
             "--list",
@@ -203,9 +287,9 @@ pub fn is_query_option(base: &str, word: &str) -> bool {
 }
 
 /// `approval_wrappers._WRAPPER_WORDS`: the wrappers the hardline peel strips.
-pub const PEEL_WRAPPER_WORDS: [&str; 14] = [
+pub const PEEL_WRAPPER_WORDS: [&str; 18] = [
     "sudo", "doas", "env", "exec", "nohup", "setsid", "time", "command", "builtin", "nice",
-    "ionice", "stdbuf", "timeout", "xargs",
+    "ionice", "stdbuf", "timeout", "xargs", "prlimit", "flock", "unbuffer", "screen",
 ];
 
 /// sudo's no-operand long options (getopt_long accepts any unambiguous prefix).

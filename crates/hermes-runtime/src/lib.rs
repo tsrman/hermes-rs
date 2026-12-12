@@ -70,6 +70,7 @@ mod tool_search;
 mod tools;
 pub mod tts_tool;
 pub mod turn;
+pub mod unicode_sanitize;
 pub mod url_safety;
 pub mod vision_tool;
 pub mod web_keyless;

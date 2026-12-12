@@ -122,6 +122,10 @@ pub struct TerminalSettings {
     /// commands in the same conversation/session.
     #[serde(default = "default_local_persistent")]
     pub local_persistent: bool,
+    /// Additional credential variable names declared in `config.yaml` (`key_env`, `api_key_env`)
+    /// that must never be passed into `terminal` or `execute_code` child environments.
+    #[serde(default)]
+    pub withheld_env: Vec<String>,
 }
 
 impl Default for TerminalSettings {
@@ -136,6 +140,7 @@ impl Default for TerminalSettings {
             shell_init_files: Vec::new(),
             no_auto_source_bashrc: false,
             local_persistent: true,
+            withheld_env: Vec::new(),
         }
     }
 }
@@ -183,17 +188,105 @@ const WINDOWS_DEFAULT_ENV: [&str; 16] = [
     "OS",
     "PROCESSOR_ARCHITECTURE",
 ];
-/// Names that carry the profile's model credentials: refused even when listed.
-const WITHHELD_ENV: [&str; 8] = [
+/// Hermes Tier-1, gateway/messaging, vault, and provider credential names:
+/// always withheld from `terminal` and `execute_code` children even when listed in
+/// `terminal.env_passthrough` or exported by `shell_init_files` (upstream `#167512`).
+const WITHHELD_ENV: &[&str] = &[
+    // Core / Gateway / Vault
     "HERMES_API_KEY",
+    "API_SERVER_KEY",
+    "GATEWAY_API_KEY",
+    "HERMES_GATEWAY_TOKEN",
+    "HERMES_VAULT_KEY",
+    "HERMES_AUTH_TOKEN",
+    "HERMES_CLIENT_TOKEN",
+    "HERMES_RELAY_TOKEN",
+    // Messaging platforms
+    "TELEGRAM_BOT_TOKEN",
+    "DISCORD_BOT_TOKEN",
+    "SLACK_BOT_TOKEN",
+    "SLACK_APP_TOKEN",
+    "SLACK_SIGNING_SECRET",
+    "WHATSAPP_TOKEN",
+    "MATRIX_ACCESS_TOKEN",
+    "SIGNAL_AUTH_TOKEN",
+    // LLM providers & OAuth
     "OPENAI_API_KEY",
     "OPENAI_BASE_URL",
     "ANTHROPIC_API_KEY",
+    "ANTHROPIC_TOKEN",
     "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
     "OPENROUTER_API_KEY",
     "GOOGLE_API_KEY",
     "GEMINI_API_KEY",
+    "VERTEX_ACCESS_TOKEN",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "NOUS_API_KEY",
+    "NOUS_PORTAL_TOKEN",
+    "CUSTOM_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_ANTHROPIC_KEY",
+    "DEEPSEEK_API_KEY",
+    "XAI_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "FIREWORKS_API_KEY",
+    "TOGETHER_API_KEY",
+    "NVIDIA_API_KEY",
+    "KIMI_API_KEY",
+    "MOONSHOT_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "ZAI_API_KEY",
+    "GLM_API_KEY",
+    "MINIMAX_API_KEY",
+    "DEEPINFRA_API_KEY",
+    "CEREBRAS_API_KEY",
+    "SAMBANOVA_API_KEY",
+    "COHERE_API_KEY",
+    "HUGGING_FACE_HUB_TOKEN",
+    "HUGGINGFACE_HUB_TOKEN",
+    "HUGGINGFACE_TOKEN",
+    "HF_TOKEN",
+    // Web / Media tool credentials
+    "TAVILY_API_KEY",
+    "BRAVE_API_KEY",
+    "EXA_API_KEY",
+    "FIRECRAWL_API_KEY",
+    "PERPLEXITY_API_KEY",
+    "PARALLEL_API_KEY",
+    "KEENABLE_API_KEY",
+    "ELEVENLABS_API_KEY",
+    "FAL_KEY",
 ];
+
+/// Collect custom credential env-var names referenced via `key_env` / `api_key_env` anywhere in
+/// `config.yaml` (model, providers, custom_providers, fallback_providers, auxiliary, stt/tts).
+fn collect_config_credential_env_names(value: &serde_yaml::Value, out: &mut Vec<String>) {
+    match value {
+        serde_yaml::Value::Mapping(map) => {
+            for (k, v) in map {
+                if let Some(key) = k.as_str() {
+                    if matches!(key, "key_env" | "api_key_env") {
+                        if let Some(name) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            if !out.iter().any(|seen| seen.eq_ignore_ascii_case(name)) {
+                                out.push(name.to_owned());
+                            }
+                        }
+                        continue;
+                    }
+                }
+                collect_config_credential_env_names(v, out);
+            }
+        }
+        serde_yaml::Value::Sequence(items) => {
+            for item in items {
+                collect_config_credential_env_names(item, out);
+            }
+        }
+        _ => {}
+    }
+}
 
 impl TerminalSettings {
     pub(crate) fn from_config(config: &serde_yaml::Value) -> Self {
@@ -208,6 +301,8 @@ impl TerminalSettings {
                     .collect()
             })
             .unwrap_or_default();
+        let mut withheld_env = Vec::new();
+        collect_config_credential_env_names(config, &mut withheld_env);
         let section = &config["code_execution"];
         Self {
             output: OutputLimits::from_config(config),
@@ -244,16 +339,23 @@ impl TerminalSettings {
             local_persistent: parse_local_persistent(
                 std::env::var("TERMINAL_LOCAL_PERSISTENT").ok().as_deref(),
             ),
+            withheld_env,
         }
+    }
+
+    fn is_withheld_env(&self, name: &str) -> bool {
+        WITHHELD_ENV
+            .iter()
+            .any(|blocked| blocked.eq_ignore_ascii_case(name))
+            || self
+                .withheld_env
+                .iter()
+                .any(|blocked| blocked.eq_ignore_ascii_case(name))
     }
 
     /// The variables a command starts with.
     pub(crate) fn environment(&self) -> Vec<(String, String)> {
-        let is_withheld = |name: &str| {
-            WITHHELD_ENV
-                .iter()
-                .any(|blocked| blocked.eq_ignore_ascii_case(name))
-        };
+        let is_withheld = |name: &str| self.is_withheld_env(name);
         let has_var = |out: &[(String, String)], name: &str| {
             if cfg!(windows) {
                 out.iter().any(|(seen, _)| seen.eq_ignore_ascii_case(name))
@@ -286,6 +388,7 @@ impl TerminalSettings {
             !self.no_auto_source_bashrc,
             &names,
         );
+        out.retain(|(name, _)| !is_withheld(name));
         if let Some(scratch) = &self.scratch {
             for name in ["TMPDIR", "TMP", "TEMP"] {
                 if cfg!(windows) {
@@ -2574,5 +2677,34 @@ mod tests {
             "unexpected scratch files: {leftover:?}"
         );
         forget_session(&s2);
+    }
+
+    #[test]
+    fn withholds_tier1_and_config_declared_credentials_even_when_passthrough_lists_them() {
+        let cfg: serde_yaml::Value = serde_yaml::from_str(
+            r#"
+terminal:
+  env_passthrough:
+    - SLACK_SIGNING_SECRET
+    - TELEGRAM_BOT_TOKEN
+    - HUGGING_FACE_HUB_TOKEN
+    - CUSTOM_API_KEY
+    - MY_BACKUP_PROVIDER_KEY
+    - SAFE_BUILD_FLAG
+fallback_providers:
+  - provider: custom
+    model: backup
+    base_url: http://127.0.0.1:8001/v1
+    key_env: MY_BACKUP_PROVIDER_KEY
+"#,
+        )
+        .unwrap();
+        let settings = TerminalSettings::from_config(&cfg);
+        assert!(settings.is_withheld_env("SLACK_SIGNING_SECRET"));
+        assert!(settings.is_withheld_env("telegram_bot_token"));
+        assert!(settings.is_withheld_env("HUGGING_FACE_HUB_TOKEN"));
+        assert!(settings.is_withheld_env("CUSTOM_API_KEY"));
+        assert!(settings.is_withheld_env("MY_BACKUP_PROVIDER_KEY"));
+        assert!(!settings.is_withheld_env("SAFE_BUILD_FLAG"));
     }
 }

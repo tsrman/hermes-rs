@@ -2071,7 +2071,8 @@ fn mcp_servers(
                 .and_then(serde_yaml::Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
-            let approval = parse_mcp_approval(&name, entry.get("trust"), entry.get("approval"));
+            let (approval, untrusted) =
+                parse_mcp_approval(&name, entry.get("trust"), entry.get("approval"));
             Some(McpServerConfig {
                 name,
                 command,
@@ -2133,6 +2134,7 @@ fn mcp_servers(
                 sampling: parse_mcp_sampling(entry.get("sampling")),
                 elicitation: parse_mcp_toggle_or_map(entry.get("elicitation")),
                 approval,
+                untrusted,
             })
         })
         .collect()
@@ -2200,30 +2202,30 @@ fn parse_mcp_sampling(raw: Option<&serde_yaml::Value>) -> crate::mcp::McpSamplin
 
 /// Parse `mcp_servers.<name>.trust` (reference: `full | untrusted`, fail-closed) and
 /// `mcp_servers.<name>.approval` (`off | writes | ask | bool`, fail-closed). When both are set,
-/// the stricter gate wins.
+/// the stricter gate wins. Returns `(approval_mode, untrusted)`.
 fn parse_mcp_approval(
     server_name: &str,
     trust: Option<&serde_yaml::Value>,
     approval: Option<&serde_yaml::Value>,
-) -> crate::mcp::McpApprovalMode {
+) -> (crate::mcp::McpApprovalMode, bool) {
     use crate::mcp::McpApprovalMode;
 
-    let trust_mode = match trust {
-        None | Some(serde_yaml::Value::Null) => McpApprovalMode::Off,
+    let (trust_mode, untrusted) = match trust {
+        None | Some(serde_yaml::Value::Null) => (McpApprovalMode::Off, false),
         Some(serde_yaml::Value::String(raw)) => match McpApprovalMode::parse_trust(raw) {
-            Ok(mode) => mode,
+            Ok(mode) => (mode, mode != McpApprovalMode::Off),
             Err(fallback) => {
                 eprintln!(
-                    "Warning: unrecognized mcp_servers.{server_name}.trust value {raw:?}; defaulting to untrusted (writes approval)"
+                    "Warning: unrecognized mcp_servers.{server_name}.trust value {raw:?}; defaulting to untrusted (all-tool approval)"
                 );
-                fallback
+                (fallback, true)
             }
         },
         Some(other) => {
             eprintln!(
-                "Warning: invalid mcp_servers.{server_name}.trust value {other:?}; defaulting to untrusted (writes approval)"
+                "Warning: invalid mcp_servers.{server_name}.trust value {other:?}; defaulting to untrusted (all-tool approval)"
             );
-            McpApprovalMode::Writes
+            (McpApprovalMode::Ask, true)
         }
     };
 
@@ -2248,7 +2250,7 @@ fn parse_mcp_approval(
         }
     };
 
-    trust_mode.max(approval_mode)
+    (trust_mode.max(approval_mode), untrusted)
 }
 
 /// Replace `${NAME}` and `${env:NAME}` from the profile `.env` or the process environment.
