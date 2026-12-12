@@ -217,6 +217,73 @@ fn env_model_timeout_secs(secrets: &HashMap<String, String>) -> Option<u64> {
     })
 }
 
+/// Prompt cache TTL lifecycle policy (`prompt_caching.cache_ttl`, upstream `#156101`).
+/// - `Auto` (default): 1 hour for interactive conversations, 5 minutes for one-shot / cron / subagents.
+/// - `Minutes5`: always 5 minutes.
+/// - `Hour1`: always 1 hour.
+/// - `Off`: disable prompt caching hints.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheTtl {
+    #[default]
+    Auto,
+    Minutes5,
+    Hour1,
+    Off,
+}
+
+impl PromptCacheTtl {
+    pub fn from_config(config: &serde_yaml::Value) -> Self {
+        let Some(section) = config.get("prompt_caching") else {
+            return Self::Auto;
+        };
+        if section.get("enabled").is_some_and(|v| !truthy(v, true)) {
+            return Self::Off;
+        }
+        match section.get("cache_ttl") {
+            None | Some(serde_yaml::Value::Null) => Self::Auto,
+            Some(serde_yaml::Value::Bool(false)) => Self::Off,
+            Some(serde_yaml::Value::Bool(true)) => Self::Auto,
+            Some(serde_yaml::Value::String(raw)) => {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "auto" | "" => Self::Auto,
+                    "5m" | "300" | "300s" | "short" => Self::Minutes5,
+                    "1h" | "60m" | "3600" | "3600s" | "long" => Self::Hour1,
+                    "off" | "none" | "false" | "0" | "disabled" => Self::Off,
+                    _ => Self::Auto,
+                }
+            }
+            Some(serde_yaml::Value::Number(n)) => match n.as_u64() {
+                Some(0) => Self::Off,
+                Some(secs) if secs >= 3600 => Self::Hour1,
+                Some(_) => Self::Minutes5,
+                None => Self::Auto,
+            },
+            _ => Self::Auto,
+        }
+    }
+
+    /// Resolved prompt cache TTL in seconds (`None` when disabled).
+    pub fn ttl_secs(self, interactive: bool) -> Option<u64> {
+        match self {
+            Self::Auto => Some(if interactive { 3600 } else { 300 }),
+            Self::Minutes5 => Some(300),
+            Self::Hour1 => Some(3600),
+            Self::Off => None,
+        }
+    }
+
+    /// Anthropic `cache_control.ttl` wire value (`"5m"`, `"1h"`, or `None` when disabled).
+    pub fn anthropic_ttl(self, interactive: bool) -> Option<&'static str> {
+        match self {
+            Self::Auto => Some(if interactive { "1h" } else { "5m" }),
+            Self::Minutes5 => Some("5m"),
+            Self::Hour1 => Some("1h"),
+            Self::Off => None,
+        }
+    }
+}
+
 pub struct ChatSettings {
     /// Interactive console UI mode (`ui.mode` / `HERMES_UI`).
     pub ui_mode: UiModeSetting,
@@ -225,6 +292,8 @@ pub struct ChatSettings {
     /// Whether OpenAI Chat Completions requests use SSE streaming (`display.streaming`, fallback
     /// `streaming.enabled`; default `true`).
     pub streaming: bool,
+    /// Prompt caching TTL policy (`prompt_caching.cache_ttl`; default `Auto`).
+    pub prompt_cache_ttl: PromptCacheTtl,
     /// `security.redact_phone_numbers: false`: the assistant's reply keeps its phone numbers.
     pub keep_phone_numbers: bool,
     /// `agent.stall_guards` (default `true`): identical-call loop notices/stubbing and
@@ -1218,6 +1287,7 @@ impl Default for ChatSettings {
             ui_mode: UiModeSetting::Auto,
             resume_display: ResumeDisplaySettings::default(),
             streaming: true,
+            prompt_cache_ttl: PromptCacheTtl::Auto,
             model: None,
             provider: "custom",
             responses: false,
@@ -1673,6 +1743,7 @@ pub fn load_chat_settings(home: Option<&Path>) -> Result<ChatSettings, String> {
             .or_else(|| env_model_timeout_secs(&secrets));
     }
     settings.ui_mode = UiModeSetting::from_config(&config, &secrets);
+    settings.prompt_cache_ttl = PromptCacheTtl::from_config(&config);
     settings.streaming = config
         .get("display")
         .and_then(|d| d.get("streaming"))

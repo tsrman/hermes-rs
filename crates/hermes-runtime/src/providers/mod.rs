@@ -105,6 +105,32 @@ impl ProviderError {
             _ => false,
         }
     }
+
+    /// Concise, redacted explanation suitable for fallback notices (upstream `#156848`).
+    pub fn short_reason(&self) -> String {
+        match self {
+            Self::Http(error) if error.is_timeout() => "request timed out".to_owned(),
+            Self::Http(error) if error.is_connect() => "connection failed".to_owned(),
+            Self::Http(_) => "network error".to_owned(),
+            Self::HttpStatus(status) => format!("HTTP {status}"),
+            Self::IncompleteStream | Self::InvalidSse(_) => "stream interrupted".to_owned(),
+            Self::ContextOverflow => "context window exceeded".to_owned(),
+            Self::Upstream { message, .. } => {
+                let first_line = message.lines().next().unwrap_or(message).trim();
+                let mut shortened: String = first_line.chars().take(120).collect();
+                if first_line.chars().count() > 120 {
+                    shortened.push('…');
+                }
+                if shortened.is_empty() {
+                    "upstream error".to_owned()
+                } else {
+                    shortened
+                }
+            }
+            Self::InvalidEvent => "invalid provider event".to_owned(),
+            Self::InvalidRequest => "invalid request".to_owned(),
+        }
+    }
 }
 
 #[derive(Debug, Default)]

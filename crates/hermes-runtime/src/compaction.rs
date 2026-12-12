@@ -1161,6 +1161,144 @@ pub(crate) fn build_verbatim_user_section(middle: &[Value], exclude_idx: Option<
     )
 }
 
+/// Minimum length (in characters) before a compacted tool result is archived to disk.
+const COMPACTED_TOOL_ARCHIVE_MIN_CHARS: usize = 400;
+/// Maximum archived tool output pointers attached to a single compaction summary.
+const MAX_ARCHIVED_TOOL_OUTPUTS_PER_PASS: usize = 12;
+/// Maximum raw byte size of a single archived tool output written to disk (2 MiB).
+const MAX_ARCHIVED_TOOL_OUTPUT_BYTES: usize = 2 * 1024 * 1024;
+
+/// Archive substantial tool results from the compacted span byte-for-byte into
+/// `<profile>/cache/spillover/` and return a concise Markdown pointer section preserving tool
+/// name and failure exit code so the agent can page back full details with `read_file`
+/// (upstream `#156455`, `#157395`).
+pub(crate) fn archive_compacted_tool_results(
+    profile: Option<&std::path::Path>,
+    middle: &[Value],
+) -> String {
+    let Some(profile_dir) = profile else {
+        return String::new();
+    };
+    let mut call_names: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for msg in middle {
+        if msg["role"].as_str() != Some("assistant") {
+            continue;
+        }
+        if let Some(calls) = msg["tool_calls"].as_array() {
+            for call in calls {
+                if let (Some(id), Some(name)) = (
+                    call["id"].as_str(),
+                    call.pointer("/function/name").and_then(Value::as_str),
+                ) {
+                    call_names.insert(id.to_owned(), name.to_owned());
+                }
+            }
+        }
+    }
+
+    let spillover_dir = profile_dir.join("cache").join("spillover");
+    let mut entries: Vec<String> = Vec::new();
+    let mut seen_hashes: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut dir_ready = false;
+
+    for msg in middle.iter().rev() {
+        if entries.len() >= MAX_ARCHIVED_TOOL_OUTPUTS_PER_PASS {
+            break;
+        }
+        if msg["role"].as_str() != Some("tool") {
+            continue;
+        }
+        let Some(raw) = msg["content"].as_str() else {
+            continue;
+        };
+        if raw.len() > MAX_ARCHIVED_TOOL_OUTPUT_BYTES
+            || raw.chars().count() < COMPACTED_TOOL_ARCHIVE_MIN_CHARS
+        {
+            continue;
+        }
+        let trimmed = raw.trim_start();
+        if trimmed.starts_with("<persisted-output>")
+            || trimmed.starts_with("[Old tool output")
+            || trimmed.starts_with("[Duplicate tool output")
+            || trimmed.starts_with("[SKILL_PRUNED:")
+        {
+            continue;
+        }
+        let hash = crate::sha256_hex(raw.as_bytes());
+        let short_hash = &hash[..16];
+        if !seen_hashes.insert(short_hash.to_owned()) {
+            continue;
+        }
+        if !dir_ready {
+            if std::fs::create_dir_all(&spillover_dir).is_err() {
+                return String::new();
+            }
+            dir_ready = true;
+        }
+        let path = spillover_dir.join(format!("compacted_{short_hash}.txt"));
+        if !path.exists() {
+            let Ok(mut tmp) = tempfile::NamedTempFile::new_in(&spillover_dir) else {
+                continue;
+            };
+            use std::io::Write as _;
+            if tmp.write_all(raw.as_bytes()).is_err() || tmp.flush().is_err() {
+                continue;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                let _ = tmp
+                    .as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o600));
+            }
+            if tmp.persist_noclobber(&path).is_err() && !path.exists() {
+                continue;
+            }
+            if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) != raw.len() as u64 {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+        }
+        let tool_name = msg["tool_call_id"]
+            .as_str()
+            .and_then(|id| call_names.get(id))
+            .map(String::as_str)
+            .or_else(|| msg["name"].as_str())
+            .unwrap_or("tool");
+        let parsed = serde_json::from_str::<Value>(raw).ok();
+        let mut details = Vec::new();
+        if let Some(code) = parsed
+            .as_ref()
+            .and_then(|v| v.get("exit_code"))
+            .and_then(Value::as_i64)
+        {
+            details.push(format!("exit_code={code}"));
+        } else if parsed
+            .as_ref()
+            .and_then(|v| v.get("error"))
+            .is_some_and(|e| !e.is_null())
+        {
+            details.push("error".to_owned());
+        }
+        details.push(format!("{} chars", raw.chars().count()));
+        entries.push(format!(
+            "- `{tool_name}` ({}): `{}`",
+            details.join(", "),
+            path.display()
+        ));
+    }
+
+    if entries.is_empty() {
+        return String::new();
+    }
+    entries.reverse();
+    format!(
+        "\n\n## Archived Tool Outputs (use `read_file` to inspect full output)\n{}",
+        entries.join("\n")
+    )
+}
+
 fn count(value: &Yaml) -> Option<usize> {
     value
         .as_u64()
@@ -1561,5 +1699,43 @@ mod summary_tests {
         let (eff_trunc, seed_trunc) = cache_2.apply(truncated.clone());
         assert!(!seed_trunc.cache_hit());
         assert_eq!(eff_trunc, truncated);
+    }
+
+    #[test]
+    fn archives_compacted_tool_outputs_byte_for_byte_with_exit_code_pointers() {
+        let dir = tempfile::tempdir().unwrap();
+        let big_output = serde_json::json!({
+            "exit_code": 2,
+            "output": "error: build failed\n".repeat(40),
+        })
+        .to_string();
+        let middle = vec![
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": "call_build", "type": "function", "function": {"name": "terminal", "arguments": "{\"command\":\"cargo test\"}"}}]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_build",
+                "content": big_output
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_short",
+                "content": "ok"
+            }),
+        ];
+        let section = archive_compacted_tool_results(Some(dir.path()), &middle);
+        assert!(section.contains("## Archived Tool Outputs"), "{section}");
+        assert!(section.contains("`terminal` (exit_code=2,"), "{section}");
+        let spillover_dir = dir.path().join("cache").join("spillover");
+        let files: Vec<_> = std::fs::read_dir(&spillover_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(files.len(), 1);
+        let saved = std::fs::read_to_string(files[0].path()).unwrap();
+        assert_eq!(saved, big_output);
     }
 }

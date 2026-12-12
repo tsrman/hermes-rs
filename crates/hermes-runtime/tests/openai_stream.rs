@@ -536,3 +536,150 @@ async fn emits_reasoning_variants_and_tool_call_streaming_progress() {
     );
     handle.join().unwrap();
 }
+
+fn read_http_body(stream: &mut std::net::TcpStream) -> serde_json::Value {
+    let mut bytes = Vec::new();
+    let mut buffer = [0u8; 1024];
+    let body_start = loop {
+        let read = stream.read(&mut buffer).unwrap();
+        assert!(read > 0);
+        bytes.extend_from_slice(&buffer[..read]);
+        if let Some(pos) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+    };
+    let head = std::str::from_utf8(&bytes[..body_start]).unwrap();
+    let length: usize = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse().unwrap_or(0))
+        })
+        .unwrap_or(0);
+    while bytes.len() - body_start < length {
+        let read = stream.read(&mut buffer).unwrap();
+        assert!(read > 0);
+        bytes.extend_from_slice(&buffer[..read]);
+    }
+    serde_json::from_slice(&bytes[body_start..body_start + length]).unwrap()
+}
+
+#[tokio::test]
+async fn clamps_vllm_400_reasoning_effort_and_remembers_for_next_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        // Request 1: receives `max`, rejects with vLLM structured `supported` list.
+        let (mut s1, _) = listener.accept().unwrap();
+        let req1 = read_http_body(&mut s1);
+        assert_eq!(req1["reasoning_effort"], "max");
+        let err_body = r#"{"error":{"message":"reasoning_effort: 'max' is not supported","type":"invalid_request_error","param":"reasoning_effort","code":"unsupported_value","supported":["none","minimal","low","high","xhigh"]}}"#;
+        let resp1 = format!(
+            "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        );
+        s1.write_all(resp1.as_bytes()).unwrap();
+
+        // Request 2 (automatic retry): receives clamped `xhigh`, succeeds.
+        let (mut s2, _) = listener.accept().unwrap();
+        let req2 = read_http_body(&mut s2);
+        assert_eq!(req2["reasoning_effort"], "xhigh");
+        let ok1 = ok_response(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"clamped ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        );
+        s2.write_all(ok1.as_bytes()).unwrap();
+
+        // Request 3 (subsequent turn asking for `medium`): pre-clamped to `low` without another 400!
+        let (mut s3, _) = listener.accept().unwrap();
+        let req3 = read_http_body(&mut s3);
+        assert_eq!(req3["reasoning_effort"], "low");
+        let ok2 = ok_response(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"remembered ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        );
+        s3.write_all(ok2.as_bytes()).unwrap();
+    });
+
+    let base = format!("http://{address}/v1");
+    let provider = OpenAiProvider::new(&base, "fixture", Duration::from_secs(5))
+        .unwrap()
+        .with_max_attempts(1);
+    let r1 = provider
+        .complete(
+            &json!({"model": "local-vllm", "messages": [], "reasoning_effort": "max"}),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.content, "clamped ok");
+    let r2 = provider
+        .complete(
+            &json!({"model": "local-vllm", "messages": [], "reasoning_effort": "medium"}),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.content, "remembered ok");
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn drops_reasoning_effort_when_clamped_level_is_also_rejected() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let handle = thread::spawn(move || {
+        // Request 1: `max` -> 400 listing `low`, `high`.
+        let (mut s1, _) = listener.accept().unwrap();
+        let req1 = read_http_body(&mut s1);
+        assert_eq!(req1["reasoning_effort"], "max");
+        let err1 = r#"{"error":{"message":"reasoning_effort invalid; supported levels: low, high","param":"reasoning_effort"}}"#;
+        s1.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err1.len(),
+                err1
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+        // Request 2: retries with `high`, server STILL rejects reasoning_effort.
+        let (mut s2, _) = listener.accept().unwrap();
+        let req2 = read_http_body(&mut s2);
+        assert_eq!(req2["reasoning_effort"], "high");
+        let err2 = r#"{"error":{"message":"reasoning_effort not supported by model","param":"reasoning_effort"}}"#;
+        s2.write_all(
+            format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                err2.len(),
+                err2
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+
+        // Request 3: retries with `reasoning_effort` dropped completely and succeeds.
+        let (mut s3, _) = listener.accept().unwrap();
+        let req3 = read_http_body(&mut s3);
+        assert!(req3.get("reasoning_effort").is_none());
+        let ok = ok_response(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"dropped ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        );
+        s3.write_all(ok.as_bytes()).unwrap();
+    });
+
+    let base = format!("http://{address}/v1");
+    let provider = OpenAiProvider::new(&base, "fixture", Duration::from_secs(5))
+        .unwrap()
+        .with_max_attempts(1);
+    let res = provider
+        .complete(
+            &json!({"model": "local-vllm", "messages": [], "reasoning_effort": "max"}),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.content, "dropped ok");
+    handle.join().unwrap();
+}

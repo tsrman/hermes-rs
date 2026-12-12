@@ -2169,12 +2169,17 @@ impl McpClients {
     ) -> Value {
         let lookup = {
             let tools = self.tools.read().unwrap_or_else(PoisonError::into_inner);
-            tools
-                .iter()
-                .find(|tool| tool.exposed == name)
-                .map(|tool| (tool.server, tool.kind, tool.name.clone(), tool.read_only))
+            tools.iter().find(|tool| tool.exposed == name).map(|tool| {
+                (
+                    tool.server,
+                    tool.kind,
+                    tool.name.clone(),
+                    tool.read_only,
+                    tool.schema.clone(),
+                )
+            })
         };
-        let Some((index, kind, remote, read_only)) = lookup else {
+        let Some((index, kind, remote, read_only, schema)) = lookup else {
             return tool_text(&json!({"error": format!("Unknown tool: {name}")}));
         };
         let arguments = match serde_json::from_str::<Value>(arguments) {
@@ -2182,6 +2187,11 @@ impl McpClients {
             Ok(_) | Err(_) if arguments.trim().is_empty() => json!({}),
             _ => return tool_text(&json!({"error": "Tool arguments must be a JSON object"})),
         };
+        if matches!(kind, Kind::Remote) {
+            if let Err(reason) = validate_tool_call_schema(name, &schema, &arguments) {
+                return tool_text(&json!({"error": reason}));
+            }
+        }
         let _cb_guard = self.servers[index]
             .runtime
             .install_callbacks(Arc::new(callbacks));
@@ -3197,6 +3207,72 @@ fn spawn_stdio(
     })
 }
 
+/// Validate tool arguments against the tool's JSON Schema before invoking an MCP/remote tool
+/// (upstream `#153189`, `#115682`):
+/// 1. Refuses calls missing any field listed in `parameters.required`, naming the missing fields.
+/// 2. When `parameters.additionalProperties == false` (and `patternProperties` is absent), refuses
+///    misspelled or unknown arguments and lists the allowed parameter names.
+pub(crate) fn validate_tool_call_schema(
+    tool_name: &str,
+    schema: &Value,
+    arguments: &Value,
+) -> Result<(), String> {
+    let Some(params) = schema
+        .pointer("/function/parameters")
+        .and_then(Value::as_object)
+        .or_else(|| schema.as_object())
+    else {
+        return Ok(());
+    };
+    let Some(args) = arguments.as_object() else {
+        return Err(format!(
+            "Invalid arguments for '{tool_name}': expected a JSON object."
+        ));
+    };
+    if let Some(required) = params.get("required").and_then(Value::as_array) {
+        let missing: Vec<&str> = required
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|field| !args.contains_key(*field))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Tool '{tool_name}' is missing required argument(s): {}. The tool was NOT invoked.",
+                missing.join(", ")
+            ));
+        }
+    }
+    if params.get("additionalProperties") == Some(&Value::Bool(false))
+        && params
+            .get("patternProperties")
+            .and_then(Value::as_object)
+            .is_none_or(|p| p.is_empty())
+    {
+        if let Some(props) = params.get("properties").and_then(Value::as_object) {
+            let mut unexpected: Vec<&str> = args
+                .keys()
+                .map(String::as_str)
+                .filter(|key| !props.contains_key(*key))
+                .collect();
+            if !unexpected.is_empty() {
+                unexpected.sort_unstable();
+                let mut allowed: Vec<&str> = props.keys().map(String::as_str).collect();
+                allowed.sort_unstable();
+                let allowed_note = if allowed.is_empty() {
+                    "This tool takes no arguments.".to_owned()
+                } else {
+                    format!("Allowed arguments: {}.", allowed.join(", "))
+                };
+                return Err(format!(
+                    "Unexpected argument(s) for '{tool_name}': {}. {allowed_note} The tool was NOT invoked.",
+                    unexpected.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sanitize(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -3422,5 +3498,47 @@ mod tests {
         assert!(a.same_config(&b));
         b.timeout_secs = 60.0;
         assert!(!a.same_config(&b));
+    }
+
+    #[test]
+    fn validates_mcp_required_and_additional_properties_false() {
+        let schema = json!({
+            "type": "function",
+            "function": {
+                "name": "mcp__srv__search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer"}
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        assert!(validate_tool_call_schema(
+            "mcp__srv__search",
+            &schema,
+            &json!({"query": "rust", "limit": 5})
+        )
+        .is_ok());
+
+        let missing = validate_tool_call_schema("mcp__srv__search", &schema, &json!({"limit": 5}))
+            .unwrap_err();
+        assert!(
+            missing.contains("missing required argument(s): query"),
+            "{missing}"
+        );
+
+        let typo = validate_tool_call_schema(
+            "mcp__srv__search",
+            &schema,
+            &json!({"query": "rust", "limti": 5}),
+        )
+        .unwrap_err();
+        assert!(typo.contains("Unexpected argument(s)"), "{typo}");
+        assert!(typo.contains("limti"), "{typo}");
+        assert!(typo.contains("Allowed arguments: limit, query"), "{typo}");
     }
 }

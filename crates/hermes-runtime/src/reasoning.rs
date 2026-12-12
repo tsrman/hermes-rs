@@ -574,3 +574,147 @@ fn clamp_effort(effort: &str, supported: &[&str]) -> String {
         .map(|(_, lvl)| (*lvl).to_owned())
         .unwrap_or_else(|| effort.to_owned())
 }
+
+/// Parse an HTTP 400 error body from an OpenAI-compatible server (vLLM, llama-server, etc.)
+/// rejecting `reasoning_effort` (upstream `#164122`, `#165192`, `14eb8344`).
+///
+/// Returns `None` if the error is unrelated to `reasoning_effort`.
+/// Returns `Some(levels)` if the error rejected `reasoning_effort`, where `levels` lists any
+/// recognized `EFFORT_LADDER` values advertised as supported (empty if the server rejected
+/// `reasoning_effort` without naming accepted levels).
+pub fn parse_reasoning_rejection_supported_levels(body: &[u8]) -> Option<Vec<&'static str>> {
+    let raw = std::str::from_utf8(body).ok()?;
+    let lower_raw = raw.to_ascii_lowercase();
+    let parsed = serde_json::from_slice::<Value>(body).ok();
+
+    let error_obj = parsed
+        .as_ref()
+        .and_then(|v| v.get("error"))
+        .filter(|v| v.is_object())
+        .or(parsed.as_ref().filter(|v| v.is_object()));
+
+    let param_is_reasoning = error_obj
+        .and_then(|e| e.get("param"))
+        .and_then(Value::as_str)
+        .is_some_and(|p| {
+            let p = p.to_ascii_lowercase();
+            p == "reasoning_effort" || p == "reasoning" || p == "reasoning.effort"
+        });
+    let message_text = error_obj
+        .and_then(|e| e.get("message"))
+        .and_then(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| lower_raw.clone());
+    let mentions_reasoning = param_is_reasoning
+        || message_text.contains("reasoning_effort")
+        || message_text.contains("reasoning.effort")
+        || message_text.contains("reasoning effort");
+    if !mentions_reasoning {
+        return None;
+    }
+
+    let mut found: Vec<&'static str> = Vec::new();
+    fn push_token(found: &mut Vec<&'static str>, token: &str) {
+        let norm = token.trim().to_ascii_lowercase();
+        if let Some(&ladder) = EFFORT_LADDER.iter().find(|&&lvl| lvl == norm) {
+            if !found.contains(&ladder) {
+                found.push(ladder);
+            }
+        }
+    }
+
+    // 1. Structured vLLM JSON `"supported": ["none", "minimal", "low", "high", "xhigh"]`.
+    if let Some(list) = error_obj
+        .and_then(|e| e.get("supported"))
+        .and_then(Value::as_array)
+    {
+        for item in list {
+            if let Some(word) = item.as_str() {
+                push_token(&mut found, word);
+            }
+        }
+        if !found.is_empty() {
+            return Some(found);
+        }
+    }
+
+    // 2. Prose `"supported levels: low, high, xhigh"` (explicitly skipping `"unsupported levels:"`).
+    let prose_re = regex::Regex::new(r"(?i)\bsupported levels?\s*:\s*([a-z0-9_ ,]+)").ok()?;
+    for caps in prose_re.captures_iter(&message_text) {
+        if let Some(list) = caps.get(1) {
+            for word in list
+                .as_str()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+            {
+                push_token(&mut found, word);
+            }
+        }
+    }
+    if !found.is_empty() {
+        return Some(found);
+    }
+
+    // 3. Quoted `"supported": [...]` inside a stringified error payload (upstream `14eb8344`).
+    let quoted_re = regex::Regex::new(r#"(?i)['"]supported['"]\s*:\s*\[([^\]]*)\]"#).ok()?;
+    if let Some(caps) = quoted_re.captures(&lower_raw) {
+        if let Some(list) = caps.get(1) {
+            for word in list
+                .as_str()
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|w| !w.is_empty())
+            {
+                push_token(&mut found, word);
+            }
+        }
+    }
+    Some(found)
+}
+
+/// Pick the nearest supported effort level for `requested`, returning `None` if no distinct valid
+/// non-`none` level can be chosen (so the caller falls back to dropping `reasoning_effort`).
+pub fn nearest_supported_effort(
+    requested: &str,
+    supported: &[&'static str],
+) -> Option<&'static str> {
+    let req = requested.trim().to_ascii_lowercase();
+    let clamped = clamp_effort(&req, supported);
+    if clamped == req {
+        return None;
+    }
+    EFFORT_LADDER
+        .iter()
+        .copied()
+        .find(|&lvl| lvl == clamped && lvl != "none" && supported.contains(&lvl))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_vllm_structured_and_prose_supported_levels_and_ignores_unsupported() {
+        let vllm = br#"{"error":{"message":"reasoning_effort: 'max' is not supported","type":"invalid_request_error","param":"reasoning_effort","code":"unsupported_value","supported":["none","minimal","low","high","xhigh"]}}"#;
+        let levels = parse_reasoning_rejection_supported_levels(vllm).unwrap();
+        assert_eq!(levels, vec!["none", "minimal", "low", "high", "xhigh"]);
+        assert_eq!(nearest_supported_effort("max", &levels), Some("xhigh"));
+        assert_eq!(nearest_supported_effort("medium", &levels), Some("low"));
+
+        // Never read "unsupported levels:" as accepted.
+        let bad = br#"{"error":{"message":"reasoning_effort 'high' rejected, unsupported levels: medium, low"}}"#;
+        assert_eq!(
+            parse_reasoning_rejection_supported_levels(bad),
+            Some(Vec::new())
+        );
+
+        let mixed = br#"{"error":{"message":"reasoning_effort rejected, unsupported levels: medium; supported levels: low, high"}}"#;
+        assert_eq!(
+            parse_reasoning_rejection_supported_levels(mixed),
+            Some(vec!["low", "high"])
+        );
+
+        // Non-reasoning 400 returns None.
+        let other = br#"{"error":{"message":"invalid model name","param":"model"}}"#;
+        assert_eq!(parse_reasoning_rejection_supported_levels(other), None);
+    }
+}

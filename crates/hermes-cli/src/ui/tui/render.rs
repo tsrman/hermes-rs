@@ -435,6 +435,20 @@ pub(super) fn render_header(frame: &mut Frame<'_>, area: Rect, state: &ReplState
         ));
     }
 
+    if wide {
+        if let Some((badge, remaining)) = state.prompt_cache_badge() {
+            let cache_style = if remaining == 0 {
+                Style::default().fg(Color::DarkGray)
+            } else if remaining < 60 {
+                Style::default().fg(Color::Yellow)
+            } else {
+                Style::default().fg(Color::Green)
+            };
+            spans.push(Span::styled(sep, Style::default().fg(Color::DarkGray)));
+            spans.push(Span::styled(badge, cache_style));
+        }
+    }
+
     if yolo {
         spans.push(Span::raw(" "));
         spans.push(Span::styled(

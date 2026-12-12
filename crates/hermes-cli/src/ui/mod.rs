@@ -564,6 +564,11 @@ pub fn parse_stderr_event(text: &str) -> ParsedStderr {
         };
     }
     if let Some(raw) = text.strip_prefix("Model fallback: ") {
+        if let Some((quoted, reason)) = raw.split_once(" (") {
+            if let Some(reason) = reason.strip_suffix(')') {
+                return ParsedStderr::Fallback(format!("{} ({reason})", unquote_debug_str(quoted)));
+            }
+        }
         return ParsedStderr::Fallback(unquote_debug_str(raw));
     }
     if text.starts_with("Context window exceeded:") || text.starts_with("Context compression ") {
@@ -594,6 +599,8 @@ pub struct ReplState {
     pub context_estimated: bool,
     /// Number of context compressions performed in this session.
     pub compressions: u32,
+    /// When the most recent API turn finished, for prompt-cache countdown display (`Cache live · 4m`).
+    pub last_cache_touch: Option<std::time::Instant>,
     pub exit_code: u8,
     pub color: bool,
     pub profile_label: String,
@@ -663,6 +670,7 @@ impl ReplState {
             context_tokens: 0,
             context_estimated: false,
             compressions: 0,
+            last_cache_touch: None,
             exit_code: 0,
             color,
             profile_label,
@@ -674,6 +682,9 @@ impl ReplState {
     pub fn record_usage(&mut self, input: u64, output: u64) {
         self.total_input_tokens = self.total_input_tokens.saturating_add(input);
         self.total_output_tokens = self.total_output_tokens.saturating_add(output);
+        if input > 0 || output > 0 {
+            self.last_cache_touch = Some(std::time::Instant::now());
+        }
         if input > 0 {
             self.last_turn_input_tokens = input;
             if self.context_tokens == 0 {
@@ -695,6 +706,28 @@ impl ReplState {
         self.context_tokens = 0;
         self.context_estimated = false;
         self.compressions = 0;
+        self.last_cache_touch = None;
+    }
+
+    /// Prompt cache status badge for the status bar (`Some(("Cache live · 4m", remaining_secs))`
+    /// or `Some(("Cache cold", 0))`), matching upstream `#161103` / `#161454`.
+    pub fn prompt_cache_badge(&self) -> Option<(String, u64)> {
+        let ttl_secs = self.request.prompt_cache_ttl_secs(true)?;
+        let touched = self.last_cache_touch?;
+        let elapsed = touched.elapsed().as_secs();
+        let remaining = ttl_secs.saturating_sub(elapsed);
+        Some((format_prompt_cache_status(remaining), remaining))
+    }
+}
+
+/// Format remaining prompt-cache lifetime (`Cache live · 52m`, `Cache live · 45s`, `Cache cold`).
+pub fn format_prompt_cache_status(remaining_secs: u64) -> String {
+    if remaining_secs == 0 {
+        "Cache cold".to_owned()
+    } else if remaining_secs >= 60 {
+        format!("Cache live · {}m", remaining_secs.div_ceil(60))
+    } else {
+        format!("Cache live · {}s", remaining_secs)
     }
 }
 
@@ -1396,6 +1429,13 @@ mod tests {
             parse_stderr_event("Model fallback: \"gpt-4o\""),
             ParsedStderr::Fallback("gpt-4o".into())
         );
+        assert_eq!(
+            parse_stderr_event("Model fallback: \"gpt-4o\" (HTTP 429)"),
+            ParsedStderr::Fallback("gpt-4o (HTTP 429)".into())
+        );
+        assert_eq!(format_prompt_cache_status(0), "Cache cold");
+        assert_eq!(format_prompt_cache_status(45), "Cache live · 45s");
+        assert_eq!(format_prompt_cache_status(240), "Cache live · 4m");
         assert_eq!(
             parse_stderr_event("Context: 12400 exact"),
             ParsedStderr::ContextUsage {

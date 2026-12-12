@@ -1022,19 +1022,27 @@ fn missing_required(env: &ToolEnv, name: &str, arguments: &Value) -> Option<Valu
         .filter_map(Value::as_str)
         .filter(|field| arguments.get(*field).is_none())
         .collect();
-    if missing.is_empty() {
-        return None;
+    if !missing.is_empty() {
+        let message = format!(
+            "tool_call to '{name}' is missing required argument(s): {}. The tool was NOT invoked.",
+            missing.join(", ")
+        );
+        let mut error = tool_error(&message);
+        error["path"] = json!("arguments");
+        error["constraint"] = json!("required");
+        error["parameters"] = Value::Object(parameters.clone());
+        error["hint"] =
+            json!("Retry tool_call with 'arguments' matching the parameters schema above.");
+        return Some(error);
     }
-    let message = format!(
-        "tool_call to '{name}' is missing required argument(s): {}. The tool was NOT invoked.",
-        missing.join(", ")
-    );
-    let mut error = tool_error(&message);
-    error["path"] = json!("arguments");
-    error["constraint"] = json!("required");
-    error["parameters"] = Value::Object(parameters.clone());
-    error["hint"] = json!("Retry tool_call with 'arguments' matching the parameters schema above.");
-    Some(error)
+    if let Err(message) = crate::mcp::validate_tool_call_schema(name, schema, arguments) {
+        let mut error = tool_error(&message);
+        error["path"] = json!("arguments");
+        error["constraint"] = json!("additionalProperties");
+        error["parameters"] = Value::Object(parameters.clone());
+        return Some(error);
+    }
+    None
 }
 
 fn resolve_call(env: &ToolEnv, args: &Value) -> Bridged {

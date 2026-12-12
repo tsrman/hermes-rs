@@ -1,12 +1,22 @@
 //! Streaming OpenAI-compatible chat completions.
 
 use std::collections::BTreeMap;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use hermes_core::sse::SseDecoder;
 use serde_json::{Map, Value};
 
 pub use super::{Completion, ProviderError, ToolCall};
+
+/// Session-scoped adaptation learned from HTTP 400 `reasoning_effort` rejections (vLLM / llama-server).
+#[derive(Clone, Debug, Default)]
+enum ReasoningClampState {
+    #[default]
+    Unconstrained,
+    Supported(Vec<&'static str>),
+    Dropped,
+}
 
 pub struct OpenAiProvider {
     client: reqwest::Client,
@@ -16,6 +26,7 @@ pub struct OpenAiProvider {
     extras: super::Extras,
     strip_tool_message_names: bool,
     streaming: bool,
+    reasoning_clamp: Mutex<ReasoningClampState>,
 }
 
 impl OpenAiProvider {
@@ -28,6 +39,7 @@ impl OpenAiProvider {
             extras: super::Extras::default(),
             strip_tool_message_names: false,
             streaming: true,
+            reasoning_clamp: Mutex::new(ReasoningClampState::Unconstrained),
         })
     }
 
@@ -56,23 +68,97 @@ impl OpenAiProvider {
 
     async fn open_stream(
         &self,
-        request: &Map<String, Value>,
+        request: &mut Map<String, Value>,
     ) -> Result<reqwest::Response, ProviderError> {
-        open_stream(
-            &self.client,
-            &self.endpoint,
-            request,
-            self.max_attempts,
-            |builder| {
-                let builder = self.extras.apply_headers(builder);
-                if self.api_key.is_empty() {
-                    builder
-                } else {
-                    builder.bearer_auth(&self.api_key)
+        // Apply any session-learned reasoning clamp/drop before sending.
+        {
+            let state = self
+                .reasoning_clamp
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone();
+            match state {
+                ReasoningClampState::Unconstrained => {}
+                ReasoningClampState::Dropped => {
+                    strip_request_reasoning_effort(request);
                 }
-            },
-        )
-        .await
+                ReasoningClampState::Supported(levels) => {
+                    if let Some(current) = get_request_reasoning_effort(request) {
+                        if !levels.contains(&current.as_str()) {
+                            if let Some(clamped) =
+                                crate::reasoning::nearest_supported_effort(&current, &levels)
+                            {
+                                set_request_reasoning_effort(request, clamped);
+                            } else {
+                                strip_request_reasoning_effort(request);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut retried_clamp = false;
+        let mut retried_drop = false;
+        loop {
+            let body = serde_json::to_vec(request).map_err(|_| ProviderError::InvalidRequest)?;
+            let err_body = open_stream_bytes_or_400_body(
+                &self.client,
+                &self.endpoint,
+                &body,
+                self.max_attempts,
+                |builder, _| {
+                    let builder = self.extras.apply_headers(builder);
+                    if self.api_key.is_empty() {
+                        builder
+                    } else {
+                        builder.bearer_auth(&self.api_key)
+                    }
+                },
+            )
+            .await;
+            match err_body {
+                Ok(response) => return Ok(response),
+                Err(StreamOpenFailure::Provider(err)) => return Err(err),
+                Err(StreamOpenFailure::BadRequestBody(body_bytes)) => {
+                    if context_overflow_body(&body_bytes) {
+                        return Err(ProviderError::ContextOverflow);
+                    }
+                    let Some(current) = get_request_reasoning_effort(request) else {
+                        return Err(ProviderError::HttpStatus(400));
+                    };
+                    let Some(supported) =
+                        crate::reasoning::parse_reasoning_rejection_supported_levels(&body_bytes)
+                    else {
+                        return Err(ProviderError::HttpStatus(400));
+                    };
+                    if !retried_clamp {
+                        if let Some(clamped) =
+                            crate::reasoning::nearest_supported_effort(&current, &supported)
+                        {
+                            *self
+                                .reasoning_clamp
+                                .lock()
+                                .unwrap_or_else(|p| p.into_inner()) =
+                                ReasoningClampState::Supported(supported);
+                            set_request_reasoning_effort(request, clamped);
+                            retried_clamp = true;
+                            continue;
+                        }
+                    }
+                    if !retried_drop {
+                        *self
+                            .reasoning_clamp
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner()) = ReasoningClampState::Dropped;
+                        strip_request_reasoning_effort(request);
+                        retried_drop = true;
+                        continue;
+                    }
+                    return Err(ProviderError::HttpStatus(400));
+                }
+            }
+        }
     }
 
     pub async fn complete<F>(
@@ -150,7 +236,7 @@ impl OpenAiProvider {
         if !self.streaming {
             request.insert("stream".into(), Value::Bool(false));
             request.remove("stream_options");
-            let response = self.open_stream(&request).await?;
+            let response = self.open_stream(&mut request).await?;
             let bytes = response.bytes().await.map_err(ProviderError::Http)?;
             let payload: Value =
                 serde_json::from_slice(&bytes).map_err(|_| ProviderError::InvalidEvent)?;
@@ -160,7 +246,7 @@ impl OpenAiProvider {
         request
             .entry("stream_options")
             .or_insert_with(|| serde_json::json!({"include_usage": true}));
-        let mut response = self.open_stream(&request).await?;
+        let mut response = self.open_stream(&mut request).await?;
 
         let mut decoder = SseDecoder::new();
         let mut completion = Completion::default();
@@ -338,6 +424,139 @@ where
         }
     }
     Ok(completion)
+}
+
+enum StreamOpenFailure {
+    Provider(ProviderError),
+    BadRequestBody(Vec<u8>),
+}
+
+fn get_request_reasoning_effort(request: &Map<String, Value>) -> Option<String> {
+    request
+        .get("reasoning_effort")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            request
+                .get("reasoning")
+                .and_then(|r| r.get("effort"))
+                .and_then(Value::as_str)
+        })
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+}
+
+fn set_request_reasoning_effort(request: &mut Map<String, Value>, level: &str) {
+    if request.contains_key("reasoning_effort") {
+        request.insert("reasoning_effort".into(), Value::String(level.to_owned()));
+    }
+    if let Some(Value::Object(reasoning)) = request.get_mut("reasoning") {
+        if reasoning.contains_key("effort") {
+            reasoning.insert("effort".into(), Value::String(level.to_owned()));
+        }
+    }
+}
+
+fn strip_request_reasoning_effort(request: &mut Map<String, Value>) {
+    request.remove("reasoning_effort");
+    let remove_reasoning = if let Some(Value::Object(reasoning)) = request.get_mut("reasoning") {
+        reasoning.remove("effort");
+        reasoning.is_empty()
+    } else {
+        false
+    };
+    if remove_reasoning {
+        request.remove("reasoning");
+    }
+}
+
+async fn read_error_body(mut response: reqwest::Response) -> Option<Vec<u8>> {
+    const MAX_ERROR_BYTES: usize = 65_536;
+    let mut body = Vec::new();
+    while let Ok(Some(chunk)) = response.chunk().await {
+        if body.len().saturating_add(chunk.len()) > MAX_ERROR_BYTES {
+            return None;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Some(body)
+}
+
+async fn open_stream_bytes_or_400_body(
+    client: &reqwest::Client,
+    endpoint: &str,
+    body: &[u8],
+    max_attempts: u32,
+    authorize: impl Fn(reqwest::RequestBuilder, &[u8]) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, StreamOpenFailure> {
+    let mut attempt = 1;
+    loop {
+        let last_attempt = attempt == max_attempts;
+        let backoff = (2_u64 << (attempt - 1).min(5)).min(60);
+        let builder = authorize(
+            client
+                .post(endpoint)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.to_vec()),
+            body,
+        );
+        let delay = match builder.send().await {
+            Ok(response) => {
+                let status = response.status().as_u16();
+                let delay = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .map_or(backoff, |seconds| seconds.min(600));
+                if response.status().is_success() {
+                    return Ok(response);
+                }
+                let retryable = match status {
+                    429 if !last_attempt => is_transient_rate_limit(response)
+                        .await
+                        .map_err(StreamOpenFailure::Provider)?,
+                    400 => {
+                        let Some(bytes) = read_error_body(response).await else {
+                            return Err(StreamOpenFailure::Provider(ProviderError::HttpStatus(
+                                400,
+                            )));
+                        };
+                        return Err(StreamOpenFailure::BadRequestBody(bytes));
+                    }
+                    413 => {
+                        return Err(StreamOpenFailure::Provider(
+                            if is_context_overflow(response).await {
+                                ProviderError::ContextOverflow
+                            } else {
+                                ProviderError::HttpStatus(413)
+                            },
+                        ));
+                    }
+                    500 | 502 | 503 | 504 | 529 => !last_attempt,
+                    _ => false,
+                };
+                if !retryable {
+                    return Err(StreamOpenFailure::Provider(ProviderError::HttpStatus(
+                        status,
+                    )));
+                }
+                delay
+            }
+            Err(error)
+                if !last_attempt
+                    && (error.is_connect() || error.is_timeout() || error.is_request()) =>
+            {
+                backoff
+            }
+            Err(error) => {
+                return Err(StreamOpenFailure::Provider(ProviderError::Http(
+                    error.without_url(),
+                )));
+            }
+        };
+        attempt += 1;
+        tokio::time::sleep(Duration::from_secs(delay)).await;
+    }
 }
 
 /// POST a streaming request with retry on transient failures.
