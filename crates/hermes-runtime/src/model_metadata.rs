@@ -11,6 +11,8 @@ pub const DEFAULT_FALLBACK_CONTEXT_LENGTH: u64 = 128_000;
 /// beat family catch-alls (e.g. `gpt-5.4-mini` 400K beats `gpt-5.4` 1.05M, `deepseek-flash` 1M beats `deepseek` 128K).
 const DEFAULT_CONTEXT_LENGTHS: &[(&str, u64)] = &[
     // Anthropic
+    ("claude-mythos-5.2", 1_000_000),
+    ("claude-fable-5.2", 1_000_000),
     ("claude-fable-5", 1_000_000),
     ("claude-fable", 1_000_000),
     ("claude-mythos", 1_000_000),
@@ -27,8 +29,14 @@ const DEFAULT_CONTEXT_LENGTHS: &[(&str, u64)] = &[
     ("claude-sonnet-4.6", 1_000_000),
     ("claude", 200_000),
     // OpenAI
+    ("gpt-6.3-astra", 1_050_000),
+    ("gpt-6.3-sol", 1_050_000),
+    ("gpt-6.2-astra-900k", 900_000),
+    ("gpt-6.2-sol-900k", 900_000),
     ("gpt-6.2-astra", 1_050_000),
     ("gpt-6.2-sol", 1_050_000),
+    ("gpt-6.2-pro", 1_050_000),
+    ("gpt-6-astra-900k", 900_000),
     ("gpt-6-astra", 1_050_000),
     ("gpt-6.1-sol", 1_050_000),
     ("gpt-6.1-terra", 1_050_000),
@@ -50,6 +58,9 @@ const DEFAULT_CONTEXT_LENGTHS: &[(&str, u64)] = &[
     ("o3", 200_000),
     ("o4-mini", 200_000),
     // Google / Gemma
+    ("gemini-4-neon", 1_048_576),
+    ("gemini-4-hydrogen", 1_048_576),
+    ("gemini-4-carbon", 1_048_576),
     ("gemini", 1_048_576),
     ("gemma-4-31b", 256_000),
     ("gemma-4", 256_000),
@@ -71,6 +82,8 @@ const DEFAULT_CONTEXT_LENGTHS: &[(&str, u64)] = &[
     ("muse-spark", 1_048_576),
     ("inkling", 1_048_576),
     // Qwen
+    ("qwen4-35b-a3b", 262_144),
+    ("qwen4", 262_144),
     ("qwen3.8-max", 1_000_000),
     ("qwen3.8-flash", 1_000_000),
     ("qwen3.7-plus", 1_048_576),
@@ -80,8 +93,13 @@ const DEFAULT_CONTEXT_LENGTHS: &[(&str, u64)] = &[
     ("qwen3-max", 262_144),
     ("qwen", 131_072),
     // MiniMax
+    ("minimax-m4", 1_000_000),
+    ("minimax-m3.1-flash", 1_000_000),
     ("minimax-m3", 1_000_000),
     ("minimax", 204_800),
+    // Amazon Ergo
+    ("amazon-ergo-1", 1_000_000),
+    ("ergo-1.0", 1_000_000),
     // GLM
     ("glm-5.3-flash:batch", 1_048_576),
     ("glm-5.3-flash:us", 1_048_576),

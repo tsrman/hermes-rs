@@ -15,8 +15,44 @@ use crate::config::TelegramSettings;
 pub const TELEGRAM_MAX_MESSAGE_CHARS: usize = 4096;
 /// Safe default chunk size leaving room for HTML tags when formatting Markdown.
 const DEFAULT_CHUNK_CHARS: usize = 3900;
+/// Replies longer than this many chunks are uploaded as a `response.md` document attachment.
+pub const MAX_INLINE_CHUNKS: usize = 8;
 /// Maximum file download size for inbound photos/documents (20 MiB — Telegram Bot API standard limit).
 pub const TELEGRAM_MAX_DOWNLOAD_BYTES: usize = 20 * 1024 * 1024;
+
+/// Build a zero-dependency `multipart/form-data` request body for Bot API file uploads.
+pub(crate) fn build_multipart_body(
+    boundary: &str,
+    fields: &[(&str, &str)],
+    file_field: &str,
+    filename: &str,
+    content_type: &str,
+    file_bytes: &[u8],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(file_bytes.len() + 512);
+    for (name, value) in fields {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+        );
+        body.extend_from_slice(value.as_bytes());
+        body.extend_from_slice(b"\r\n");
+    }
+    let safe_filename: String = filename
+        .chars()
+        .filter(|c| !matches!(c, '"' | '\r' | '\n' | '\\'))
+        .collect();
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        format!(
+            "Content-Disposition: form-data; name=\"{file_field}\"; filename=\"{safe_filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(file_bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    body
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TelegramTarget {
@@ -217,6 +253,8 @@ pub struct TgMessage {
     pub voice: Option<TgVoice>,
     #[serde(default)]
     pub audio: Option<TgAudio>,
+    #[serde(default)]
+    pub media_group_id: Option<String>,
     #[serde(default)]
     pub reply_to_message: Option<Box<TgMessage>>,
 }
@@ -434,8 +472,94 @@ impl TelegramClient {
             .await
     }
 
+    /// Upload a file via Telegram Bot API `sendDocument` using `multipart/form-data`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_document(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        filename: &str,
+        bytes: &[u8],
+        caption: Option<&str>,
+        reply_to_message_id: Option<i64>,
+        inline_keyboard: Option<&[Vec<TgInlineKeyboardButton>]>,
+    ) -> Result<TgMessage, String> {
+        let boundary = "----HermesTelegramFormBoundary7f9c3e2a";
+        let chat_str = chat_id.to_string();
+        let thread_str = thread_id.map(|t| t.to_string());
+        let reply_str = reply_to_message_id.map(|id| {
+            json!({
+                "message_id": id,
+                "allow_sending_without_reply": true,
+            })
+            .to_string()
+        });
+        let markup_str = inline_keyboard.map(|rows| json!({ "inline_keyboard": rows }).to_string());
+
+        let mut fields: Vec<(&str, &str)> = vec![("chat_id", &chat_str)];
+        if let Some(tid) = thread_str.as_deref() {
+            fields.push(("message_thread_id", tid));
+        }
+        if let Some(cap) = caption {
+            fields.push(("caption", cap));
+        }
+        if let Some(rp) = reply_str.as_deref() {
+            fields.push(("reply_parameters", rp));
+        }
+        if let Some(mk) = markup_str.as_deref() {
+            fields.push(("reply_markup", mk));
+        }
+        let body = build_multipart_body(
+            boundary,
+            &fields,
+            "document",
+            filename,
+            "text/markdown; charset=utf-8",
+            bytes,
+        );
+        let url = format!("{}/bot{}/sendDocument", self.api_base_url, self.bot_token);
+        let resp = self
+            .http
+            .post(&url)
+            .timeout(Duration::from_secs(30))
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                format!(
+                    "Telegram sendDocument request failed: {}",
+                    self.redact(&e.to_string())
+                )
+            })?;
+        let status = resp.status();
+        let env: TgApiEnvelope<TgMessage> = resp.json().await.map_err(|e| {
+            format!(
+                "Telegram sendDocument invalid JSON (HTTP {}): {}",
+                status.as_u16(),
+                self.redact(&e.to_string())
+            )
+        })?;
+        if !env.ok {
+            let code = env.error_code.unwrap_or(status.as_u16());
+            let desc = env
+                .description
+                .as_deref()
+                .map(|d| self.redact(d))
+                .unwrap_or_else(|| "unknown error".to_owned());
+            return Err(format!("Telegram sendDocument failed ({code}): {desc}"));
+        }
+        env.result
+            .ok_or_else(|| "Telegram sendDocument returned ok=true without result".to_owned())
+    }
+
     /// Sends Markdown text formatted as safe Telegram HTML, falling back to plain text on entity
     /// parse errors, and automatically chunking messages longer than 4096 characters.
+    /// Replies exceeding [`MAX_INLINE_CHUNKS`] chunks are uploaded as a `response.md` attachment
+    /// (falling back to chunked messages if `sendDocument` fails).
     pub async fn send_formatted_chunks(
         &self,
         chat_id: i64,
@@ -445,6 +569,26 @@ impl TelegramClient {
         inline_keyboard: Option<&[Vec<TgInlineKeyboardButton>]>,
     ) -> Result<Vec<i64>, String> {
         let chunks = chunk_telegram_text(markdown, DEFAULT_CHUNK_CHARS);
+        if chunks.len() > MAX_INLINE_CHUNKS {
+            let caption = format!(
+                "Full response attached as response.md ({} chars).",
+                markdown.chars().count()
+            );
+            if let Ok(msg) = self
+                .send_document(
+                    chat_id,
+                    thread_id,
+                    "response.md",
+                    markdown.as_bytes(),
+                    Some(&caption),
+                    reply_to_message_id,
+                    inline_keyboard,
+                )
+                .await
+            {
+                return Ok(vec![msg.message_id]);
+            }
+        }
         let mut sent_ids = Vec::with_capacity(chunks.len());
         let last_idx = chunks.len().saturating_sub(1);
         for (idx, chunk) in chunks.iter().enumerate() {
@@ -841,5 +985,51 @@ mod tests {
         assert!(validate_api_base_url("http://127.0.0.1:8081").is_ok());
         assert!(validate_api_base_url("http://localhost:8081").is_ok());
         assert!(validate_api_base_url("http://evil.example.com").is_err());
+    }
+
+    #[tokio::test]
+    async fn long_replies_over_eight_chunks_upload_markdown_document() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"--\r\n") {
+                    break;
+                }
+            }
+            let body =
+                r#"{"ok":true,"result":{"message_id":777,"chat":{"id":42,"type":"private"}}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            String::from_utf8_lossy(&req).into_owned()
+        });
+
+        let client = TelegramClient::new("test-token", format!("http://{addr}")).unwrap();
+        let long_md = (0..10)
+            .map(|i| format!("Section {i}: {}\n\n", "x".repeat(3800)))
+            .collect::<String>();
+        let ids = client
+            .send_formatted_chunks(42, None, &long_md, None, None)
+            .await
+            .expect("send_document");
+        assert_eq!(ids, vec![777]);
+        let captured = server.await.expect("server");
+        assert!(captured.starts_with("POST /bottest-token/sendDocument "));
+        assert!(captured.contains("filename=\"response.md\""));
+        assert!(captured.contains("Section 9:"));
     }
 }

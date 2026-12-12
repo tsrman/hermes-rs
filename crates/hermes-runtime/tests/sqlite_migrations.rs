@@ -310,8 +310,8 @@ fn rejects_unsupported_versions_zero_and_future_and_already_v33_fts3() {
         "{err}"
     );
 
-    // Version 0 and version 34 are unsupported.
-    for bad in [0i64, 34, 999] {
+    // Version 0 and version 36 are unsupported.
+    for bad in [0i64, 36, 999] {
         let conn = Connection::open(src_dir.path().join("state.db")).unwrap();
         conn.execute("UPDATE schema_version SET version = ?1", [bad])
             .unwrap();
@@ -324,6 +324,58 @@ fn rejects_unsupported_versions_zero_and_future_and_already_v33_fts3() {
         assert!(
             matches!(err, StorageError::UnsupportedSchema(v) if v == bad),
             "bad={bad}: {err}"
+        );
+    }
+}
+
+#[test]
+fn schema_v34_and_v35_databases_are_readable_and_writable_without_downgrade() {
+    use hermes_runtime::storage::recall::RecallStore;
+    use hermes_runtime::storage::SessionWriter;
+
+    for upstream_version in [34i64, 35i64] {
+        let dir = tempfile::tempdir().unwrap();
+        SessionWriter::ensure_initialized(dir.path()).unwrap();
+        let conn = Connection::open(dir.path().join("state.db")).unwrap();
+        conn.execute("UPDATE schema_version SET version = ?1", [upstream_version])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, source, started_at, message_count) VALUES ('s-up', 'cli', 100.0, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp, active) VALUES ('s-up', 'user', 'hello upstream', 100.0, 1)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Read-only store and recall store accept v34/v35.
+        let store = SessionStore::open_read_only(dir.path()).unwrap();
+        let transcript = store
+            .transcript("s-up", TranscriptOptions::default())
+            .unwrap();
+        assert_eq!(transcript.messages.len(), 1);
+        let _recall = RecallStore::open(dir.path()).unwrap();
+
+        // Writable store accepts v34/v35 (`prepare` + `undo_last_turn`) and preserves schema_version.
+        let _writer = SessionWriter::prepare(dir.path()).unwrap();
+        let removed = SessionWriter::undo_last_turn(dir.path(), "s-up").unwrap();
+        assert_eq!(removed, 1);
+
+        let conn = Connection::open(dir.path().join("state.db")).unwrap();
+        let stored_version: i64 = conn
+            .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored_version, upstream_version);
+
+        // `migrate_session_copy` treats an already-current v34/v35 + FTS3 DB as up to date.
+        let out_dir = tempfile::tempdir().unwrap();
+        let err = migrate_session_copy(dir.path(), &out_dir.path().join("out.db")).unwrap_err();
+        assert!(
+            matches!(err, StorageError::MigrationSourceVersion(v) if v == upstream_version),
+            "{err}"
         );
     }
 }

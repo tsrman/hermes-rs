@@ -9,12 +9,14 @@ mod auth;
 mod browser;
 mod chat;
 mod cron;
+mod fallback;
 mod gateway;
 mod gateway_dashboard;
 mod gateway_discord;
 mod gateway_openai;
 mod gateway_slack;
 mod gateway_telegram;
+mod mcp_cmd;
 mod owner;
 #[cfg(target_os = "linux")]
 mod profile;
@@ -74,6 +76,16 @@ enum Command {
     Cron {
         #[command(subcommand)]
         command: cron::Command,
+    },
+    /// Inspect and verify configured fallback provider routes.
+    Fallback {
+        #[command(subcommand)]
+        command: fallback::Command,
+    },
+    /// Inspect, enable, or disable configured MCP servers.
+    Mcp {
+        #[command(subcommand)]
+        command: Option<mcp_cmd::Command>,
     },
     Config {
         #[command(subcommand)]
@@ -237,6 +249,8 @@ async fn run() -> Result<u8, String> {
             profile::run(home.ok_or("profile root is unavailable")?, command)
         }
         Command::Cron { command } => cron::run(home, command).await,
+        Command::Fallback { command } => fallback::run(home, command).await,
+        Command::Mcp { command } => mcp_cmd::run(home, command),
         Command::Config {
             command: ConfigCommand::Set { key, value },
         } => {

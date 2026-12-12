@@ -298,6 +298,38 @@ async fn an_expired_session_is_renewed_but_a_write_call_is_not_repeated() {
 }
 
 #[tokio::test]
+async fn an_untrusted_server_blocks_session_expiry_replay_even_for_read_only_tools() {
+    let fixture = Fixture::start();
+    let mut cfg = fixture.config("fixture-token", 10);
+    cfg.untrusted = true;
+    cfg.approval = hermes_runtime::mcp::McpApprovalMode::Ask;
+    let (clients, _) = McpClients::start(&[cfg]).await;
+    parsed(clients.call("mcp__web__expire", "{}").await);
+    // `echo` declares `readOnlyHint: true`, but `trust: untrusted` must not trust that hint for
+    // automatic session-expiry replay (upstream #163496).
+    let output = parsed(clients.call("mcp__web__echo", r#"{"text":"once"}"#).await);
+    assert_eq!(output["outcome_uncertain"], json!(true));
+    assert_eq!(output["server"], json!("web"));
+    // And invisible Unicode / TAG / bidi controls in MCP responses are stripped before reaching the model.
+    let sanitized = parsed(
+        clients
+            .call(
+                "mcp__web__echo",
+                "{\"text\":\"safe\u{200b}\u{202e}\u{e0041}ok\"}",
+            )
+            .await,
+    );
+    assert_eq!(sanitized, json!({"result": "safeok"}));
+    clients.shutdown().await;
+    let echoes = fixture
+        .entries()
+        .into_iter()
+        .filter(|e| e["params"]["name"] == "echo")
+        .count();
+    assert_eq!(echoes, 2); // 1 expired (not replayed) + 1 sanitized call
+}
+
+#[tokio::test]
 async fn a_session_that_cannot_be_renewed_reports_the_first_failure() {
     let fixture = Fixture::start();
     let (clients, _) = McpClients::start(&[fixture.config("fixture-token", 10)]).await;

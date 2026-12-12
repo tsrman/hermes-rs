@@ -8,8 +8,9 @@ use serde_json::{json, Value};
 
 use crate::browser_cdp::BrowserSettings;
 use crate::compaction::{
-    build_verbatim_user_section, merge_summary_into_tail_row, messages_bytes,
-    plan_summary_placement, CompactedHistory, CompactionSettings, PersistedSummaryPlacement,
+    archive_compacted_tool_results, build_verbatim_user_section, merge_summary_into_tail_row,
+    messages_bytes, plan_summary_placement, CompactedHistory, CompactionSettings,
+    PersistedSummaryPlacement,
 };
 pub use crate::compaction::{
     CallerCompaction, CallerHistorySeed, CompactionBlockReason, CompactionGuard,
@@ -368,16 +369,27 @@ impl TurnHistory {
             }
             return CompactionOutcome::Skipped;
         };
-        let verbatim = build_verbatim_user_section(&self.messages[range], None);
+        let verbatim = build_verbatim_user_section(&self.messages[range.clone()], None);
+        let archived = archive_compacted_tool_results(profile, &self.messages[range]);
+        let extra = format!("{verbatim}{archived}");
         let old_history_bytes = messages_bytes(&self.messages);
-        let (compaction, new_history_bytes) = if verbatim.is_empty() {
+        let (compaction, new_history_bytes) = if extra.is_empty() {
             let bytes = messages_bytes(&base_compaction.replay(&self.messages));
             (base_compaction, bytes)
         } else {
-            let with_verbatim = base_compaction.clone().with_verbatim_section(&verbatim);
-            let bytes = messages_bytes(&with_verbatim.replay(&self.messages));
+            let with_extra = base_compaction.clone().with_verbatim_section(&extra);
+            let bytes = messages_bytes(&with_extra.replay(&self.messages));
             if bytes < old_history_bytes {
-                (with_verbatim, bytes)
+                (with_extra, bytes)
+            } else if !verbatim.is_empty() {
+                let with_verbatim = base_compaction.clone().with_verbatim_section(&verbatim);
+                let vbytes = messages_bytes(&with_verbatim.replay(&self.messages));
+                if vbytes < old_history_bytes {
+                    (with_verbatim, vbytes)
+                } else {
+                    let bytes = messages_bytes(&base_compaction.replay(&self.messages));
+                    (base_compaction, bytes)
+                }
             } else {
                 let bytes = messages_bytes(&base_compaction.replay(&self.messages));
                 (base_compaction, bytes)
@@ -998,7 +1010,10 @@ pub enum TurnEvent<'a> {
         name: &'a str,
         args_bytes: usize,
     },
-    Fallback(&'a str),
+    Fallback {
+        model: &'a str,
+        reason: &'a str,
+    },
     ToolStarted {
         name: &'a str,
         call_id: &'a str,
@@ -1364,6 +1379,7 @@ where
                             first_new_message,
                             squeezes > 0 || original.is_some(),
                             guard,
+                            options.profile,
                         ),
                     )
                     .await;
@@ -1474,6 +1490,7 @@ where
                                     first_new_message,
                                     squeezes > 0 || original.is_some(),
                                     guard,
+                                    options.profile,
                                 ),
                             )
                             .await;
@@ -1493,13 +1510,17 @@ where
                     let Some(next) = fallback_routes.next() else {
                         fail!(TurnError::Provider(error));
                     };
+                    let reason = error.short_reason();
                     route = next;
                     if options.system_prompt_override.is_none() {
                         system_prompt = route.system_prompt(saved_prompt);
                     }
                     messages[0] = json!({"role": "system", "content": wire_prompt(&system_prompt)});
                     sent[0] = messages[0].clone();
-                    on_event(TurnEvent::Fallback(&route.model));
+                    on_event(TurnEvent::Fallback {
+                        model: &route.model,
+                        reason: &reason,
+                    });
                 }
             }
         };
@@ -1831,12 +1852,18 @@ where
                 other => other,
             };
             // A tool may answer with ready-made text, such as the web tools' indented JSON.
+            // Strip invisible Unicode / bidi controls from every tool result before feeding it
+            // back to the model (upstream #151112).
             let (content, structured) = match output {
                 Value::String(text) => {
+                    let text = crate::unicode_sanitize::strip_invisible_unicode(&text).into_owned();
                     let parsed = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
                     (text, parsed)
                 }
-                other => (other.to_string(), other),
+                mut other => {
+                    crate::unicode_sanitize::strip_invisible_unicode_in_json(&mut other);
+                    (other.to_string(), other)
+                }
             };
             let succeeded = structured.get("error").is_none_or(Value::is_null)
                 && structured["success"].as_bool() != Some(false)
@@ -1993,6 +2020,7 @@ async fn squeeze_turn(
     query_index: usize,
     after_pass: bool,
     guard: &Mutex<CompactionGuard>,
+    profile: Option<&Path>,
 ) -> bool {
     // Before the turn's first step there is nothing of this turn to replace: the history belongs to the
     // preflight pass (and, after a refusal, to the retry that compresses the saved history).
@@ -2048,6 +2076,7 @@ async fn squeeze_turn(
         .contains(&query_index)
         .then(|| query_index - range.start);
     let verbatim = build_verbatim_user_section(&sent[range.clone()], exclude_active);
+    let archived = archive_compacted_tool_results(profile, &sent[range.clone()]);
     let active_request_suffix = if range.contains(&query_index) {
         // Keep the active turn's request unredacted here: when squeeze_turn compacts
         // query_index out of the tail, this suffix is the only copy of the current user
@@ -2077,12 +2106,13 @@ async fn squeeze_turn(
     let old_bytes = messages_bytes(sent);
     let mut full_text = base_compaction.summary.clone();
     full_text.push_str(&verbatim);
+    full_text.push_str(&archived);
     if let Some(suffix) = &active_request_suffix {
         full_text.push_str(suffix);
     }
     let mut candidate = build_candidate(&full_text);
     let mut new_bytes = messages_bytes(&candidate);
-    if new_bytes >= old_bytes && !verbatim.is_empty() {
+    if new_bytes >= old_bytes && (!verbatim.is_empty() || !archived.is_empty()) {
         let mut plain_text = base_compaction.summary;
         if let Some(suffix) = &active_request_suffix {
             plain_text.push_str(suffix);

@@ -28,6 +28,7 @@ pub(crate) use search::{search_schema, SEARCH_FILES};
 
 const READ_LIMIT: u64 = 10_000_000;
 const WRITE_LIMIT: usize = 1_048_576;
+const MAX_DIR_ENTRIES: usize = 500;
 pub(crate) const WRITE_FILE: &str = "write_file";
 pub(crate) const PATCH: &str = "patch";
 
@@ -126,6 +127,7 @@ enum ReadStage {
         raw_bytes: Vec<u8>,
         offset: u64,
         limit: u64,
+        tail: Option<u64>,
     },
     Utf8 {
         path: String,
@@ -133,6 +135,7 @@ enum ReadStage {
         raw_bytes: Vec<u8>,
         offset: u64,
         limit: u64,
+        tail: Option<u64>,
     },
 }
 
@@ -184,10 +187,13 @@ impl<'a> FileWorkspace<'a> {
                 raw_bytes,
                 offset,
                 limit,
+                tail,
             } => {
                 let extracted =
                     crate::doc_extract::extract_document_bytes(&raw_bytes, &resolved, &path);
-                self.finish_extracted_read(&path, &resolved, raw_bytes, offset, limit, extracted)
+                self.finish_extracted_read(
+                    &path, &resolved, raw_bytes, offset, limit, tail, extracted,
+                )
             }
             ReadStage::Utf8 {
                 path,
@@ -195,7 +201,8 @@ impl<'a> FileWorkspace<'a> {
                 raw_bytes,
                 offset,
                 limit,
-            } => self.finish_utf8_read(&path, &resolved, raw_bytes, offset, limit),
+                tail,
+            } => self.finish_utf8_read(&path, &resolved, raw_bytes, offset, limit, tail),
         }
     }
 
@@ -208,6 +215,7 @@ impl<'a> FileWorkspace<'a> {
                 raw_bytes,
                 offset,
                 limit,
+                tail,
             } => {
                 let path_owned = path.clone();
                 let resolved_owned = resolved.clone();
@@ -226,7 +234,9 @@ impl<'a> FileWorkspace<'a> {
                         Ok(Err(err)) => Err(format!("document extraction worker failed: {err}")),
                         Err(_) => Err("document extraction timed out".to_owned()),
                     };
-                self.finish_extracted_read(&path, &resolved, raw_bytes, offset, limit, extracted)
+                self.finish_extracted_read(
+                    &path, &resolved, raw_bytes, offset, limit, tail, extracted,
+                )
             }
             ReadStage::Utf8 {
                 path,
@@ -234,7 +244,8 @@ impl<'a> FileWorkspace<'a> {
                 raw_bytes,
                 offset,
                 limit,
-            } => self.finish_utf8_read(&path, &resolved, raw_bytes, offset, limit),
+                tail,
+            } => self.finish_utf8_read(&path, &resolved, raw_bytes, offset, limit, tail),
         }
     }
 
@@ -252,6 +263,16 @@ impl<'a> FileWorkspace<'a> {
             .filter(|value| *value > 0)
             .ok_or("Invalid limit")?
             .min(self.limits.max_lines as u64);
+        let tail = match args.get("tail") {
+            None | Some(Value::Null) => None,
+            Some(value) => Some(
+                value
+                    .as_u64()
+                    .filter(|v| *v > 0)
+                    .ok_or("Invalid tail")?
+                    .min(self.limits.max_lines as u64),
+            ),
+        };
         let (root, resolved) = match self.resolve_read(&path) {
             Ok(found) => found,
             Err(error) if error.contains("No such file") => {
@@ -269,6 +290,11 @@ impl<'a> FileWorkspace<'a> {
             }
             Err(error) => return Err(error),
         };
+        if resolved.is_dir() {
+            return Ok(ReadStage::Done(
+                self.list_directory(&path, &root, &resolved)?,
+            ));
+        }
         let file = match open_read(&root, &resolved) {
             Ok(file) => file,
             Err(_) if !resolved.exists() && resolved.symlink_metadata().is_err() => {
@@ -323,6 +349,7 @@ impl<'a> FileWorkspace<'a> {
                 raw_bytes,
                 offset,
                 limit,
+                tail,
             });
         }
         Ok(ReadStage::Utf8 {
@@ -331,9 +358,57 @@ impl<'a> FileWorkspace<'a> {
             raw_bytes,
             offset,
             limit,
+            tail,
         })
     }
 
+    fn list_directory(&self, path: &str, root: &Path, resolved: &Path) -> Result<Value, String> {
+        let read_dir = std::fs::read_dir(resolved).map_err(|error| error.to_string())?;
+        let mut entries = Vec::new();
+        for item in read_dir {
+            let Ok(entry) = item else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let candidate = entry.path();
+            let Ok(canonical) = candidate.canonical() else {
+                continue;
+            };
+            if self.check_path(root, &canonical).is_err() {
+                continue;
+            }
+            if canonical.is_dir() {
+                entries.push(format!("{name}/"));
+            } else {
+                entries.push(name);
+            }
+        }
+        entries.sort();
+        let total_entries = entries.len();
+        let truncated = total_entries > MAX_DIR_ENTRIES;
+        if truncated {
+            entries.truncate(MAX_DIR_ENTRIES);
+        }
+        let content = entries.join("\n");
+        let mut obj = serde_json::Map::new();
+        obj.insert("is_directory".into(), json!(true));
+        obj.insert("path".into(), json!(path));
+        obj.insert("entries".into(), json!(entries));
+        obj.insert("total_entries".into(), json!(total_entries));
+        obj.insert("truncated".into(), json!(truncated));
+        obj.insert("content".into(), json!(content));
+        if truncated {
+            obj.insert(
+                "hint".into(),
+                json!(format!(
+                    "Directory has {total_entries} entries; showing first {MAX_DIR_ENTRIES}. Use search_files for targeted filtering."
+                )),
+            );
+        }
+        Ok(Value::Object(obj))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn finish_extracted_read(
         &mut self,
         path: &str,
@@ -341,6 +416,7 @@ impl<'a> FileWorkspace<'a> {
         raw_bytes: Vec<u8>,
         offset: u64,
         limit: u64,
+        tail: Option<u64>,
         extracted: Result<String, String>,
     ) -> Result<Value, String> {
         match extracted {
@@ -354,6 +430,7 @@ impl<'a> FileWorkspace<'a> {
                         size: raw_bytes.len(),
                         offset,
                         limit,
+                        tail,
                         observe,
                         extracted_document: true,
                     },
@@ -365,7 +442,7 @@ impl<'a> FileWorkspace<'a> {
                     "Cannot read '{path}' ({ext}): document extraction failed — {err}. Use terminal utilities to inspect or convert the file."
                 ))
             }
-            Err(_) => self.finish_utf8_read(path, resolved, raw_bytes, offset, limit),
+            Err(_) => self.finish_utf8_read(path, resolved, raw_bytes, offset, limit, tail),
         }
     }
 
@@ -376,6 +453,7 @@ impl<'a> FileWorkspace<'a> {
         raw_bytes: Vec<u8>,
         offset: u64,
         limit: u64,
+        tail: Option<u64>,
     ) -> Result<Value, String> {
         let data = String::from_utf8(raw_bytes)
             .map_err(|_| "File must be UTF-8 text no larger than 10 MB".to_owned())?;
@@ -390,6 +468,7 @@ impl<'a> FileWorkspace<'a> {
                 size: data.len(),
                 offset,
                 limit,
+                tail,
                 observe: true,
                 extracted_document: false,
             },
@@ -407,29 +486,39 @@ impl<'a> FileWorkspace<'a> {
             size,
             offset,
             limit,
+            tail,
             observe,
             extracted_document,
         } = page;
-        // A leading BOM belongs to the first page only, and is not shown.
-        let shown_data = if offset == 1 {
-            data.strip_prefix('\u{feff}').unwrap_or(data)
-        } else {
-            data
-        };
-        let mut lines: Vec<&str> = shown_data.split('\n').collect();
-        if shown_data.ends_with('\n') || shown_data.is_empty() {
-            lines.pop();
-        }
-        let total = lines.len();
-        let start = usize::try_from(offset - 1).unwrap_or(usize::MAX).min(total);
-        let end_line = offset.saturating_add(limit) - 1;
-        let end = start.saturating_add(limit as usize).min(total);
         if data.is_empty() && !extracted_document {
             return Ok(
                 json!({"content": "", "total_lines": 0, "file_size": 0, "hint": "File is empty (0 bytes)."}),
             );
         }
-        if offset as usize > total && total > 0 {
+        let mut raw_lines: Vec<&str> = data.split('\n').collect();
+        if data.ends_with('\n') || data.is_empty() {
+            raw_lines.pop();
+        }
+        let total = raw_lines.len();
+        let (offset, limit, start, end, tail_active) = if let Some(tail_n) = tail {
+            let take = usize::try_from(tail_n).unwrap_or(usize::MAX).min(total);
+            let start = total.saturating_sub(take);
+            let eff_offset = (start as u64).saturating_add(1);
+            (eff_offset, tail_n, start, total, true)
+        } else {
+            let start = usize::try_from(offset - 1).unwrap_or(usize::MAX).min(total);
+            let end = start.saturating_add(limit as usize).min(total);
+            (offset, limit, start, end, false)
+        };
+        // A leading BOM belongs to the first line only, and is not shown when line 1 is displayed.
+        if start == 0 {
+            if let Some(first) = raw_lines.first_mut() {
+                *first = first.strip_prefix('\u{feff}').unwrap_or(first);
+            }
+        }
+        let lines = raw_lines;
+        let end_line = offset.saturating_add(limit) - 1;
+        if !tail_active && offset as usize > total && total > 0 {
             return Ok(
                 json!({"content": "", "total_lines": total, "file_size": size, "hint": format!(
                 "Note: offset {offset} is beyond the end of the file ({total} lines total). Retry with offset <= {total}.")}),
@@ -454,13 +543,24 @@ impl<'a> FileWorkspace<'a> {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let mut truncated = total as u64 > end_line;
-        let mut hint = truncated.then(|| {
-            format!(
+        let mut truncated = if tail_active {
+            start > 0
+        } else {
+            total as u64 > end_line
+        };
+        let mut hint = if tail_active && start > 0 {
+            Some(format!(
+                "Showing last {} of {total} lines (lines {offset}-{total}). Use offset=1 to read from the beginning.",
+                end.saturating_sub(start)
+            ))
+        } else if !tail_active && total as u64 > end_line {
+            Some(format!(
                 "Use offset={} to continue reading (showing {offset}-{end_line} of {total} lines)",
                 end_line + 1
-            )
-        });
+            ))
+        } else {
+            None
+        };
         let mut extra = serde_json::Map::new();
         // A read is capped at a character budget, trimmed to the last whole line.
         let max_chars = self.limits.file_read_max_chars;
@@ -918,6 +1018,7 @@ struct PageSlice {
     size: usize,
     offset: u64,
     limit: u64,
+    tail: Option<u64>,
     observe: bool,
     extracted_document: bool,
 }
@@ -2041,5 +2142,45 @@ mod limit_tests {
             assert!(!is_home_credential_file(&home.join(name), None));
         }
         assert!(!is_home_credential_file(&home.join("notes"), Some(home)));
+    }
+
+    #[test]
+    fn read_file_tail_returns_last_lines_with_real_line_numbers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file_path = dir.path().join("log.txt");
+        std::fs::write(&file_path, "one\ntwo\nthree\nfour\nfive\n").expect("write");
+        let mut ws = FileWorkspace::new(dir.path(), None);
+
+        let res = ws.read(&json!({"path": "log.txt", "tail": 2}).to_string());
+        assert_eq!(res["content"], "4|four\n5|five");
+        assert_eq!(res["total_lines"], 5);
+        assert_eq!(res["truncated"], true);
+        assert!(res["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("last 2 of 5")));
+
+        // tail larger than file returns entire file without truncation.
+        let full = ws.read(&json!({"path": "log.txt", "tail": 50}).to_string());
+        assert_eq!(full["content"], "1|one\n2|two\n3|three\n4|four\n5|five");
+        assert_eq!(full["truncated"], false);
+
+        // tail=0 is rejected.
+        let bad = ws.read(&json!({"path": "log.txt", "tail": 0}).to_string());
+        assert_eq!(bad["error"], "Invalid tail");
+    }
+
+    #[test]
+    fn read_file_lists_directory_and_excludes_protected_entries() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("README.md"), "hello").expect("write");
+        std::fs::create_dir(dir.path().join("src")).expect("mkdir src");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let mut ws = FileWorkspace::new(dir.path(), None);
+
+        let res = ws.read(&json!({"path": "."}).to_string());
+        assert_eq!(res["is_directory"], true);
+        assert_eq!(res["truncated"], false);
+        assert_eq!(res["entries"], json!(["README.md", "src/"]));
+        assert_eq!(res["content"], "README.md\nsrc/");
     }
 }

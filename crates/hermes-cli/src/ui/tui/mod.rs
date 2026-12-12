@@ -161,6 +161,11 @@ pub(super) enum ActiveModal {
         cursor: usize,
         scroll: usize,
     },
+    PromptRewind {
+        prompts: Vec<String>,
+        cursor: usize,
+        scroll: usize,
+    },
 }
 
 #[derive(Clone)]
@@ -262,6 +267,7 @@ pub(super) struct FeedSnapshot {
 
 pub(super) const COPY_STATUS_TTL: Duration = Duration::from_secs(4);
 pub(super) const DOUBLE_CLICK_WINDOW: Duration = Duration::from_millis(450);
+pub(super) const DOUBLE_ESC_WINDOW: Duration = Duration::from_millis(1500);
 
 pub struct TuiApp {
     pub(super) input: String,
@@ -291,6 +297,8 @@ pub struct TuiApp {
     pub(super) last_click: Option<(Instant, FeedPos, u8)>,
     /// Transient footer notification `(created_at, is_error, message)` for copy/mouse actions.
     pub(super) copy_status: Option<(Instant, bool, String)>,
+    /// Timestamp of the last `Esc` keypress when idle with an empty composer (for `Esc Esc` rewind).
+    pub(super) last_esc_at: Option<Instant>,
     /// Whether mouse capture is currently enabled (toggleable via `Alt+M` or `/mouse`).
     pub(super) mouse_capture: bool,
     pub(super) spinner_tick: usize,
@@ -328,6 +336,7 @@ impl TuiApp {
             selection: None,
             last_click: None,
             copy_status: None,
+            last_esc_at: None,
             mouse_capture: true,
             spinner_tick: 0,
             streaming_assistant: String::new(),
@@ -866,6 +875,17 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
                             break;
                         }
                         Some(TurnMsg::Approval { request, reply }) => {
+                            let detail = if matches!(request.action, ApprovalAction::Clarify) {
+                                "clarify"
+                            } else {
+                                "approval"
+                            };
+                            crate::ui::emit_terminal_status(
+                                state.request.terminal_osc().status,
+                                ActiveUi::Tui,
+                                crate::ui::TerminalStatus::Blocked,
+                                Some(detail),
+                            );
                             open_modal(&mut app, request, reply);
                             break;
                         }
@@ -1222,9 +1242,16 @@ pub(super) fn finish_turn(app: &mut TuiApp, state: &mut ReplState, result: Resul
             }
         }
     }
+    let osc = state.request.terminal_osc();
     if let Some(id) = app.turn_saved_session.take() {
+        crate::ui::emit_terminal_resume(osc.resume, ActiveUi::Tui, &id);
         state.session = Some(id);
     }
+    let osc_status = match state.unsaved.is_some() {
+        true => crate::ui::TerminalStatus::Error,
+        false => crate::ui::TerminalStatus::Done,
+    };
+    crate::ui::emit_terminal_status(osc.status, ActiveUi::Tui, osc_status, None);
     app.turn_query = None;
 }
 
@@ -1237,6 +1264,12 @@ fn start_turn(
     turn_rx: &mut Option<mpsc::UnboundedReceiver<TurnMsg>>,
 ) {
     state.feed_entries.push(FeedEntry::User(query.clone()));
+    crate::ui::emit_terminal_status(
+        state.request.terminal_osc().status,
+        ActiveUi::Tui,
+        crate::ui::TerminalStatus::Working,
+        None,
+    );
     app.scroll_from_bottom = 0;
     app.streaming_assistant.clear();
     app.streaming_reasoning_lines.clear();
@@ -1716,7 +1749,24 @@ async fn handle_key_event(
     }
 
     // Composer editing & submission
+    if key.code != KeyCode::Esc {
+        app.last_esc_at = None;
+    }
     match (key.code, key.modifiers) {
+        (KeyCode::Esc, _) if app.input.is_empty() => {
+            let now = Instant::now();
+            if app
+                .last_esc_at
+                .is_some_and(|prev| now.duration_since(prev) <= DOUBLE_ESC_WINDOW)
+            {
+                app.last_esc_at = None;
+                open_prompt_rewind(app, state);
+            } else {
+                app.last_esc_at = Some(now);
+                app.set_copy_status(false, "Press Esc again to recall a previous prompt");
+            }
+            return None;
+        }
         _ if ctrl_letter == Some('p') && app.input.is_empty() => {
             app.input = "/".into();
             app.cursor = 1;
@@ -2039,10 +2089,86 @@ fn handle_modal_key(app: &mut TuiApp, state: &mut ReplState, home: Option<&Path>
                 app.modal = Some(modal);
             }
         },
+        ActiveModal::PromptRewind {
+            prompts,
+            cursor,
+            scroll,
+        } => match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Up | KeyCode::Char('k') => {
+                *cursor = cursor.saturating_sub(1);
+                if *cursor < *scroll {
+                    *scroll = *cursor;
+                }
+                app.modal = Some(modal);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if *cursor + 1 < prompts.len() {
+                    *cursor += 1;
+                }
+                app.modal = Some(modal);
+            }
+            KeyCode::Home => {
+                *cursor = 0;
+                *scroll = 0;
+                app.modal = Some(modal);
+            }
+            KeyCode::End => {
+                *cursor = prompts.len().saturating_sub(1);
+                app.modal = Some(modal);
+            }
+            KeyCode::Enter => {
+                if let Some(chosen) = prompts.get(*cursor) {
+                    app.input = chosen.clone();
+                    app.cursor = app.input.len();
+                    app.clear_input_selection();
+                    app.history_pos = None;
+                    app.palette_index = 0;
+                    app.set_copy_status(
+                        false,
+                        "Loaded previous prompt into composer (edit and press Enter)",
+                    );
+                }
+            }
+            _ => {
+                app.modal = Some(modal);
+            }
+        },
     }
 }
 
-pub(super) fn open_session_picker(app: &mut TuiApp, state: &mut ReplState, home: Option<&Path>) {
+pub(super) fn open_prompt_rewind(app: &mut TuiApp, state: &mut ReplState) {
+    let mut prompts: Vec<String> = state
+        .feed_entries
+        .iter()
+        .rev()
+        .filter_map(|e| match e {
+            FeedEntry::User(text) if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        })
+        .collect();
+    if prompts.is_empty() {
+        prompts = state
+            .prompt_history
+            .iter()
+            .rev()
+            .filter(|p| !p.trim().is_empty() && !p.starts_with('/'))
+            .take(30)
+            .cloned()
+            .collect();
+    }
+    if prompts.is_empty() {
+        app.set_copy_status(true, "No previous prompts to recall yet.");
+        return;
+    }
+    app.modal = Some(ActiveModal::PromptRewind {
+        prompts,
+        cursor: 0,
+        scroll: 0,
+    });
+}
+
+fn open_session_picker(app: &mut TuiApp, state: &mut ReplState, home: Option<&Path>) {
     let Some(home) = home else {
         TuiApp::push_notice(
             state,
@@ -2321,6 +2447,88 @@ async fn handle_slash_command(
         }
         "browser" => {
             return Some(TuiAction::Browser(argument.to_owned()));
+        }
+        "mcp" => {
+            let sub = argument.to_ascii_lowercase();
+            if matches!(sub.as_str(), "reload" | "reconnect") {
+                let (is_err, msg) = crate::mcp_cmd::reload_mcp(home, state).await;
+                TuiApp::push_notice(
+                    state,
+                    if is_err {
+                        NoticeKind::Error
+                    } else {
+                        NoticeKind::Info
+                    },
+                    msg,
+                );
+            } else {
+                TuiApp::push_notice(
+                    state,
+                    NoticeKind::Info,
+                    crate::mcp_cmd::format_mcp_status(home, state.request.mcp_servers()),
+                );
+            }
+        }
+        "reload" => match argument.to_ascii_lowercase().as_str() {
+            "" | "all" => {
+                let (is_err, mcp_msg) = crate::mcp_cmd::reload_mcp(home, state).await;
+                let skills_msg = crate::mcp_cmd::reload_skills(home);
+                TuiApp::push_notice(
+                    state,
+                    if is_err {
+                        NoticeKind::Error
+                    } else {
+                        NoticeKind::Info
+                    },
+                    format!("{mcp_msg}\n{skills_msg}"),
+                );
+            }
+            "mcp" => {
+                let (is_err, msg) = crate::mcp_cmd::reload_mcp(home, state).await;
+                TuiApp::push_notice(
+                    state,
+                    if is_err {
+                        NoticeKind::Error
+                    } else {
+                        NoticeKind::Info
+                    },
+                    msg,
+                );
+            }
+            "skills" | "skill" => {
+                TuiApp::push_notice(state, NoticeKind::Info, crate::mcp_cmd::reload_skills(home));
+            }
+            other => {
+                TuiApp::push_notice(
+                    state,
+                    NoticeKind::Warn,
+                    format!(
+                        "Unknown reload target '{other}'. Use `/reload mcp`, `/reload skills`, or `/reload all`."
+                    ),
+                );
+            }
+        },
+        "reload-mcp" => {
+            let (is_err, msg) = crate::mcp_cmd::reload_mcp(home, state).await;
+            TuiApp::push_notice(
+                state,
+                if is_err {
+                    NoticeKind::Error
+                } else {
+                    NoticeKind::Info
+                },
+                format!("(Tip: `/reload-mcp` is now `/reload mcp`)\n{msg}"),
+            );
+        }
+        "reload-skills" => {
+            TuiApp::push_notice(
+                state,
+                NoticeKind::Info,
+                format!(
+                    "(Tip: `/reload-skills` is now `/reload skills`)\n{}",
+                    crate::mcp_cmd::reload_skills(home)
+                ),
+            );
         }
         "retry" => match state.unsaved.take() {
             Some(previous) => return Some(TuiAction::Turn(previous)),

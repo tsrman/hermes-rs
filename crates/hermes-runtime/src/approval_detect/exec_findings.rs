@@ -259,11 +259,18 @@ pub fn interpreter_exec_flag(family: &str, args: &[String]) -> Option<String> {
 }
 
 /// Whether bash `-c` occurs and the command string it owns.
+/// In POSIX `sh`/`bash`, `-c` is a boolean flag: subsequent options (`sh -c -x 'reboot'`,
+/// `bash -c -o nounset 'reboot'`, `sh -c -- 'reboot'`) still precede the command operand.
 pub fn bash_exec_payload(args: &[String]) -> (bool, Option<String>) {
     let mut index = 0;
+    let mut saw_c = false;
     while index < args.len() {
         let token = &args[index];
-        if token == "--" || !(token.starts_with('-') || token.starts_with('+')) {
+        if token == "--" {
+            index += 1;
+            break;
+        }
+        if token == "-" || token == "+" || !(token.starts_with('-') || token.starts_with('+')) {
             break;
         }
         if BASH_OPTIONS_WITH_ARG.contains(&token.as_str()) {
@@ -278,11 +285,15 @@ pub fn bash_exec_payload(args: &[String]) -> (bool, Option<String>) {
         }
         let consumed = usize::from(chars.contains(&'O') || chars.contains(&'o'));
         if chars.contains(&'c') {
-            return (true, args.get(index + 1 + consumed).cloned());
+            saw_c = true;
         }
         index += 1 + consumed;
     }
-    (false, None)
+    if saw_c {
+        (true, args.get(index).cloned())
+    } else {
+        (false, None)
+    }
 }
 
 /// `(option, program)` for a read-only tool's program-running flag.

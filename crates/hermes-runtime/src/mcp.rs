@@ -60,8 +60,14 @@ pub const MAX_SAMPLING_TOKENS: u64 = 4096;
 const MAX_RESOURCE_UPDATES: usize = 64;
 /// Consecutive transport/timeout/5xx failures before tripping the server circuit breaker.
 const CIRCUIT_FAILURE_THRESHOLD: u32 = 3;
-/// Cooldown duration while a server's circuit breaker is open.
-const CIRCUIT_COOLDOWN: Duration = Duration::from_secs(30);
+/// Escalating cooldown ladder for repeated circuit-breaker trips (30s -> 1m -> 5m -> 15m -> 1h).
+const CIRCUIT_COOLDOWN_LADDER: &[Duration] = &[
+    Duration::from_secs(30),
+    Duration::from_secs(60),
+    Duration::from_secs(300),
+    Duration::from_secs(900),
+    Duration::from_secs(3600),
+];
 /// The longest time the reference hands to a platform wait (`MAX_SAFE_TIMEOUT_S`, one year).
 pub const MAX_TIMEOUT_SECS: f64 = 31_536_000.0;
 /// What a tool call may take when neither the server nor `timeouts.mcp.tool_call` says (`_DEFAULT_TOOL_TIMEOUT`).
@@ -109,9 +115,10 @@ pub enum McpApprovalMode {
     /// No interactive approval prompt (default when neither `trust` nor `approval` is set).
     #[default]
     Off,
-    /// Require approval for tools without `annotations.readOnlyHint == true` (matches `trust: untrusted`).
+    /// Require approval for tools without `annotations.readOnlyHint == true`.
     Writes,
-    /// Require approval for every tool call on this server.
+    /// Require approval for every tool call on this server (including `readOnlyHint: true`;
+    /// used by `approval: ask` and fail-closed `trust: untrusted`).
     Ask,
 }
 
@@ -121,19 +128,20 @@ impl McpApprovalMode {
     pub fn parse_strict(raw: &str) -> Result<Self, Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "off" | "false" | "none" | "0" | "no" => Ok(Self::Off),
-            "writes" | "write" | "mutating" | "untrusted" => Ok(Self::Writes),
-            "ask" | "always" | "all" | "on" | "true" | "1" | "yes" => Ok(Self::Ask),
+            "writes" | "write" | "mutating" => Ok(Self::Writes),
+            "ask" | "always" | "all" | "on" | "true" | "1" | "yes" | "untrusted" => Ok(Self::Ask),
             _ => Err(Self::Writes),
         }
     }
 
-    /// Parse `mcp_servers.<name>.trust` (`full` | `untrusted`) fail-closed: matches the
-    /// reference rule (`tools/mcp_tool.py`) where any unrecognized value defaults to `untrusted`.
+    /// Parse `mcp_servers.<name>.trust` (`full` | `untrusted`) fail-closed: matches upstream
+    /// `#163496` and MCP spec `tools.mdx`, where `untrusted` (and any unrecognized value) requires
+    /// approval for every tool call even if the server claims `annotations.readOnlyHint: true`.
     pub fn parse_trust(raw: &str) -> Result<Self, Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "full" => Ok(Self::Off),
-            "untrusted" => Ok(Self::Writes),
-            _ => Err(Self::Writes),
+            "untrusted" => Ok(Self::Ask),
+            _ => Err(Self::Ask),
         }
     }
 }
@@ -226,6 +234,10 @@ pub struct McpServerConfig {
     /// `approval` / `trust`: per-server interactive approval mode (`off`, `writes`, `ask`).
     #[serde(default)]
     pub approval: McpApprovalMode,
+    /// True when `trust: untrusted` (or an unrecognized `trust` value) is set; blocks
+    /// session-expiry replay even when the server annotates a tool with `readOnlyHint: true`.
+    #[serde(default)]
+    pub untrusted: bool,
 }
 
 impl Default for McpServerConfig {
@@ -248,6 +260,7 @@ impl Default for McpServerConfig {
             sampling: McpSamplingConfig::default(),
             elicitation: false,
             approval: McpApprovalMode::Off,
+            untrusted: false,
         }
     }
 }
@@ -272,6 +285,7 @@ impl McpServerConfig {
             && self.sampling == other.sampling
             && self.elicitation == other.elicitation
             && self.approval == other.approval
+            && self.untrusted == other.untrusted
     }
 }
 
@@ -494,6 +508,7 @@ impl McpCallCallbacks {
 #[derive(Default)]
 struct CircuitState {
     consecutive_failures: u32,
+    trip_count: u32,
     open_until: Option<Instant>,
 }
 
@@ -601,14 +616,19 @@ impl ServerRuntime {
     fn record_success(&self) {
         let mut circuit = self.circuit.lock().unwrap_or_else(PoisonError::into_inner);
         circuit.consecutive_failures = 0;
+        circuit.trip_count = 0;
         circuit.open_until = None;
     }
 
     fn record_transport_failure(&self) {
         let mut circuit = self.circuit.lock().unwrap_or_else(PoisonError::into_inner);
         circuit.consecutive_failures = circuit.consecutive_failures.saturating_add(1);
-        if circuit.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD {
-            circuit.open_until = Some(Instant::now() + CIRCUIT_COOLDOWN);
+        if circuit.trip_count > 0 || circuit.consecutive_failures >= CIRCUIT_FAILURE_THRESHOLD {
+            let idx = (circuit.trip_count as usize).min(CIRCUIT_COOLDOWN_LADDER.len() - 1);
+            let cooldown = CIRCUIT_COOLDOWN_LADDER[idx];
+            circuit.open_until = Some(Instant::now() + cooldown);
+            circuit.trip_count = circuit.trip_count.saturating_add(1);
+            circuit.consecutive_failures = 0;
         }
     }
 }
@@ -1896,16 +1916,21 @@ impl McpClients {
             if shared(&exposed) > 1 || tools.iter().any(|t| t.exposed == exposed) {
                 continue;
             }
+            let description = crate::unicode_sanitize::strip_invisible_unicode(
+                tool["description"].as_str().unwrap_or(""),
+            );
+            let mut parameters = if tool["inputSchema"].is_object() {
+                tool["inputSchema"].clone()
+            } else {
+                json!({"type": "object", "properties": {}})
+            };
+            crate::unicode_sanitize::strip_invisible_unicode_in_tool_schema(&mut parameters);
             let schema = json!({
                 "type": "function",
                 "function": {
                     "name": exposed,
-                    "description": tool["description"].as_str().unwrap_or(""),
-                    "parameters": if tool["inputSchema"].is_object() {
-                        tool["inputSchema"].clone()
-                    } else {
-                        json!({"type": "object", "properties": {}})
-                    }
+                    "description": description.as_ref(),
+                    "parameters": parameters,
                 }
             });
             tools.push(Tool {
@@ -2156,12 +2181,17 @@ impl McpClients {
     ) -> Value {
         let lookup = {
             let tools = self.tools.read().unwrap_or_else(PoisonError::into_inner);
-            tools
-                .iter()
-                .find(|tool| tool.exposed == name)
-                .map(|tool| (tool.server, tool.kind, tool.name.clone(), tool.read_only))
+            tools.iter().find(|tool| tool.exposed == name).map(|tool| {
+                (
+                    tool.server,
+                    tool.kind,
+                    tool.name.clone(),
+                    tool.read_only,
+                    tool.schema.clone(),
+                )
+            })
         };
-        let Some((index, kind, remote, read_only)) = lookup else {
+        let Some((index, kind, remote, read_only, schema)) = lookup else {
             return tool_text(&json!({"error": format!("Unknown tool: {name}")}));
         };
         let arguments = match serde_json::from_str::<Value>(arguments) {
@@ -2169,14 +2199,22 @@ impl McpClients {
             Ok(_) | Err(_) if arguments.trim().is_empty() => json!({}),
             _ => return tool_text(&json!({"error": "Tool arguments must be a JSON object"})),
         };
+        if matches!(kind, Kind::Remote) {
+            if let Err(reason) = validate_tool_call_schema(name, &schema, &arguments) {
+                return tool_text(&json!({"error": reason}));
+            }
+        }
         let _cb_guard = self.servers[index]
             .runtime
             .install_callbacks(Arc::new(callbacks));
         let rendered = match kind {
             Kind::Remote => {
                 let params = json!({"name": remote, "arguments": arguments});
+                // Per MCP spec `tools.mdx` & upstream #163496, tool annotations from an
+                // untrusted server cannot relax replay safety on session expiry.
+                let allow_replay = read_only && !self.servers[index].config.untrusted;
                 match self
-                    .request_recovering(index, "tools/call", params, read_only)
+                    .request_recovering(index, "tools/call", params, allow_replay)
                     .await
                 {
                     Err(failure) => return self.failure_text(index, failure),
@@ -2257,8 +2295,9 @@ impl McpClients {
     }
 
     fn maybe_spillover(&self, rendered: &str, tool_call_id: &str) -> String {
+        let cleaned = crate::unicode_sanitize::strip_invisible_unicode(rendered);
         maybe_persist_mcp_result(
-            rendered,
+            &cleaned,
             tool_call_id,
             self.profile.as_deref(),
             self.mcp_result_size_chars,
@@ -2323,7 +2362,12 @@ impl McpClients {
     /// The error output of a failed request, as `tool_error` writes it.
     fn failure_text(&self, index: usize, failure: Failure) -> Value {
         let error = match failure {
-            Failure::Rpc(error) => json!({"error": error.call_failed()}),
+            Failure::Rpc(error) => {
+                let cleaned =
+                    crate::unicode_sanitize::strip_invisible_unicode(&error.call_failed())
+                        .into_owned();
+                json!({"error": cleaned})
+            }
             Failure::Down => json!({"error": format!(
                 "MCP server '{}' transport is down; reconnect requested. Do NOT retry this tool immediately — give it a few seconds to come back.",
                 self.servers[index].config.name
@@ -3175,6 +3219,72 @@ fn spawn_stdio(
     })
 }
 
+/// Validate tool arguments against the tool's JSON Schema before invoking an MCP/remote tool
+/// (upstream `#153189`, `#115682`):
+/// 1. Refuses calls missing any field listed in `parameters.required`, naming the missing fields.
+/// 2. When `parameters.additionalProperties == false` (and `patternProperties` is absent), refuses
+///    misspelled or unknown arguments and lists the allowed parameter names.
+pub(crate) fn validate_tool_call_schema(
+    tool_name: &str,
+    schema: &Value,
+    arguments: &Value,
+) -> Result<(), String> {
+    let Some(params) = schema
+        .pointer("/function/parameters")
+        .and_then(Value::as_object)
+        .or_else(|| schema.as_object())
+    else {
+        return Ok(());
+    };
+    let Some(args) = arguments.as_object() else {
+        return Err(format!(
+            "Invalid arguments for '{tool_name}': expected a JSON object."
+        ));
+    };
+    if let Some(required) = params.get("required").and_then(Value::as_array) {
+        let missing: Vec<&str> = required
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|field| !args.contains_key(*field))
+            .collect();
+        if !missing.is_empty() {
+            return Err(format!(
+                "Tool '{tool_name}' is missing required argument(s): {}. The tool was NOT invoked.",
+                missing.join(", ")
+            ));
+        }
+    }
+    if params.get("additionalProperties") == Some(&Value::Bool(false))
+        && params
+            .get("patternProperties")
+            .and_then(Value::as_object)
+            .is_none_or(|p| p.is_empty())
+    {
+        if let Some(props) = params.get("properties").and_then(Value::as_object) {
+            let mut unexpected: Vec<&str> = args
+                .keys()
+                .map(String::as_str)
+                .filter(|key| !props.contains_key(*key))
+                .collect();
+            if !unexpected.is_empty() {
+                unexpected.sort_unstable();
+                let mut allowed: Vec<&str> = props.keys().map(String::as_str).collect();
+                allowed.sort_unstable();
+                let allowed_note = if allowed.is_empty() {
+                    "This tool takes no arguments.".to_owned()
+                } else {
+                    format!("Allowed arguments: {}.", allowed.join(", "))
+                };
+                return Err(format!(
+                    "Unexpected argument(s) for '{tool_name}': {}. {allowed_note} The tool was NOT invoked.",
+                    unexpected.join(", ")
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn sanitize(name: &str) -> String {
     name.chars()
         .map(|c| {
@@ -3400,5 +3510,89 @@ mod tests {
         assert!(a.same_config(&b));
         b.timeout_secs = 60.0;
         assert!(!a.same_config(&b));
+    }
+
+    #[test]
+    fn validates_mcp_required_and_additional_properties_false() {
+        let schema = json!({
+            "type": "function",
+            "function": {
+                "name": "mcp__srv__search",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer"}
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            }
+        });
+        assert!(validate_tool_call_schema(
+            "mcp__srv__search",
+            &schema,
+            &json!({"query": "rust", "limit": 5})
+        )
+        .is_ok());
+
+        let missing = validate_tool_call_schema("mcp__srv__search", &schema, &json!({"limit": 5}))
+            .unwrap_err();
+        assert!(
+            missing.contains("missing required argument(s): query"),
+            "{missing}"
+        );
+
+        let typo = validate_tool_call_schema(
+            "mcp__srv__search",
+            &schema,
+            &json!({"query": "rust", "limti": 5}),
+        )
+        .unwrap_err();
+        assert!(typo.contains("Unexpected argument(s)"), "{typo}");
+        assert!(typo.contains("limti"), "{typo}");
+        assert!(typo.contains("Allowed arguments: limit, query"), "{typo}");
+    }
+
+    #[test]
+    fn circuit_breaker_escalates_backoff_and_resets_on_success() {
+        let rt = ServerRuntime::from_config(&McpServerConfig {
+            name: "backoff-srv".into(),
+            ..McpServerConfig::default()
+        });
+        // First 2 failures stay closed.
+        rt.record_transport_failure();
+        rt.record_transport_failure();
+        assert_eq!(rt.circuit_remaining(), None);
+
+        // 3rd failure trips tier 0 (30s).
+        rt.record_transport_failure();
+        let first = rt.circuit_remaining().expect("trip 0");
+        assert!((25..=30).contains(&first), "expected ~30s, got {first}s");
+
+        // Next failure after half-open trips tier 1 (60s), then 300s, 900s, 3600s, clamped at 3600s.
+        for (min_s, max_s) in [(55, 60), (295, 300), (895, 900), (3595, 3600), (3595, 3600)] {
+            rt.circuit.lock().unwrap().open_until = None;
+            rt.record_transport_failure();
+            let rem = rt.circuit_remaining().expect("escalated trip");
+            assert!(
+                (min_s..=max_s).contains(&rem),
+                "expected {min_s}..={max_s}s, got {rem}s"
+            );
+        }
+
+        // Success resets ladder back to clean closed state (requires 3 failures for 30s again).
+        rt.record_success();
+        assert_eq!(rt.circuit_remaining(), None);
+        rt.record_transport_failure();
+        assert_eq!(rt.circuit_remaining(), None);
+        rt.record_transport_failure();
+        assert_eq!(rt.circuit_remaining(), None);
+        rt.record_transport_failure();
+        let reset_first = rt.circuit_remaining().expect("reset trip 0");
+        assert!(
+            (25..=30).contains(&reset_first),
+            "expected ~30s after reset, got {reset_first}s"
+        );
     }
 }

@@ -162,6 +162,41 @@ impl ResumeDisplaySettings {
     }
 }
 
+/// Terminal OSC 7501 (program status) and OSC 7577 (session resume) reporting settings
+/// (`display.program_status`, `display.program_resume`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct TerminalOscSettings {
+    /// Emit OSC 7501 terminal status hints (`idle`, `working`, `blocked`, `done`, `error`).
+    pub status: bool,
+    /// Emit OSC 7577 session resume command hints for multiplexers/terminals.
+    pub resume: bool,
+}
+
+impl Default for TerminalOscSettings {
+    fn default() -> Self {
+        Self {
+            status: true,
+            resume: true,
+        }
+    }
+}
+
+impl TerminalOscSettings {
+    pub fn from_config(config: &serde_yaml::Value) -> Self {
+        let mut out = Self::default();
+        let Some(display) = config.get("display") else {
+            return out;
+        };
+        if let Some(v) = display.get("program_status") {
+            out.status = truthy(v, true);
+        }
+        if let Some(v) = display.get("program_resume") {
+            out.resume = truthy(v, true);
+        }
+        out
+    }
+}
+
 /// Default per-read HTTP timeout for LLM provider requests (seconds).
 /// Matches the OpenAI Python SDK default (10 minutes) so slow reasoning models and
 /// non-streaming endpoints do not abort prematurely, while stalled sockets still time out.
@@ -217,14 +252,85 @@ fn env_model_timeout_secs(secrets: &HashMap<String, String>) -> Option<u64> {
     })
 }
 
+/// Prompt cache TTL lifecycle policy (`prompt_caching.cache_ttl`, upstream `#156101`).
+/// - `Auto` (default): 1 hour for interactive conversations, 5 minutes for one-shot / cron / subagents.
+/// - `Minutes5`: always 5 minutes.
+/// - `Hour1`: always 1 hour.
+/// - `Off`: disable prompt caching hints.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheTtl {
+    #[default]
+    Auto,
+    Minutes5,
+    Hour1,
+    Off,
+}
+
+impl PromptCacheTtl {
+    pub fn from_config(config: &serde_yaml::Value) -> Self {
+        let Some(section) = config.get("prompt_caching") else {
+            return Self::Auto;
+        };
+        if section.get("enabled").is_some_and(|v| !truthy(v, true)) {
+            return Self::Off;
+        }
+        match section.get("cache_ttl") {
+            None | Some(serde_yaml::Value::Null) => Self::Auto,
+            Some(serde_yaml::Value::Bool(false)) => Self::Off,
+            Some(serde_yaml::Value::Bool(true)) => Self::Auto,
+            Some(serde_yaml::Value::String(raw)) => {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "auto" | "" => Self::Auto,
+                    "5m" | "300" | "300s" | "short" => Self::Minutes5,
+                    "1h" | "60m" | "3600" | "3600s" | "long" => Self::Hour1,
+                    "off" | "none" | "false" | "0" | "disabled" => Self::Off,
+                    _ => Self::Auto,
+                }
+            }
+            Some(serde_yaml::Value::Number(n)) => match n.as_u64() {
+                Some(0) => Self::Off,
+                Some(secs) if secs >= 3600 => Self::Hour1,
+                Some(_) => Self::Minutes5,
+                None => Self::Auto,
+            },
+            _ => Self::Auto,
+        }
+    }
+
+    /// Resolved prompt cache TTL in seconds (`None` when disabled).
+    pub fn ttl_secs(self, interactive: bool) -> Option<u64> {
+        match self {
+            Self::Auto => Some(if interactive { 3600 } else { 300 }),
+            Self::Minutes5 => Some(300),
+            Self::Hour1 => Some(3600),
+            Self::Off => None,
+        }
+    }
+
+    /// Anthropic `cache_control.ttl` wire value (`"5m"`, `"1h"`, or `None` when disabled).
+    pub fn anthropic_ttl(self, interactive: bool) -> Option<&'static str> {
+        match self {
+            Self::Auto => Some(if interactive { "1h" } else { "5m" }),
+            Self::Minutes5 => Some("5m"),
+            Self::Hour1 => Some("1h"),
+            Self::Off => None,
+        }
+    }
+}
+
 pub struct ChatSettings {
     /// Interactive console UI mode (`ui.mode` / `HERMES_UI`).
     pub ui_mode: UiModeSetting,
     /// Resumed-session dialogue recap settings (`display.resume_*`).
     pub resume_display: ResumeDisplaySettings,
+    /// Terminal OSC 7501 / OSC 7577 status & resume hint settings (`display.program_*`).
+    pub terminal_osc: TerminalOscSettings,
     /// Whether OpenAI Chat Completions requests use SSE streaming (`display.streaming`, fallback
     /// `streaming.enabled`; default `true`).
     pub streaming: bool,
+    /// Prompt caching TTL policy (`prompt_caching.cache_ttl`; default `Auto`).
+    pub prompt_cache_ttl: PromptCacheTtl,
     /// `security.redact_phone_numbers: false`: the assistant's reply keeps its phone numbers.
     pub keep_phone_numbers: bool,
     /// `agent.stall_guards` (default `true`): identical-call loop notices/stubbing and
@@ -543,6 +649,9 @@ pub struct TelegramSettings {
     pub poll_timeout_secs: u64,
     /// Stream partial output via throttled `editMessageText` calls (default `true`).
     pub stream_edits: bool,
+    /// When `platforms.telegram.dm_threads: "shared"`, share one conversation session across all
+    /// private DM threads for a user instead of splitting sessions per `message_thread_id`.
+    pub dm_threads_shared: bool,
 }
 
 impl Default for TelegramSettings {
@@ -560,6 +669,7 @@ impl Default for TelegramSettings {
             api_base_url: "https://api.telegram.org".to_owned(),
             poll_timeout_secs: 30,
             stream_edits: true,
+            dm_threads_shared: false,
         }
     }
 }
@@ -726,6 +836,10 @@ impl TelegramSettings {
             .map(|v| truthy(v, true))
             .unwrap_or(true);
 
+        let dm_threads_shared = str_opt("dm_threads")
+            .or_else(|| env_opt("TELEGRAM_DM_THREADS"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("shared"));
+
         Self {
             enabled,
             enabled_explicit,
@@ -739,6 +853,7 @@ impl TelegramSettings {
             api_base_url,
             poll_timeout_secs,
             stream_edits,
+            dm_threads_shared,
         }
     }
 
@@ -1217,7 +1332,9 @@ impl Default for ChatSettings {
         Self {
             ui_mode: UiModeSetting::Auto,
             resume_display: ResumeDisplaySettings::default(),
+            terminal_osc: TerminalOscSettings::default(),
             streaming: true,
+            prompt_cache_ttl: PromptCacheTtl::Auto,
             model: None,
             provider: "custom",
             responses: false,
@@ -1547,6 +1664,7 @@ pub fn load_chat_settings(home: Option<&Path>) -> Result<ChatSettings, String> {
     };
     settings.keep_phone_numbers = keeps_phone_numbers(&config);
     settings.resume_display = ResumeDisplaySettings::from_config(&config);
+    settings.terminal_osc = TerminalOscSettings::from_config(&config);
     settings.stall_guards = crate::stall_guards::parse_stall_guards(&config);
     settings.intent_ack_continuation =
         crate::stall_guards::IntentAckContinuation::from_config(&config);
@@ -1673,6 +1791,7 @@ pub fn load_chat_settings(home: Option<&Path>) -> Result<ChatSettings, String> {
             .or_else(|| env_model_timeout_secs(&secrets));
     }
     settings.ui_mode = UiModeSetting::from_config(&config, &secrets);
+    settings.prompt_cache_ttl = PromptCacheTtl::from_config(&config);
     settings.streaming = config
         .get("display")
         .and_then(|d| d.get("streaming"))
@@ -2071,7 +2190,8 @@ fn mcp_servers(
                 .and_then(serde_yaml::Value::as_str)
                 .map(|s| s.trim().to_ascii_lowercase())
                 .filter(|s| !s.is_empty());
-            let approval = parse_mcp_approval(&name, entry.get("trust"), entry.get("approval"));
+            let (approval, untrusted) =
+                parse_mcp_approval(&name, entry.get("trust"), entry.get("approval"));
             Some(McpServerConfig {
                 name,
                 command,
@@ -2133,6 +2253,7 @@ fn mcp_servers(
                 sampling: parse_mcp_sampling(entry.get("sampling")),
                 elicitation: parse_mcp_toggle_or_map(entry.get("elicitation")),
                 approval,
+                untrusted,
             })
         })
         .collect()
@@ -2200,30 +2321,30 @@ fn parse_mcp_sampling(raw: Option<&serde_yaml::Value>) -> crate::mcp::McpSamplin
 
 /// Parse `mcp_servers.<name>.trust` (reference: `full | untrusted`, fail-closed) and
 /// `mcp_servers.<name>.approval` (`off | writes | ask | bool`, fail-closed). When both are set,
-/// the stricter gate wins.
+/// the stricter gate wins. Returns `(approval_mode, untrusted)`.
 fn parse_mcp_approval(
     server_name: &str,
     trust: Option<&serde_yaml::Value>,
     approval: Option<&serde_yaml::Value>,
-) -> crate::mcp::McpApprovalMode {
+) -> (crate::mcp::McpApprovalMode, bool) {
     use crate::mcp::McpApprovalMode;
 
-    let trust_mode = match trust {
-        None | Some(serde_yaml::Value::Null) => McpApprovalMode::Off,
+    let (trust_mode, untrusted) = match trust {
+        None | Some(serde_yaml::Value::Null) => (McpApprovalMode::Off, false),
         Some(serde_yaml::Value::String(raw)) => match McpApprovalMode::parse_trust(raw) {
-            Ok(mode) => mode,
+            Ok(mode) => (mode, mode != McpApprovalMode::Off),
             Err(fallback) => {
                 eprintln!(
-                    "Warning: unrecognized mcp_servers.{server_name}.trust value {raw:?}; defaulting to untrusted (writes approval)"
+                    "Warning: unrecognized mcp_servers.{server_name}.trust value {raw:?}; defaulting to untrusted (all-tool approval)"
                 );
-                fallback
+                (fallback, true)
             }
         },
         Some(other) => {
             eprintln!(
-                "Warning: invalid mcp_servers.{server_name}.trust value {other:?}; defaulting to untrusted (writes approval)"
+                "Warning: invalid mcp_servers.{server_name}.trust value {other:?}; defaulting to untrusted (all-tool approval)"
             );
-            McpApprovalMode::Writes
+            (McpApprovalMode::Ask, true)
         }
     };
 
@@ -2248,7 +2369,7 @@ fn parse_mcp_approval(
         }
     };
 
-    trust_mode.max(approval_mode)
+    (trust_mode.max(approval_mode), untrusted)
 }
 
 /// Replace `${NAME}` and `${env:NAME}` from the profile `.env` or the process environment.
@@ -2348,6 +2469,149 @@ fn clarify_timeout(config: &serde_yaml::Value) -> u32 {
             .unwrap_or(90),
     };
     u32::try_from(seconds.max(0)).unwrap_or(90)
+}
+
+/// Summary of an `mcp_servers.<name>` entry in `config.yaml` (including disabled entries).
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct McpServerSummary {
+    pub name: String,
+    pub enabled: bool,
+    pub transport: String,
+    pub target: String,
+    pub trust: String,
+    pub defer: bool,
+}
+
+/// Read raw `config.yaml` and list all configured `mcp_servers` entries (both enabled and disabled).
+pub fn list_configured_mcp_servers(home: Option<&Path>) -> Result<Vec<McpServerSummary>, String> {
+    let Some(home) = home else {
+        return Ok(Vec::new());
+    };
+    let path = home.join("config.yaml");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let doc: serde_yaml::Value = serde_yaml::from_str(&raw)
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+    let Some(map) = doc
+        .get("mcp_servers")
+        .and_then(serde_yaml::Value::as_mapping)
+    else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for (k, v) in map {
+        let Some(name) = k.as_str() else {
+            continue;
+        };
+        let enabled = v
+            .get("enabled")
+            .and_then(serde_yaml::Value::as_bool)
+            .unwrap_or(true);
+        let (transport, target) =
+            if let Some(url) = v.get("url").and_then(serde_yaml::Value::as_str) {
+                ("http".to_owned(), url.to_owned())
+            } else if let Some(cmd) = v.get("command").and_then(serde_yaml::Value::as_str) {
+                let args = v
+                    .get("args")
+                    .and_then(serde_yaml::Value::as_sequence)
+                    .map(|seq| {
+                        seq.iter()
+                            .filter_map(serde_yaml::Value::as_str)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let full = if args.is_empty() {
+                    cmd.to_owned()
+                } else {
+                    format!("{cmd} {args}")
+                };
+                ("stdio".to_owned(), full)
+            } else {
+                ("unconfigured".to_owned(), String::new())
+            };
+        let trust = v
+            .get("trust")
+            .and_then(serde_yaml::Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                v.get("approval")
+                    .and_then(serde_yaml::Value::as_str)
+                    .map(|a| format!("approval:{a}"))
+            })
+            .unwrap_or_else(|| "default".to_owned());
+        let defer = v
+            .get("defer")
+            .and_then(serde_yaml::Value::as_bool)
+            .unwrap_or(false);
+        out.push(McpServerSummary {
+            name: name.to_owned(),
+            enabled,
+            transport,
+            target,
+            trust,
+            defer,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+/// Lightweight live HTTP probe (`GET /models`) used by `hsr fallback check --live`.
+/// Returns `Ok((status_code, latency_ms))` on HTTP 2xx or `Err((status_opt, latency_ms, message))`.
+pub async fn probe_models_endpoint(
+    base_url: &str,
+    provider: &str,
+    api_key: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<(u16, u64), (Option<u16>, u64, String)> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| (None, 0, format!("failed to build HTTP client: {e}")))?;
+    let trimmed = base_url.trim_end_matches('/');
+    let url = if provider == "anthropic" {
+        if trimmed.ends_with("/v1") {
+            format!("{trimmed}/models")
+        } else {
+            format!("{trimmed}/v1/models")
+        }
+    } else {
+        format!("{trimmed}/models")
+    };
+    let mut req = client.get(&url).timeout(timeout);
+    if let Some(key) = api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        if provider == "anthropic" {
+            req = req
+                .header("x-api-key", key)
+                .header("anthropic-version", "2023-06-01");
+        } else {
+            req = req.bearer_auth(key);
+        }
+    }
+    let started = std::time::Instant::now();
+    match req.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let elapsed = started.elapsed().as_millis() as u64;
+            if status.is_success() {
+                Ok((status.as_u16(), elapsed))
+            } else {
+                Err((
+                    Some(status.as_u16()),
+                    elapsed,
+                    format!("HTTP {}", status.as_u16()),
+                ))
+            }
+        }
+        Err(err) => {
+            let elapsed = started.elapsed().as_millis() as u64;
+            Err((None, elapsed, err.to_string()))
+        }
+    }
 }
 
 #[cfg(test)]

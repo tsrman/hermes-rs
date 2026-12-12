@@ -38,9 +38,20 @@ pub fn delete_session(profile: &Path, session_id: &str) -> Result<bool, StorageE
 
 pub(super) const BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 const SCHEMA_VERSION: i64 = 33;
+/// Upstream Hermes Agent v1.0.x bumped `SCHEMA_VERSION` to 34 and 35 for data-only
+/// `_delegate_from` subagent marker repairs without changing the table DDL or FTS layout 3.
+const MAX_WRITABLE_SCHEMA_VERSION: i64 = 35;
 const LEGACY_SCHEMA_VERSION: i64 = 32;
 const MIN_MIGRATABLE_SCHEMA_VERSION: i64 = 1;
 const CONTENT_JSON_PREFIX: &str = "\0json:";
+
+pub(super) const fn is_writable_schema_version(version: i64) -> bool {
+    version >= SCHEMA_VERSION && version <= MAX_WRITABLE_SCHEMA_VERSION
+}
+
+pub(super) const fn is_readable_schema_version(version: i64) -> bool {
+    version == LEGACY_SCHEMA_VERSION || is_writable_schema_version(version)
+}
 
 #[derive(Debug)]
 pub enum StorageError {
@@ -73,7 +84,7 @@ impl fmt::Display for StorageError {
             Self::UnsupportedSchema(version) => write!(f, "unsupported state.db schema version {version}"),
             Self::ReadOnlySchema(version) => write!(
                 f,
-                "state.db schema version {version} is read-only in Rust (writing requires version {SCHEMA_VERSION}; run `hsr sessions migrate` or `hsr profile migrate`)"
+                "state.db schema version {version} is read-only in Rust (writing requires version {SCHEMA_VERSION}..={MAX_WRITABLE_SCHEMA_VERSION}; run `hsr sessions migrate` or `hsr profile migrate`)"
             ),
             Self::UnsupportedFtsLayout => {
                 write!(f, "writing state.db requires a complete FTS layout 3")
@@ -208,7 +219,7 @@ impl SessionStore {
     pub fn open_read_only(profile: &Path) -> Result<Self, StorageError> {
         let connection = open_read_only(profile)?;
         match read_schema_version(&connection)? {
-            LEGACY_SCHEMA_VERSION | SCHEMA_VERSION => Ok(Self { connection }),
+            version if is_readable_schema_version(version) => Ok(Self { connection }),
             version => Err(StorageError::UnsupportedSchema(version)),
         }
     }

@@ -891,14 +891,20 @@ mcp_servers:
     );
     assert!(configured.elicitation);
 
-    // C2: `trust` follows reference fail-closed semantics; `approval` handles YAML bools & typos fail-closed.
+    // C2 + upstream #163496: `trust: untrusted` (and unrecognized values) require approval for
+    // EVERY tool even if the server annotates `readOnlyHint: true`, and block session replay.
     assert_eq!(find("trust_full").approval, McpApprovalMode::Off);
-    assert_eq!(find("trust_untrusted").approval, McpApprovalMode::Writes);
-    assert_eq!(find("trust_typo").approval, McpApprovalMode::Writes);
+    assert!(!find("trust_full").untrusted);
+    assert_eq!(find("trust_untrusted").approval, McpApprovalMode::Ask);
+    assert!(find("trust_untrusted").untrusted);
+    assert_eq!(find("trust_typo").approval, McpApprovalMode::Ask);
+    assert!(find("trust_typo").untrusted);
     assert_eq!(find("approval_bool_true").approval, McpApprovalMode::Ask);
+    assert!(!find("approval_bool_true").untrusted);
     assert_eq!(find("approval_bool_false").approval, McpApprovalMode::Off);
     assert_eq!(find("approval_typo").approval, McpApprovalMode::Writes);
-    assert_eq!(find("trust_beats_off").approval, McpApprovalMode::Writes);
+    assert_eq!(find("trust_beats_off").approval, McpApprovalMode::Ask);
+    assert!(find("trust_beats_off").untrusted);
 }
 
 #[tokio::test]

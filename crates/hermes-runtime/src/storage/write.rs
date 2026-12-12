@@ -11,8 +11,8 @@ use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
 use serde_json::{Map, Value};
 
 use super::{
-    read_schema_version, resume::ResumeState, StorageError, CONTENT_JSON_PREFIX,
-    MIN_MIGRATABLE_SCHEMA_VERSION, SCHEMA_VERSION,
+    is_writable_schema_version, read_schema_version, resume::ResumeState, StorageError,
+    CONTENT_JSON_PREFIX, MIN_MIGRATABLE_SCHEMA_VERSION, SCHEMA_VERSION,
 };
 use crate::turn::{CompletedTurn, TurnHistory};
 
@@ -482,7 +482,7 @@ pub(super) fn open_write(path: &Path) -> Result<Connection, StorageError> {
 
 pub(super) fn verify_write_schema(connection: &Connection) -> Result<(), StorageError> {
     match read_schema_version(connection)? {
-        SCHEMA_VERSION => {}
+        version if is_writable_schema_version(version) => {}
         version if (MIN_MIGRATABLE_SCHEMA_VERSION..SCHEMA_VERSION).contains(&version) => {
             return Err(StorageError::ReadOnlySchema(version));
         }

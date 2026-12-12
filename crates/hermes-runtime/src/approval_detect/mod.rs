@@ -38,6 +38,7 @@ pub mod shell_scan;
 pub mod shell_tokens;
 pub mod shell_words;
 pub mod text_masks;
+pub mod unattended_shipping;
 pub mod wrapper_prefix;
 pub mod wrappers;
 

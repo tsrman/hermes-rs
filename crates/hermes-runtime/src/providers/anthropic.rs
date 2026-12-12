@@ -24,6 +24,7 @@ pub struct AnthropicProvider {
     extras: super::Extras,
     bearer_auth: bool,
     oauth_identity: bool,
+    cache_ttl: Option<String>,
 }
 
 impl AnthropicProvider {
@@ -36,7 +37,14 @@ impl AnthropicProvider {
             extras: super::Extras::default(),
             bearer_auth: false,
             oauth_identity: false,
+            cache_ttl: Some("5m".to_owned()),
         })
+    }
+
+    /// Configure prompt caching TTL (`Some("5m")`, `Some("1h")`, or `None` to disable `cache_control`).
+    pub fn with_cache_ttl(mut self, ttl: Option<String>) -> Self {
+        self.cache_ttl = ttl;
+        self
     }
 
     /// Use `Authorization: Bearer <token>` instead of `x-api-key` (e.g. MiniMax OAuth).
@@ -124,7 +132,7 @@ impl AnthropicProvider {
     where
         F: FnMut(super::StreamDelta<'_>),
     {
-        let mut request = translate_request(request)?;
+        let mut request = translate_request_with_cache(request, self.cache_ttl.as_deref())?;
         if with_extra_body {
             self.extras.merge_body(&mut request);
         }
@@ -133,13 +141,17 @@ impl AnthropicProvider {
         } else {
             std::collections::HashMap::new()
         };
-        let oauth_beta_header = if self.oauth_identity {
-            let mut betas: Vec<&str> = super::oauth::ANTHROPIC_COMMON_BETAS.to_vec();
-            betas.extend_from_slice(super::oauth::ANTHROPIC_OAUTH_ONLY_BETAS);
-            Some(betas.join(","))
-        } else {
-            None
-        };
+        let mut beta_values: Vec<&str> = Vec::new();
+        if self.oauth_identity {
+            beta_values.extend_from_slice(super::oauth::ANTHROPIC_COMMON_BETAS);
+            beta_values.extend_from_slice(super::oauth::ANTHROPIC_OAUTH_ONLY_BETAS);
+        }
+        if self.cache_ttl.as_deref() == Some("1h")
+            && !beta_values.contains(&"extended-cache-ttl-2025-04-11")
+        {
+            beta_values.push("extended-cache-ttl-2025-04-11");
+        }
+        let beta_header = (!beta_values.is_empty()).then(|| beta_values.join(","));
         let oauth_user_agent = format!(
             "claude-code/{} (external, cli)",
             super::oauth::CLAUDE_CODE_VERSION_FALLBACK
@@ -159,9 +171,11 @@ impl AnthropicProvider {
                 } else {
                     builder = builder.header("x-api-key", &self.api_key);
                 }
-                if let Some(beta) = oauth_beta_header.as_deref() {
+                if let Some(beta) = beta_header.as_deref() {
+                    builder = builder.header("anthropic-beta", beta);
+                }
+                if self.oauth_identity {
                     builder = builder
-                        .header("anthropic-beta", beta)
                         .header("user-agent", &oauth_user_agent)
                         .header("x-app", "cli");
                 }
@@ -493,7 +507,15 @@ pub(super) fn translate_user_content(raw: &Value) -> Result<Value, ProviderError
     }
 }
 
+#[cfg(test)]
 fn translate_request(request: &Value) -> Result<Map<String, Value>, ProviderError> {
+    translate_request_with_cache(request, Some("5m"))
+}
+
+fn translate_request_with_cache(
+    request: &Value,
+    cache_ttl: Option<&str>,
+) -> Result<Map<String, Value>, ProviderError> {
     let request = request.as_object().ok_or(ProviderError::InvalidRequest)?;
     let messages = request
         .get("messages")
@@ -612,14 +634,18 @@ fn translate_request(request: &Value) -> Result<Map<String, Value>, ProviderErro
     );
     out.insert("stream".into(), Value::Bool(true));
     if !system.is_empty() {
-        out.insert(
-            "system".into(),
-            json!([{
-                "type": "text",
-                "text": system.join("\n\n"),
-                "cache_control": {"type": "ephemeral"}
-            }]),
-        );
+        let mut block = json!({
+            "type": "text",
+            "text": system.join("\n\n"),
+        });
+        if let Some(ttl) = cache_ttl {
+            block["cache_control"] = if ttl == "1h" {
+                json!({"type": "ephemeral", "ttl": "1h"})
+            } else {
+                json!({"type": "ephemeral"})
+            };
+        }
+        out.insert("system".into(), Value::Array(vec![block]));
     }
     out.insert("messages".into(), Value::Array(converted));
     if let Some(tools) = request.get("tools").and_then(Value::as_array) {
@@ -677,5 +703,30 @@ mod tests {
     fn rejects_unknown_roles() {
         let request = json!({"model": "m", "messages": [{"role": "developer", "content": "x"}]});
         assert!(translate_request(&request).is_err());
+    }
+
+    #[test]
+    fn translates_prompt_cache_ttl_modes() {
+        let req = json!({
+            "model": "claude-mythos-5.2",
+            "messages": [
+                {"role": "system", "content": "sys"},
+                {"role": "user", "content": "hi"}
+            ]
+        });
+        let m5 = translate_request_with_cache(&req, Some("5m")).unwrap();
+        assert_eq!(
+            m5["system"][0]["cache_control"],
+            json!({"type": "ephemeral"})
+        );
+
+        let h1 = translate_request_with_cache(&req, Some("1h")).unwrap();
+        assert_eq!(
+            h1["system"][0]["cache_control"],
+            json!({"type": "ephemeral", "ttl": "1h"})
+        );
+
+        let off = translate_request_with_cache(&req, None).unwrap();
+        assert!(off["system"][0].get("cache_control").is_none());
     }
 }

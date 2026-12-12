@@ -8,9 +8,10 @@ use rusqlite::{params, types::ValueRef, Connection, OpenFlags, TransactionBehavi
 use serde::Serialize;
 
 use super::{
-    open_read_only, read_schema_version,
+    is_writable_schema_version, open_read_only, read_schema_version,
     write::{open_write, verify_fts_layout, FTS_STORAGE_VERSION, SCHEMA},
-    StorageError, LEGACY_SCHEMA_VERSION, MIN_MIGRATABLE_SCHEMA_VERSION, SCHEMA_VERSION,
+    StorageError, LEGACY_SCHEMA_VERSION, MAX_WRITABLE_SCHEMA_VERSION,
+    MIN_MIGRATABLE_SCHEMA_VERSION, SCHEMA_VERSION,
 };
 
 const SIDECAR_SUFFIXES: [&str; 3] = ["-journal", "-wal", "-shm"];
@@ -74,14 +75,15 @@ pub(crate) fn write_verified_snapshot(
     };
     let snapshot = source.transaction()?;
     let version = read_schema_version(&snapshot)?;
-    if !(MIN_MIGRATABLE_SCHEMA_VERSION..=SCHEMA_VERSION).contains(&version) {
+    if !(MIN_MIGRATABLE_SCHEMA_VERSION..=MAX_WRITABLE_SCHEMA_VERSION).contains(&version) {
         return Err(StorageError::UnsupportedSchema(version));
     }
     let fts_already_v3 = verify_fts_layout(&snapshot).is_ok();
-    if legacy_only && version == SCHEMA_VERSION && fts_already_v3 {
+    if legacy_only && is_writable_schema_version(version) && fts_already_v3 {
         return Err(StorageError::MigrationSourceVersion(version));
     }
-    // Preserve strict corruption detection for v32/v33 databases that already claim FTS layout 3,
+    let target_schema = version.max(SCHEMA_VERSION);
+    // Preserve strict corruption detection for v32..=v35 databases that already claim FTS layout 3,
     // while upgrading earlier schemas (v1..v31) or legacy FTS layouts (v0/v1/v2) cleanly to v3.
     let rebuild_fts = version < LEGACY_SCHEMA_VERSION || !fts_already_v3;
     let plan = HistoryPlan::capture(&snapshot, version)?;
@@ -97,7 +99,7 @@ pub(crate) fn write_verified_snapshot(
     published.sync_all()?;
     Ok(SnapshotReport {
         source_schema: version,
-        target_schema: SCHEMA_VERSION,
+        target_schema,
         sessions: before.sessions.0,
         messages: before.messages.0,
         fts_integrity: true,
@@ -503,12 +505,13 @@ fn upgrade_to_v33(
         )?;
     }
 
-    // 9. Advance schema_version to v33.
-    let updated = tx.execute("UPDATE schema_version SET version = ?1", [SCHEMA_VERSION])?;
+    // 9. Advance schema_version to at least v33 (preserving v34/v35 when rebuilding legacy FTS).
+    let target_version = source_version.max(SCHEMA_VERSION);
+    let updated = tx.execute("UPDATE schema_version SET version = ?1", [target_version])?;
     if updated == 0 {
         tx.execute(
             "INSERT INTO schema_version(version) VALUES (?1)",
-            [SCHEMA_VERSION],
+            [target_version],
         )?;
     }
     Ok(())

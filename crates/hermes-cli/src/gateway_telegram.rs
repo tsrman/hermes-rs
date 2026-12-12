@@ -37,6 +37,8 @@ const STREAM_EDIT_INTERVAL_MS: u64 = 1200;
 const STREAM_DRAFT_MAX_CHARS: usize = 3900;
 const TYPING_INTERVAL_SECS: u64 = 4;
 const MAX_CONCURRENT_TG_TURNS: usize = 10;
+const ALBUM_DEBOUNCE_MS: u64 = 500;
+const TG_SHUTDOWN_DRAIN_SECS: u64 = 30;
 
 struct ActiveTurn {
     cancel: Arc<AtomicBool>,
@@ -59,6 +61,8 @@ struct PendingPrompt {
     kind: PendingPromptKind,
 }
 
+type PendingAlbums = Arc<StdMutex<HashMap<(i64, String), Vec<TgMessage>>>>;
+
 #[derive(Clone)]
 struct TelegramState {
     home: Option<PathBuf>,
@@ -71,6 +75,8 @@ struct TelegramState {
     mcp_pool: Arc<McpPool>,
     sessions: Arc<StdMutex<SessionStore>>,
     model_overrides: Arc<StdMutex<HashMap<String, String>>>,
+    muted_chats: Arc<StdMutex<HashMap<i64, Option<u64>>>>,
+    pending_albums: PendingAlbums,
     active_turns: Arc<StdMutex<HashMap<String, ActiveTurn>>>,
     pending_prompts: Arc<StdMutex<HashMap<String, PendingPrompt>>>,
     prompt_seq: Arc<AtomicU64>,
@@ -83,6 +89,42 @@ impl TelegramState {
             Some(tid) => format!("tg:{chat_id}:topic:{tid}"),
             None => format!("tg:{chat_id}"),
         }
+    }
+
+    fn effective_session_thread_id(&self, chat_type: &str, thread_id: Option<i64>) -> Option<i64> {
+        if chat_type == "private" && self.settings.dm_threads_shared {
+            None
+        } else {
+            thread_id
+        }
+    }
+
+    fn is_chat_muted(&self, chat_id: i64) -> bool {
+        let now = unix_now_secs();
+        let mut guard = self.muted_chats.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.get(&chat_id).copied() {
+            None => false,
+            Some(None) => true,
+            Some(Some(until)) if until > now => true,
+            Some(Some(_)) => {
+                guard.remove(&chat_id);
+                save_muted_chats(self.home.as_deref(), &guard);
+                false
+            }
+        }
+    }
+
+    fn set_chat_mute(&self, chat_id: i64, until: Option<Option<u64>>) {
+        let mut guard = self.muted_chats.lock().unwrap_or_else(|p| p.into_inner());
+        match until {
+            Some(expiry) => {
+                guard.insert(chat_id, expiry);
+            }
+            None => {
+                guard.remove(&chat_id);
+            }
+        }
+        save_muted_chats(self.home.as_deref(), &guard);
     }
 
     fn get_model_override(&self, session_key: &str) -> Option<String> {
@@ -150,6 +192,103 @@ fn save_offset(home: Option<&Path>, offset: i64) {
     }
 }
 
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn mutes_path(home: &Path) -> PathBuf {
+    home.join("cache").join("telegram_mutes.json")
+}
+
+fn load_muted_chats(home: Option<&Path>) -> HashMap<i64, Option<u64>> {
+    let Some(home) = home else {
+        return HashMap::new();
+    };
+    let Ok(bytes) = std::fs::read(mutes_path(home)) else {
+        return HashMap::new();
+    };
+    let Ok(raw) = serde_json::from_slice::<HashMap<String, Option<u64>>>(&bytes) else {
+        return HashMap::new();
+    };
+    let now = unix_now_secs();
+    raw.into_iter()
+        .filter_map(|(k, v)| {
+            let id = k.parse::<i64>().ok()?;
+            if v.is_some_and(|until| until <= now) {
+                return None;
+            }
+            Some((id, v))
+        })
+        .collect()
+}
+
+fn save_muted_chats(home: Option<&Path>, mutes: &HashMap<i64, Option<u64>>) {
+    let Some(home) = home else { return };
+    let path = mutes_path(home);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let serialized: HashMap<String, Option<u64>> =
+        mutes.iter().map(|(k, v)| (k.to_string(), *v)).collect();
+    let Ok(body) = serde_json::to_vec_pretty(&serialized) else {
+        return;
+    };
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum MuteCommand {
+    MuteIndefinite,
+    MuteForSecs(u64),
+    Unmute,
+    Status,
+}
+
+fn parse_mute_arg(arg: &str) -> Result<MuteCommand, String> {
+    let trimmed = arg.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "on" || trimmed == "forever" {
+        return Ok(MuteCommand::MuteIndefinite);
+    }
+    if matches!(trimmed.as_str(), "off" | "unmute" | "0" | "clear" | "none") {
+        return Ok(MuteCommand::Unmute);
+    }
+    if trimmed == "status" {
+        return Ok(MuteCommand::Status);
+    }
+    let (num_str, multiplier) = if let Some(s) = trimmed.strip_suffix('s') {
+        (s, 1u64)
+    } else if let Some(s) = trimmed.strip_suffix('m') {
+        (s, 60u64)
+    } else if let Some(s) = trimmed.strip_suffix('h') {
+        (s, 3600u64)
+    } else if let Some(s) = trimmed.strip_suffix('d') {
+        (s, 86_400u64)
+    } else {
+        (trimmed.as_str(), 60u64)
+    };
+    let n = num_str
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&v| v > 0)
+        .ok_or_else(|| {
+            "Invalid mute duration. Examples: `/mute`, `/mute 15m`, `/mute 2h`, `/mute off`."
+                .to_owned()
+        })?;
+    Ok(MuteCommand::MuteForSecs(n.saturating_mul(multiplier)))
+}
+
 pub(crate) async fn serve_telegram(
     home: Option<PathBuf>,
     root: PathBuf,
@@ -189,6 +328,8 @@ pub(crate) async fn serve_telegram(
         mcp_pool,
         sessions: Arc::new(StdMutex::new(SessionStore::from_profile(home.as_deref()))),
         model_overrides: Arc::new(StdMutex::new(HashMap::new())),
+        muted_chats: Arc::new(StdMutex::new(load_muted_chats(home.as_deref()))),
+        pending_albums: Arc::new(StdMutex::new(HashMap::new())),
         active_turns: Arc::new(StdMutex::new(HashMap::new())),
         pending_prompts: Arc::new(StdMutex::new(HashMap::new())),
         prompt_seq: Arc::new(AtomicU64::new(1)),
@@ -202,7 +343,19 @@ pub(crate) async fn serve_telegram(
         let poll = tokio::select! {
             biased;
             _ = shutdown.notified() => {
-                // Cancel any active turns cleanly before exiting.
+                // Drain in-flight turns gracefully before force-cancelling.
+                let deadline = Instant::now() + Duration::from_secs(TG_SHUTDOWN_DRAIN_SECS);
+                loop {
+                    let remaining = state
+                        .active_turns
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .len();
+                    if remaining == 0 || Instant::now() >= deadline {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
                 let turns = state.active_turns.lock().unwrap_or_else(|p| p.into_inner());
                 for active in turns.values() {
                     active.cancel.store(true, Ordering::SeqCst);
@@ -246,7 +399,34 @@ async fn handle_update(state: TelegramState, update: TgUpdate) {
         return;
     }
     if let Some(msg) = update.message {
-        handle_message(state, msg).await;
+        if let Some(group_id) = msg.media_group_id.clone() {
+            let key = (msg.chat.id, group_id);
+            let is_first = {
+                let mut albums = state
+                    .pending_albums
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
+                let entry = albums.entry(key.clone()).or_default();
+                let first = entry.is_empty();
+                entry.push(msg);
+                first
+            };
+            if is_first {
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(ALBUM_DEBOUNCE_MS)).await;
+                    let mut messages = state
+                        .pending_albums
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&key)
+                        .unwrap_or_default();
+                    messages.sort_by_key(|m| m.message_id);
+                    handle_messages_batch(state, messages).await;
+                });
+            }
+            return;
+        }
+        handle_messages_batch(state, vec![msg]).await;
     }
 }
 
@@ -346,7 +526,18 @@ async fn handle_callback_query(state: TelegramState, cb: TgCallbackQuery) {
     }
 }
 
-async fn handle_message(state: TelegramState, msg: TgMessage) {
+async fn handle_messages_batch(state: TelegramState, messages: Vec<TgMessage>) {
+    let Some(lead) = messages
+        .iter()
+        .find(|m| {
+            m.text.as_deref().is_some_and(|t| !t.trim().is_empty())
+                || m.caption.as_deref().is_some_and(|c| !c.trim().is_empty())
+        })
+        .or_else(|| messages.first())
+    else {
+        return;
+    };
+    let msg = lead.clone();
     let Some(sender) = msg.from.as_ref() else {
         return;
     };
@@ -357,14 +548,18 @@ async fn handle_message(state: TelegramState, msg: TgMessage) {
     let user_id = sender.id;
     let chat_id = msg.chat.id;
     let thread_id = msg.message_thread_id;
+    let session_thread_id = state.effective_session_thread_id(&msg.chat.chat_type, thread_id);
     let is_group = matches!(msg.chat.chat_type.as_str(), "group" | "supergroup");
 
-    let raw_text = msg
-        .text
-        .as_deref()
-        .or(msg.caption.as_deref())
-        .unwrap_or("")
-        .trim();
+    let mut captions: Vec<&str> = messages
+        .iter()
+        .filter_map(|m| m.text.as_deref().or(m.caption.as_deref()))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    captions.dedup();
+    let combined_raw_text = captions.join("\n");
+    let raw_text = combined_raw_text.as_str();
 
     // Allow `/whoami` even before allowlist setup so the owner can discover their numeric user ID.
     if is_command(raw_text, "whoami", state.bot_username.as_deref()) {
@@ -424,15 +619,16 @@ async fn handle_message(state: TelegramState, msg: TgMessage) {
         }
     }
 
-    let session_key = TelegramState::session_key(chat_id, thread_id);
+    let session_key = TelegramState::session_key(chat_id, session_thread_id);
 
-    // Handle slash commands.
+    // Handle slash commands (allowed even when muted so `/mute off` / `/unmute` work).
     if prompt_text.starts_with('/')
         && handle_slash_command(
             &state,
             user_id,
             chat_id,
             thread_id,
+            is_group,
             msg.message_id,
             &session_key,
             &prompt_text,
@@ -442,70 +638,77 @@ async fn handle_message(state: TelegramState, msg: TgMessage) {
         return;
     }
 
-    // Download inbound photo or document if present.
+    // Silently ignore non-command traffic while the chat is muted.
+    if state.is_chat_muted(chat_id) {
+        return;
+    }
+
+    // Download inbound photos, documents, voice, and audio across all messages (supports albums).
     let mut media_notes = Vec::new();
-    if let Some(photo) = msg.photo.last() {
-        match download_media(&state, MediaCacheDir::Images, &photo.file_id, None).await {
-            Ok(saved) => {
-                media_notes.push(format!(
-                    "[User attached a photo saved at: {} — inspect it with vision_analyze]",
-                    saved.display()
-                ));
-            }
-            Err(err) => {
-                media_notes.push(format!("[Failed downloading attached photo: {err}]"));
-            }
-        }
-    }
-    if let Some(doc) = msg.document.as_ref() {
-        match download_media(
-            &state,
-            MediaCacheDir::Documents,
-            &doc.file_id,
-            doc.file_name.as_deref(),
-        )
-        .await
-        {
-            Ok(saved) => {
-                let name = doc.file_name.as_deref().unwrap_or("document");
-                media_notes.push(format!(
-                    "[User attached file '{}' saved at: {}]",
-                    name,
-                    saved.display()
-                ));
-            }
-            Err(err) => {
-                media_notes.push(format!("[Failed downloading attached file: {err}]"));
+    for item in &messages {
+        if let Some(photo) = item.photo.last() {
+            match download_media(&state, MediaCacheDir::Images, &photo.file_id, None).await {
+                Ok(saved) => {
+                    media_notes.push(format!(
+                        "[User attached a photo saved at: {} — inspect it with vision_analyze]",
+                        saved.display()
+                    ));
+                }
+                Err(err) => {
+                    media_notes.push(format!("[Failed downloading attached photo: {err}]"));
+                }
             }
         }
-    }
-    if let Some(voice) = msg.voice.as_ref() {
-        let mime = voice.mime_type.as_deref().unwrap_or("audio/ogg");
-        handle_inbound_audio(
-            &state,
-            &voice.file_id,
-            "voice.ogg",
-            mime,
-            "voice message",
-            &mut media_notes,
-        )
-        .await;
-    }
-    if let Some(audio) = msg.audio.as_ref() {
-        let fname = audio.file_name.as_deref().unwrap_or("audio.mp3");
-        let mime = audio
-            .mime_type
-            .as_deref()
-            .unwrap_or_else(|| guess_audio_mime(fname));
-        handle_inbound_audio(
-            &state,
-            &audio.file_id,
-            fname,
-            mime,
-            "audio clip",
-            &mut media_notes,
-        )
-        .await;
+        if let Some(doc) = item.document.as_ref() {
+            match download_media(
+                &state,
+                MediaCacheDir::Documents,
+                &doc.file_id,
+                doc.file_name.as_deref(),
+            )
+            .await
+            {
+                Ok(saved) => {
+                    let name = doc.file_name.as_deref().unwrap_or("document");
+                    media_notes.push(format!(
+                        "[User attached file '{}' saved at: {}]",
+                        name,
+                        saved.display()
+                    ));
+                }
+                Err(err) => {
+                    media_notes.push(format!("[Failed downloading attached file: {err}]"));
+                }
+            }
+        }
+        if let Some(voice) = item.voice.as_ref() {
+            let mime = voice.mime_type.as_deref().unwrap_or("audio/ogg");
+            handle_inbound_audio(
+                &state,
+                &voice.file_id,
+                "voice.ogg",
+                mime,
+                "voice message",
+                &mut media_notes,
+            )
+            .await;
+        }
+        if let Some(audio) = item.audio.as_ref() {
+            let fname = audio.file_name.as_deref().unwrap_or("audio.mp3");
+            let mime = audio
+                .mime_type
+                .as_deref()
+                .unwrap_or_else(|| guess_audio_mime(fname));
+            handle_inbound_audio(
+                &state,
+                &audio.file_id,
+                fname,
+                mime,
+                "audio clip",
+                &mut media_notes,
+            )
+            .await;
+        }
     }
 
     if !media_notes.is_empty() {
@@ -676,6 +879,7 @@ async fn handle_slash_command(
     user_id: i64,
     chat_id: i64,
     thread_id: Option<i64>,
+    is_group: bool,
     reply_to: i64,
     session_key: &str,
     raw: &str,
@@ -706,6 +910,7 @@ async fn handle_slash_command(
              `/status` — show active model, session, and home channel\n\
              `/model [name|reset]` — view or switch model (admin)\n\
              `/compress [focus]` — compress saved conversation history\n\
+             `/mute [15m|1h|off]` — pause or resume bot replies in this chat\n\
              `/sethome` — set this chat as the default cron delivery target (admin)"
             .to_owned(),
         "new" | "reset" => {
@@ -779,6 +984,47 @@ async fn handle_slash_command(
             } else {
                 state.set_model_override(session_key, Some(arg.to_owned()));
                 format!("Switched chat model to `{arg}`.")
+            }
+        }
+        "mute" => {
+            if is_group && !state.settings.is_user_admin(user_id) {
+                "Only admins can mute or unmute this group chat.".to_owned()
+            } else {
+                match parse_mute_arg(arg) {
+                    Ok(MuteCommand::MuteIndefinite) => {
+                        state.set_chat_mute(chat_id, Some(None));
+                        "Chat muted indefinitely. Send `/mute off` (or `/unmute`) to resume replies."
+                            .to_owned()
+                    }
+                    Ok(MuteCommand::MuteForSecs(secs)) => {
+                        let until = unix_now_secs().saturating_add(secs);
+                        state.set_chat_mute(chat_id, Some(Some(until)));
+                        format!(
+                            "Chat muted for {arg}. Send `/mute off` (or `/unmute`) to resume earlier."
+                        )
+                    }
+                    Ok(MuteCommand::Unmute) => {
+                        state.set_chat_mute(chat_id, None);
+                        "Chat unmuted. Normal replies resumed.".to_owned()
+                    }
+                    Ok(MuteCommand::Status) => {
+                        if state.is_chat_muted(chat_id) {
+                            "This chat is currently **muted**. Send `/mute off` to resume."
+                                .to_owned()
+                        } else {
+                            "This chat is **active** (not muted).".to_owned()
+                        }
+                    }
+                    Err(msg) => msg,
+                }
+            }
+        }
+        "unmute" => {
+            if is_group && !state.settings.is_user_admin(user_id) {
+                "Only admins can unmute this group chat.".to_owned()
+            } else {
+                state.set_chat_mute(chat_id, None);
+                "Chat unmuted. Normal replies resumed.".to_owned()
             }
         }
         "sethome" => {
@@ -1624,6 +1870,7 @@ mod tests {
             api_base_url: format!("http://{tg_addr}"),
             poll_timeout_secs: 1,
             stream_edits: false,
+            dm_threads_shared: false,
         };
 
         let mut stt_settings = SttSettings::default();
@@ -2083,6 +2330,7 @@ mod tests {
             api_base_url: format!("http://{tg_addr}"),
             poll_timeout_secs: 1,
             stream_edits: false,
+            dm_threads_shared: false,
         };
 
         let shutdown = Arc::new(Notify::new());
@@ -2139,5 +2387,76 @@ mod tests {
         tg_task.abort();
         llm_task.abort();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn mute_command_parses_durations_and_persists_across_reloads() {
+        assert_eq!(parse_mute_arg("").unwrap(), MuteCommand::MuteIndefinite);
+        assert_eq!(
+            parse_mute_arg("10m").unwrap(),
+            MuteCommand::MuteForSecs(600)
+        );
+        assert_eq!(
+            parse_mute_arg("2h").unwrap(),
+            MuteCommand::MuteForSecs(7200)
+        );
+        assert_eq!(parse_mute_arg("30s").unwrap(), MuteCommand::MuteForSecs(30));
+        assert_eq!(
+            parse_mute_arg("1d").unwrap(),
+            MuteCommand::MuteForSecs(86_400)
+        );
+        assert_eq!(parse_mute_arg("off").unwrap(), MuteCommand::Unmute);
+        assert_eq!(parse_mute_arg("status").unwrap(), MuteCommand::Status);
+        assert!(parse_mute_arg("bogus").is_err());
+
+        let dir = std::env::temp_dir().join(format!("hermes-tg-mute-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let mut mutes = HashMap::new();
+        mutes.insert(1001, None);
+        mutes.insert(1002, Some(unix_now_secs() + 3600));
+        mutes.insert(1003, Some(1)); // expired
+        save_muted_chats(Some(&dir), &mutes);
+
+        let reloaded = load_muted_chats(Some(&dir));
+        assert_eq!(reloaded.get(&1001), Some(&None));
+        assert!(reloaded.contains_key(&1002));
+        assert!(
+            !reloaded.contains_key(&1003),
+            "expired mutes should be pruned"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dm_threads_shared_normalizes_private_thread_ids_only() {
+        let settings = TelegramSettings {
+            dm_threads_shared: true,
+            ..TelegramSettings::default()
+        };
+        let client = TelegramClient::new("tok", "http://127.0.0.1:9").unwrap();
+        let state = TelegramState {
+            home: None,
+            root: PathBuf::from("."),
+            settings,
+            stt: SttSettings::default(),
+            client,
+            bot_id: 1,
+            bot_username: None,
+            mcp_pool: Arc::new(McpPool::new()),
+            sessions: Arc::new(StdMutex::new(SessionStore::from_profile(None))),
+            model_overrides: Arc::new(StdMutex::new(HashMap::new())),
+            muted_chats: Arc::new(StdMutex::new(HashMap::new())),
+            pending_albums: Arc::new(StdMutex::new(HashMap::new())),
+            active_turns: Arc::new(StdMutex::new(HashMap::new())),
+            pending_prompts: Arc::new(StdMutex::new(HashMap::new())),
+            prompt_seq: Arc::new(AtomicU64::new(1)),
+            run_semaphore: Arc::new(Semaphore::new(1)),
+        };
+        assert_eq!(state.effective_session_thread_id("private", Some(99)), None);
+        assert_eq!(
+            state.effective_session_thread_id("supergroup", Some(99)),
+            Some(99)
+        );
     }
 }

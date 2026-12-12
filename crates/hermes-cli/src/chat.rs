@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use clap::{Args, ValueEnum};
 use hermes_runtime::config::{
-    load_chat_settings, CompactionSettings, ResumeDisplaySettings, UiModeSetting,
+    load_chat_settings, CompactionSettings, ResumeDisplaySettings, TerminalOscSettings,
+    UiModeSetting,
 };
 use hermes_runtime::mcp::{McpClients, McpPool, McpServerConfig};
 use hermes_runtime::memory_tool::MemorySettings;
@@ -144,6 +145,7 @@ fn side_route(
             .then(|| settings.bedrock.guardrail_config())
             .flatten(),
         streaming: settings.streaming,
+        prompt_cache_ttl: settings.prompt_cache_ttl,
     }))
 }
 
@@ -280,6 +282,8 @@ pub struct ChatRequest {
     #[serde(default)]
     resume_display: ResumeDisplaySettings,
     #[serde(default)]
+    terminal_osc: TerminalOscSettings,
+    #[serde(default)]
     startup_warnings: Vec<String>,
     #[serde(default)]
     state_scope: Option<String>,
@@ -408,6 +412,8 @@ struct Route {
     bedrock_guardrail: Option<serde_json::Value>,
     #[serde(default = "default_streaming")]
     streaming: bool,
+    #[serde(default)]
+    prompt_cache_ttl: hermes_runtime::config::PromptCacheTtl,
 }
 
 impl Route {
@@ -486,11 +492,16 @@ impl Route {
                 &self.api_key,
                 Some(provider_name),
             );
+            let cache_ttl = self
+                .prompt_cache_ttl
+                .anthropic_ttl(session_id.is_some())
+                .map(str::to_owned);
             Provider::Anthropic(
                 AnthropicProvider::new(&self.base_url, &self.api_key, timeout)
                     .map_err(setup)?
                     .with_bearer_auth(provider_name == "minimax-oauth")
                     .with_oauth_identity(is_oauth)
+                    .with_cache_ttl(cache_ttl)
                     .with_extras(self.extras.clone())
                     .with_max_attempts(attempts),
             )
@@ -1315,6 +1326,7 @@ pub fn prepare(home: Option<&Path>, mut args: ChatArgs) -> Result<ChatRequest, S
         events_json: args.events_json,
         ui_mode: args.ui.map(UiModeSetting::from).unwrap_or(settings.ui_mode),
         resume_display: settings.resume_display.clone(),
+        terminal_osc: settings.terminal_osc,
         startup_warnings,
         state_scope: None,
         session_source: None,
@@ -1378,6 +1390,7 @@ pub fn prepare(home: Option<&Path>, mut args: ChatArgs) -> Result<ChatRequest, S
             bedrock_auth,
             bedrock_guardrail,
             streaming: settings.streaming,
+            prompt_cache_ttl: settings.prompt_cache_ttl,
         },
         fallbacks: settings
             .fallbacks
@@ -1397,6 +1410,7 @@ pub fn prepare(home: Option<&Path>, mut args: ChatArgs) -> Result<ChatRequest, S
                 bedrock_auth: None,
                 bedrock_guardrail: None,
                 streaming: settings.streaming,
+                prompt_cache_ttl: settings.prompt_cache_ttl,
             })
             .collect(),
         web: settings.web,
@@ -1848,8 +1862,11 @@ fn format_json_event(event: TurnEvent<'_>) -> Event {
         TurnEvent::Reasoning(_)
         | TurnEvent::ToolCallProgress { .. }
         | TurnEvent::ToolOutput { .. } => String::new(),
-        TurnEvent::Fallback(model) => {
+        TurnEvent::Fallback { model, reason } => {
             fields.insert("model".into(), serde_json::json!(model));
+            if !reason.is_empty() {
+                fields.insert("reason".into(), serde_json::json!(reason));
+            }
             json_event("fallback", fields)
         }
         TurnEvent::ToolStarted { name, .. } => {
@@ -1886,7 +1903,13 @@ fn format_event(event: TurnEvent<'_>, detailed: bool) -> Event {
         TurnEvent::ToolCallProgress { name, args_bytes } => {
             Event::Stderr(format!("Preparing tool: {name:?}\t{args_bytes}"))
         }
-        TurnEvent::Fallback(model) => Event::Stderr(format!("Model fallback: {model:?}")),
+        TurnEvent::Fallback { model, reason } => {
+            if reason.is_empty() {
+                Event::Stderr(format!("Model fallback: {model:?}"))
+            } else {
+                Event::Stderr(format!("Model fallback: {model:?} ({reason})"))
+            }
+        }
         TurnEvent::ToolStarted { name, detail, .. } => match detail.filter(|_| detailed) {
             Some(detail) => Event::Stderr(format!("Tool started: {name:?}\t{detail}")),
             None => Event::Stderr(format!("Tool started: {name:?}")),
@@ -2033,6 +2056,10 @@ impl ChatRequest {
         &self.resume_display
     }
 
+    pub fn terminal_osc(&self) -> TerminalOscSettings {
+        self.terminal_osc
+    }
+
     pub fn has_explicit_model_override(&self) -> bool {
         self.model_override.is_some()
     }
@@ -2053,12 +2080,24 @@ impl ChatRequest {
         self.compression.context_window()
     }
 
+    pub fn prompt_cache_ttl_secs(&self, interactive: bool) -> Option<u64> {
+        self.primary.prompt_cache_ttl.ttl_secs(interactive)
+    }
+
     pub fn browser_cdp_url(&self) -> Option<&str> {
         self.browser.cdp_url.as_deref()
     }
 
     pub fn set_browser_cdp_url(&mut self, url: Option<String>) {
         self.browser.cdp_url = url;
+    }
+
+    pub fn mcp_servers(&self) -> &[McpServerConfig] {
+        &self.mcp_servers
+    }
+
+    pub fn set_mcp_servers(&mut self, servers: Vec<McpServerConfig>) {
+        self.mcp_servers = servers;
     }
 
     pub fn set_root(&mut self, root: OsString) {

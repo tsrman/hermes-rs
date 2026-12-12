@@ -383,7 +383,8 @@ pub(super) fn handle_mouse_event(app: &mut TuiApp, mouse: MouseEvent) -> bool {
                 *scroll = scroll.saturating_sub(WHEEL_LINES as u16);
                 *scroll != before
             }
-            Some(ActiveModal::SessionPicker { cursor, scroll, .. }) => {
+            Some(ActiveModal::SessionPicker { cursor, scroll, .. })
+            | Some(ActiveModal::PromptRewind { cursor, scroll, .. }) => {
                 let before = *cursor;
                 *cursor = cursor.saturating_sub(1);
                 if *cursor < *scroll {
@@ -425,6 +426,15 @@ pub(super) fn handle_mouse_event(app: &mut TuiApp, mouse: MouseEvent) -> bool {
             }) => {
                 let before = *cursor;
                 if *cursor + 1 < sessions.len() {
+                    *cursor += 1;
+                }
+                *cursor != before
+            }
+            Some(ActiveModal::PromptRewind {
+                prompts, cursor, ..
+            }) => {
+                let before = *cursor;
+                if *cursor + 1 < prompts.len() {
                     *cursor += 1;
                 }
                 *cursor != before

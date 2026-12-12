@@ -254,6 +254,67 @@ impl DiscordClient {
         Ok(body["id"].as_str().unwrap_or("").to_owned())
     }
 
+    pub async fn send_file_message(
+        &self,
+        channel_id: &str,
+        filename: &str,
+        bytes: &[u8],
+        content: Option<&str>,
+        reply_to_message_id: Option<&str>,
+    ) -> Result<String, String> {
+        let url = format!("{}/channels/{channel_id}/messages", self.api_base_url);
+        let mut payload = json!({});
+        if let Some(text) = content {
+            payload["content"] = json!(text);
+        }
+        if let Some(mid) = reply_to_message_id {
+            payload["message_reference"] = json!({
+                "message_id": mid,
+                "fail_if_not_exists": false,
+            });
+        }
+        let payload_str = payload.to_string();
+        let boundary = "----HermesDiscordFormBoundary9b4e1d2f";
+        let body = crate::telegram::build_multipart_body(
+            boundary,
+            &[("payload_json", &payload_str)],
+            "files[0]",
+            filename,
+            "text/markdown; charset=utf-8",
+            bytes,
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .header(
+                reqwest::header::AUTHORIZATION,
+                format!("Bot {}", self.bot_token),
+            )
+            .header(
+                reqwest::header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .map_err(|e| {
+                format!(
+                    "Discord sendFileMessage failed: {}",
+                    self.redact(&e.to_string())
+                )
+            })?;
+        let status = resp.status();
+        let body_val: Value = resp.json().await.unwrap_or(Value::Null);
+        if !status.is_success() {
+            return Err(format!(
+                "Discord sendFileMessage HTTP {}: {}",
+                status.as_u16(),
+                self.redact(&body_val.to_string())
+            ));
+        }
+        Ok(body_val["id"].as_str().unwrap_or("").to_owned())
+    }
+
     pub async fn send_chunked_message(
         &self,
         channel_id: &str,
@@ -261,6 +322,24 @@ impl DiscordClient {
         reply_to_message_id: Option<&str>,
     ) -> Result<Vec<String>, String> {
         let chunks = chunk_telegram_text(text, DISCORD_CHUNK_CHARS);
+        if chunks.len() > crate::telegram::MAX_INLINE_CHUNKS {
+            let caption = format!(
+                "Full response attached as response.md ({} chars).",
+                text.chars().count()
+            );
+            if let Ok(id) = self
+                .send_file_message(
+                    channel_id,
+                    "response.md",
+                    text.as_bytes(),
+                    Some(&caption),
+                    reply_to_message_id,
+                )
+                .await
+            {
+                return Ok(vec![id]);
+            }
+        }
         let mut ids = Vec::with_capacity(chunks.len());
         for (idx, chunk) in chunks.iter().enumerate() {
             let reply = if idx == 0 { reply_to_message_id } else { None };
@@ -488,5 +567,51 @@ mod tests {
         assert!(validate_url("http://evil.example.com", &["https"], &["http"]).is_err());
         assert!(validate_url("ws://127.0.0.1:9000", &["wss"], &["ws"]).is_ok());
         assert!(validate_url("ws://evil.example.com", &["wss"], &["ws"]).is_err());
+    }
+
+    #[tokio::test]
+    async fn long_discord_replies_over_eight_chunks_upload_markdown_file() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut req = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&buf[..n]);
+                if req.windows(4).any(|w| w == b"--\r\n") {
+                    break;
+                }
+            }
+            let body = r#"{"id":"999001"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            String::from_utf8_lossy(&req).into_owned()
+        });
+
+        let client = DiscordClient::new("bot-tok", format!("http://{addr}")).unwrap();
+        let long_md = (0..10)
+            .map(|i| format!("Part {i}: {}\n\n", "y".repeat(1850)))
+            .collect::<String>();
+        let ids = client
+            .send_chunked_message("12345", &long_md, None)
+            .await
+            .expect("send_file_message");
+        assert_eq!(ids, vec!["999001".to_owned()]);
+        let captured = server.await.expect("server");
+        assert!(captured.starts_with("POST /channels/12345/messages "));
+        assert!(captured.contains("multipart/form-data"));
+        assert!(captured.contains("filename=\"response.md\""));
+        assert!(captured.contains("Part 9:"));
     }
 }

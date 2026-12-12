@@ -586,6 +586,17 @@ impl ApprovalPolicy {
         if hardline.blocked || check_sudo_stdin_guard(command, &env).is_some() {
             return Verdict::Deny;
         }
+        // Upstream #163453: unattended turns (cron, single-query headless) cannot merge PRs,
+        // publish releases, mutate via GitHub API, or push to main/master even when approvals are
+        // off or `cron_mode`/`single_query_mode` is `approve`.
+        if self.unattended().is_some()
+            && crate::approval_detect::unattended_shipping::detect_unattended_shipping_command(
+                command, &env,
+            )
+            .is_some()
+        {
+            return Verdict::Deny;
+        }
         let unread = !hardline.complete;
         if self.approves_all() {
             // No bypass reads past what the scanners could not: that needs a person.
@@ -1726,5 +1737,89 @@ mod tests {
         ] {
             assert_eq!(policy.decide(&command(text)), Verdict::Allow, "{text}");
         }
+    }
+
+    #[test]
+    fn hardline_catches_shell_c_extra_flags_and_new_wrappers() {
+        let yolo = ApprovalPolicy::new(ApprovalSettings {
+            approve_all: true,
+            ..ApprovalSettings::default()
+        });
+        for cmd in [
+            "sh -c -x 'reboot'",
+            "bash -c -e 'rm -rf /'",
+            "bash -c -o nounset 'reboot'",
+            "sh -c -- 'reboot'",
+            "prlimit --nofile=1024 reboot",
+            "prlimit -n 1024 rm -rf /",
+            "flock /tmp/x reboot",
+            "flock -n /tmp/x rm -rf /",
+            "unbuffer reboot",
+            "unbuffer -p rm -rf /",
+            "screen -dm reboot",
+            "screen -dmS job rm -rf /",
+        ] {
+            assert_eq!(
+                yolo.decide(&command(cmd)),
+                Verdict::Deny,
+                "hardline must block: {cmd}"
+            );
+        }
+        // Query/non-executing modes stay allowed.
+        for safe in ["screen -ls", "prlimit -p 1234", "flock /tmp/x echo ok"] {
+            assert_eq!(yolo.decide(&command(safe)), Verdict::Allow, "{safe}");
+        }
+    }
+
+    #[test]
+    fn unattended_turns_cannot_ship_code_even_with_approve_or_yolo() {
+        let unattended_approve = ApprovalPolicy::new(ApprovalSettings {
+            approve_all: true,
+            ..ApprovalSettings::default()
+        });
+        unattended_approve.set_unattended(true);
+
+        for cmd in [
+            "gh pr merge 60 --squash --delete-branch",
+            "git push origin main",
+            "git push origin HEAD:refs/heads/master",
+            "git push",
+            "gh release create v1.0.0",
+            "gh api -X POST repos/o/r/pulls/1/merge",
+            "sh -c 'gh pr merge 61'",
+        ] {
+            assert_eq!(
+                unattended_approve.decide(&command(cmd)),
+                Verdict::Deny,
+                "unattended turn must block: {cmd}"
+            );
+        }
+        // Safe non-default branch push and read-only gh calls remain allowed in unattended approve mode.
+        for safe in [
+            "git push origin feat/nightly-report",
+            "git push --dry-run origin main",
+            "gh pr view 60",
+            "gh api repos/o/r/pulls",
+        ] {
+            assert_eq!(
+                unattended_approve.decide(&command(safe)),
+                Verdict::Allow,
+                "unattended turn should allow: {safe}"
+            );
+        }
+
+        // Interactive turns (`unattended == None`) are unaffected.
+        let interactive_yolo = ApprovalPolicy::new(ApprovalSettings {
+            approve_all: true,
+            ..ApprovalSettings::default()
+        });
+        assert_eq!(
+            interactive_yolo.decide(&command("git push origin main")),
+            Verdict::Allow
+        );
+        assert_eq!(
+            interactive_yolo.decide(&command("gh pr merge 60 --squash")),
+            Verdict::Allow
+        );
     }
 }

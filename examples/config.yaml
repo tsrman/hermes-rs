@@ -218,10 +218,19 @@ display:
   resume_max_assistant_lines: 6
   resume_skip_tool_only: true
 
+  # Сигналы терминала (OSC 7501 статус работы и OSC 7577 подсказка `--resume` для мультиплексоров):
+  program_status: true
+  program_resume: true
+
 
 # ------------------------------------------------------------------------------
-# 9. Сжатие контекста (`compression`) и вспомогательные модели (`auxiliary`)
+# 9. Prompt caching (`prompt_caching`), сжатие контекста (`compression`) и `auxiliary`
 # ------------------------------------------------------------------------------
+prompt_caching:
+  # TTL кэша промпта: auto (1h для интерактивных чатов, 5m для oneshot/cron/субагентов),
+  # 5m, 1h или off (отключить заголовки/метки кэширования).
+  cache_ttl: auto
+
 compression:
   enabled: true
   # Доля заполнения контекстного окна для запуска автосжатия (0.0..1.0; по умолчанию 0.5).
@@ -525,6 +534,7 @@ vision:
 #       free_response_channels: []        # ID чатов/групп, где бот отвечает без @упоминания
 #       poll_timeout: 30                  # long-polling timeout (1..=60 сек)
 #       stream_edits: true                # плавное редактирование ответа во время генерации
+#       dm_threads: separate              # "shared" — единая сессия во всех DM-тредах пользователя
 #
 #   discord:
 #     enabled: false
