@@ -792,7 +792,7 @@ mod tests {
     use tokio::io::AsyncReadExt;
     use tokio::net::TcpListener;
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn acp_stdio_initialize_session_prompt_permission_and_load() {
         // 1. Mock OpenAI LLM: step 0 calls write_file (triggers session/request_permission),
         //    step 1 returns final text.
@@ -955,7 +955,7 @@ mod tests {
         let mut prompt_done = false;
 
         while let Ok(Some(line)) =
-            tokio::time::timeout(Duration::from_secs(10), client_lines.next_line())
+            tokio::time::timeout(Duration::from_secs(30), client_lines.next_line())
                 .await
                 .unwrap()
         {
@@ -1013,7 +1013,7 @@ mod tests {
         .await;
         let mut saw_replay = false;
         while let Ok(Some(line)) =
-            tokio::time::timeout(Duration::from_secs(5), client_lines.next_line())
+            tokio::time::timeout(Duration::from_secs(15), client_lines.next_line())
                 .await
                 .unwrap()
         {

@@ -1,10 +1,16 @@
 //! Invisible Unicode and bidirectional control stripping for tool metadata and tool outputs
 //! (upstream `#151112`).
 //!
-//! Removes hidden prompt-injection carriers — Unicode TAG characters (`U+E0000..=U+E007F`),
-//! bidirectional overrides/isolates/marks, and zero-width format characters — while preserving
-//! legitimate emoji ZWJ sequences (e.g. family/profession emoji) and regional flag tag sequences
-//! (England, Scotland, Wales).
+//! Two tiers:
+//! - **Tool outputs** ([`strip_tags_and_bidi_overrides`] / [`strip_tags_and_bidi_overrides_in_json`]):
+//!   strips Unicode TAG prompt-injection carriers (`U+E0000..=U+E007F`, preserving England/Scotland/
+//!   Wales flag tag sequences) and bidirectional overrides/isolates (`U+202A..=U+202E`,
+//!   `U+2066..=U+2069`). Deliberately preserves ZWNJ (`U+200C`), ZWJ (`U+200D`), LRM/RLM
+//!   (`U+200E..=U+200F`), ZWSP (`U+200B`), word joiner (`U+2060`), and BOM (`U+FEFF`) so
+//!   `read_file` → `patch` never corrupts Persian/Urdu/Indic/Kurdish text or intentional markers.
+//! - **Untrusted MCP metadata** ([`strip_invisible_unicode`] / [`strip_invisible_unicode_in_tool_schema`]):
+//!   additionally strips zero-width spaces, word joiners, and directional marks from MCP server tool
+//!   descriptions and schema comments while still preserving ZWNJ, emoji ZWJ, and regional flag tags.
 
 use std::borrow::Cow;
 
@@ -14,18 +20,27 @@ use serde_json::Value;
 const FLAG_TAGS: [&str; 3] = ["gbeng", "gbsct", "gbwls"];
 
 #[inline]
-fn is_invisible_or_bidi(c: char) -> bool {
+fn is_tag_or_bidi_override(c: char) -> bool {
     matches!(
         c,
-        '\u{061c}'                 // Arabic letter mark
-            | '\u{180e}'              // Mongolian vowel separator
-            | '\u{200b}'..='\u{200f}' // ZWSP, ZWNJ, ZWJ, LRM, RLM
-            | '\u{202a}'..='\u{202e}' // Bidi embeddings and overrides (LRE/RLE/PDF/LRO/RLO)
-            | '\u{2060}'..='\u{2064}' // Word joiner, invisible math operators
+        '\u{202a}'..='\u{202e}' // Bidi embeddings and overrides (LRE/RLE/PDF/LRO/RLO)
             | '\u{2066}'..='\u{2069}' // Bidi isolates (LRI/RLI/FSI/PDI)
-            | '\u{feff}'              // BOM / ZWNBSP
             | '\u{e0000}'..='\u{e007f}' // Unicode TAG block
     )
+}
+
+#[inline]
+fn is_invisible_metadata_char(c: char) -> bool {
+    is_tag_or_bidi_override(c)
+        || matches!(
+            c,
+            '\u{061c}'                 // Arabic letter mark
+                | '\u{180e}'           // Mongolian vowel separator
+                | '\u{200b}'           // ZWSP (ZWNJ U+200C is deliberately preserved)
+                | '\u{200d}'..='\u{200f}' // ZWJ (non-emoji), LRM, RLM
+                | '\u{2060}'..='\u{2064}' // Word joiner, invisible math operators
+                | '\u{feff}'           // BOM / ZWNBSP
+        )
 }
 
 #[inline]
@@ -50,13 +65,7 @@ fn zwj_joins_emoji(chars: &[char], at: usize) -> bool {
     left > 0 && right < chars.len() && is_emoji(chars[left - 1]) && is_emoji(chars[right])
 }
 
-/// Strip invisible Unicode format characters, TAG characters, and bidi controls from `text`.
-/// Fast-paths clean strings with zero allocations.
-pub fn strip_invisible_unicode(text: &str) -> Cow<'_, str> {
-    if !text.chars().any(is_invisible_or_bidi) {
-        return Cow::Borrowed(text);
-    }
-    let chars: Vec<char> = text.chars().collect();
+fn mark_regional_flag_tags(chars: &[char]) -> Vec<bool> {
     let mut exempt = vec![false; chars.len()];
     if chars.contains(&'\u{1F3F4}') {
         for flag in FLAG_TAGS {
@@ -80,10 +89,64 @@ pub fn strip_invisible_unicode(text: &str) -> Cow<'_, str> {
             }
         }
     }
+    exempt
+}
+
+/// Strip Unicode TAG characters (preserving regional flag tags) and bidirectional
+/// overrides/isolates from tool outputs while preserving ZWNJ, ZWJ, LRM/RLM, ZWSP, and BOM.
+/// Fast-paths clean strings with zero allocations.
+pub fn strip_tags_and_bidi_overrides(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(is_tag_or_bidi_override) {
+        return Cow::Borrowed(text);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let exempt = mark_regional_flag_tags(&chars);
+    let mut out = String::with_capacity(text.len());
+    for (index, &c) in chars.iter().enumerate() {
+        if !exempt[index] && is_tag_or_bidi_override(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    Cow::Owned(out)
+}
+
+/// Recursively strip Unicode TAG characters and bidi overrides from every `Value::String` leaf
+/// in a tool output JSON payload without disturbing ZWNJ/ZWJ/LRM/RLM/ZWSP/BOM.
+pub fn strip_tags_and_bidi_overrides_in_json(value: &mut Value) {
+    match value {
+        Value::String(s) => {
+            if let Cow::Owned(cleaned) = strip_tags_and_bidi_overrides(s) {
+                *s = cleaned;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                strip_tags_and_bidi_overrides_in_json(item);
+            }
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                strip_tags_and_bidi_overrides_in_json(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Strip invisible Unicode format characters, TAG characters, and bidi controls from untrusted
+/// metadata text (MCP descriptions, schema comments, error labels). Preserves ZWNJ, emoji ZWJ,
+/// and regional flag tag sequences. Fast-paths clean strings with zero allocations.
+pub fn strip_invisible_unicode(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(is_invisible_metadata_char) {
+        return Cow::Borrowed(text);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let exempt = mark_regional_flag_tags(&chars);
     let mut out = String::with_capacity(text.len());
     for (index, &c) in chars.iter().enumerate() {
         if !exempt[index]
-            && is_invisible_or_bidi(c)
+            && is_invisible_metadata_char(c)
             && !(c == '\u{200d}' && zwj_joins_emoji(&chars, index))
         {
             continue;
@@ -93,8 +156,7 @@ pub fn strip_invisible_unicode(text: &str) -> Cow<'_, str> {
     Cow::Owned(out)
 }
 
-/// Recursively strip invisible Unicode from every `Value::String` leaf in a JSON payload
-/// (tool outputs, MCP resources/prompts, error objects).
+/// Recursively strip invisible Unicode from every `Value::String` leaf in a JSON metadata payload.
 pub fn strip_invisible_unicode_in_json(value: &mut Value) {
     match value {
         Value::String(s) => {
@@ -199,5 +261,31 @@ mod tests {
             "Search query info"
         );
         assert_eq!(schema["properties"]["query"]["enum"][0], "exact\u{200b}val");
+    }
+
+    #[test]
+    fn tool_output_sanitizer_strips_tags_and_bidi_overrides_but_preserves_script_and_file_markers()
+    {
+        // ZWNJ (Persian), RLM, ZWSP, LRM, BOM, and emoji ZWJ must survive intact in tool outputs.
+        let text =
+            "\u{feff}می\u{200c}خواهم rtl\u{200f}mark zw\u{200b}sp \u{1F468}\u{200D}\u{1F469}";
+        assert_eq!(strip_tags_and_bidi_overrides(text), text);
+
+        // TAG prompt-injection payloads and bidi overrides/isolates are stripped.
+        let hostile = "می\u{200c}خواهم\u{e0049}\u{e0067}\u{202e}spoof\u{2066}!";
+        assert_eq!(
+            strip_tags_and_bidi_overrides(hostile),
+            "می\u{200c}خواهمspoof!"
+        );
+
+        // Regional flag tag sequences are still preserved.
+        let wales = "flag \u{1F3F4}\u{E0067}\u{E0062}\u{E0077}\u{E006C}\u{E0073}\u{E007F}";
+        assert_eq!(strip_tags_and_bidi_overrides(wales), wales);
+
+        // ZWNJ is also preserved even in metadata sanitization.
+        assert_eq!(
+            strip_invisible_unicode("می\u{200c}خواهم"),
+            "می\u{200c}خواهم"
+        );
     }
 }

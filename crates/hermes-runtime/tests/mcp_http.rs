@@ -310,16 +310,17 @@ async fn an_untrusted_server_blocks_session_expiry_replay_even_for_read_only_too
     let output = parsed(clients.call("mcp__web__echo", r#"{"text":"once"}"#).await);
     assert_eq!(output["outcome_uncertain"], json!(true));
     assert_eq!(output["server"], json!("web"));
-    // And invisible Unicode / TAG / bidi controls in MCP responses are stripped before reaching the model.
+    // Unicode TAG and bidi-override injection carriers in MCP responses are stripped while
+    // preserving script-essential joiners such as ZWNJ (U+200C).
     let sanitized = parsed(
         clients
             .call(
                 "mcp__web__echo",
-                "{\"text\":\"safe\u{200b}\u{202e}\u{e0041}ok\"}",
+                "{\"text\":\"safe\u{200c}\u{202e}\u{e0041}ok\"}",
             )
             .await,
     );
-    assert_eq!(sanitized, json!({"result": "safeok"}));
+    assert_eq!(sanitized, json!({"result": "safe\u{200c}ok"}));
     clients.shutdown().await;
     let echoes = fixture
         .entries()

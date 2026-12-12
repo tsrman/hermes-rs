@@ -2295,7 +2295,7 @@ impl McpClients {
     }
 
     fn maybe_spillover(&self, rendered: &str, tool_call_id: &str) -> String {
-        let cleaned = crate::unicode_sanitize::strip_invisible_unicode(rendered);
+        let cleaned = crate::unicode_sanitize::strip_tags_and_bidi_overrides(rendered);
         maybe_persist_mcp_result(
             &cleaned,
             tool_call_id,

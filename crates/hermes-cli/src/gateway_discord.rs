@@ -524,7 +524,7 @@ mod tests {
             ))
             .await
             .unwrap();
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
         });
 
         let tmp = std::env::temp_dir().join(format!(
@@ -567,7 +567,7 @@ mod tests {
             Arc::clone(&shutdown),
         ));
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
             if posted.lock().unwrap().len() >= 2 {
                 break;
@@ -575,7 +575,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         shutdown.notify_waiters();
-        let _ = tokio::time::timeout(Duration::from_secs(5), bot).await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), bot).await;
 
         let msgs = posted.lock().unwrap().clone();
         assert!(

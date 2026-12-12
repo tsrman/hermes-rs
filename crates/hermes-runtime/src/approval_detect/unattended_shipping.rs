@@ -98,8 +98,9 @@ fn classify_segment_tokens(tokens: &[String]) -> Option<&'static str> {
 }
 
 fn check_git(args: &[String]) -> Option<&'static str> {
-    // Skip git global options before the subcommand.
+    // Walk git global options before the subcommand, tracking `-c` / `--config-env` push overrides.
     let mut i = 0;
+    let mut has_push_config_override = false;
     while i < args.len() {
         let tok = args[i].as_str();
         if tok == "--" {
@@ -108,14 +109,24 @@ fn check_git(args: &[String]) -> Option<&'static str> {
         if !tok.starts_with('-') {
             break;
         }
-        if matches!(
+        if tok == "-c" || tok == "--config-env" {
+            if let Some(val) = args.get(i + 1) {
+                if is_push_config_key(val) {
+                    has_push_config_override = true;
+                }
+            }
+            i += 2;
+        } else if let Some(val) = tok
+            .strip_prefix("--config-env=")
+            .or_else(|| tok.strip_prefix("-c").filter(|s| !s.is_empty()))
+        {
+            if is_push_config_key(val) {
+                has_push_config_override = true;
+            }
+            i += 1;
+        } else if matches!(
             tok,
-            "-C" | "-c"
-                | "--git-dir"
-                | "--work-tree"
-                | "--namespace"
-                | "--super-prefix"
-                | "--config-env"
+            "-C" | "--git-dir" | "--work-tree" | "--namespace" | "--super-prefix"
         ) {
             i += 2;
         } else {
@@ -123,6 +134,9 @@ fn check_git(args: &[String]) -> Option<&'static str> {
         }
     }
     let subcmd = args.get(i)?.to_ascii_lowercase();
+    if subcmd == "config" {
+        return check_git_config(&args[i + 1..]);
+    }
     if subcmd != "push" {
         return None;
     }
@@ -158,6 +172,9 @@ fn check_git(args: &[String]) -> Option<&'static str> {
         positionals.push(tok);
         j += 1;
     }
+    if has_push_config_override {
+        return Some("git push with push config override in unattended turn");
+    }
     if all_or_mirror {
         return Some("git push --all/--mirror in unattended turn");
     }
@@ -167,13 +184,84 @@ fn check_git(args: &[String]) -> Option<&'static str> {
     }
     for refspec in &positionals[1..] {
         if refspec_targets_default_branch(refspec) {
-            return Some("git push to main/master in unattended turn");
+            return Some("git push to main/master or unresolved refspec in unattended turn");
         }
     }
     None
 }
 
+fn is_push_config_key(spec: &str) -> bool {
+    let key = spec
+        .split_once('=')
+        .map_or(spec, |(k, _)| k)
+        .trim()
+        .to_ascii_lowercase();
+    if key.contains('$') || key.contains('`') {
+        return true;
+    }
+    key == "push.default"
+        || key == "push.autosetupremote"
+        || (key.starts_with("remote.") && key.ends_with(".push"))
+}
+
+fn check_git_config(args: &[String]) -> Option<&'static str> {
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut after_double_dash = false;
+    let mut i = 0;
+    while i < args.len() {
+        let tok = args[i].as_str();
+        if !after_double_dash && tok == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if !after_double_dash && tok.starts_with('-') {
+            if matches!(
+                tok,
+                "--get"
+                    | "--get-all"
+                    | "--get-regexp"
+                    | "--get-urlmatch"
+                    | "--list"
+                    | "-l"
+                    | "--unset"
+                    | "--unset-all"
+                    | "--remove-section"
+                    | "--rename-section"
+            ) {
+                return None;
+            }
+            if matches!(tok, "-f" | "--file" | "--blob" | "--type" | "--default") {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        positionals.push(tok);
+        i += 1;
+    }
+    // Setting a key (`git config <key> <value>` or `git config set <key> <value>`).
+    let (key_idx, min_len) = if positionals
+        .first()
+        .is_some_and(|s| s.eq_ignore_ascii_case("set"))
+    {
+        (1, 3)
+    } else {
+        (0, 2)
+    };
+    if positionals.len() >= min_len && is_push_config_key(positionals[key_idx]) {
+        return Some("git config modifying push refspec/default in unattended turn");
+    }
+    None
+}
+
 fn refspec_targets_default_branch(refspec: &str) -> bool {
+    // Fail closed on shell expansions (`$VAR`, `$(...)`, backticks) and wildcard globs that could
+    // resolve to `main`/`master` or `HEAD` at runtime.
+    if refspec.contains('$') || refspec.contains('`') || refspec.contains('*') {
+        return true;
+    }
     let target = match refspec.split_once(':') {
         Some((_, dst)) => dst,
         None => refspec,
@@ -182,10 +270,14 @@ fn refspec_targets_default_branch(refspec: &str) -> bool {
         .trim_start_matches('+')
         .strip_prefix("refs/heads/")
         .unwrap_or_else(|| target.trim_start_matches('+'));
-    matches!(
-        normalized.to_ascii_lowercase().as_str(),
-        "main" | "master" | "head"
-    )
+    let lower = normalized.to_ascii_lowercase();
+    matches!(lower.as_str(), "main" | "master" | "head" | "@")
+        || lower.starts_with("@{")
+        || lower.starts_with("@~")
+        || lower.starts_with("@^")
+        || lower.starts_with("head~")
+        || lower.starts_with("head^")
+        || lower.starts_with("head@{")
 }
 
 fn check_gh(args: &[String]) -> Option<&'static str> {
@@ -386,6 +478,17 @@ mod tests {
             "git push origin",
             "git push --all origin",
             "git push --mirror origin",
+            "git push origin $(git branch --show-current)",
+            "git push origin \"$(git rev-parse --abbrev-ref HEAD)\"",
+            "git push origin `git branch --show-current`",
+            "b=main; git push origin $b",
+            "git push origin @",
+            "git push origin HEAD:refs/heads/@",
+            "git push origin refs/heads/*",
+            "git -c remote.origin.push=refs/heads/feature:refs/heads/main push origin feature",
+            "git -c push.default=matching push origin feature",
+            "git config remote.origin.push refs/heads/feature:refs/heads/main",
+            "git config --local push.default matching",
             "sh -c 'gh pr merge 61'",
             "bash -c -e 'git push origin main'",
             "sudo gh pr merge 62",
@@ -409,6 +512,8 @@ mod tests {
             "git push --dry-run origin main",
             "git push origin feat/my-branch",
             "git push origin HEAD:refs/heads/feat/my-branch",
+            "git config --get remote.origin.push",
+            "git config user.name 'Hermes Bot'",
             "gh pr list",
             "gh pr view 60",
             "gh release list",
