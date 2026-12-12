@@ -2183,4 +2183,34 @@ mod limit_tests {
         assert_eq!(res["entries"], json!(["README.md", "src/"]));
         assert_eq!(res["content"], "README.md\nsrc/");
     }
+
+    #[tokio::test]
+    async fn read_file_and_patch_preserve_zwnj_rlm_and_zwsp_through_tool_sanitization() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let original = "می\u{200c}خواهم\nrtl\u{200f}mark\nzw\u{200b}sp\n";
+        std::fs::write(dir.path().join("i18n.txt"), original).expect("write");
+        let mut ws = FileWorkspace::new(dir.path(), None);
+
+        let mut read_out = ws.read(&json!({"path": "i18n.txt"}).to_string());
+        crate::unicode_sanitize::strip_tags_and_bidi_overrides_in_json(&mut read_out);
+        let shown = read_out["content"].as_str().expect("content");
+        assert!(shown.contains("می\u{200c}خواهم"), "ZWNJ lost: {shown:?}");
+        assert!(shown.contains("rtl\u{200f}mark"), "RLM lost: {shown:?}");
+        assert!(shown.contains("zw\u{200b}sp"), "ZWSP lost: {shown:?}");
+
+        let patch_args = json!({
+            "path": "i18n.txt",
+            "old_string": "می\u{200c}خواهم\nrtl\u{200f}mark",
+            "new_string": "می\u{200c}خواهم!\nrtl\u{200f}MARK"
+        })
+        .to_string();
+        let patch_out = ws
+            .edit(PATCH, &patch_args, Some(30), None, &mut |_| async {
+                ApprovalDecision::Approved
+            })
+            .await;
+        assert_eq!(patch_out["success"], true, "patch failed: {patch_out}");
+        let after = std::fs::read_to_string(dir.path().join("i18n.txt")).expect("read after");
+        assert_eq!(after, "می\u{200c}خواهم!\nrtl\u{200f}MARK\nzw\u{200b}sp\n");
+    }
 }

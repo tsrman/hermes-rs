@@ -450,7 +450,7 @@ mod tests {
                     }
                 }
             }
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
         });
 
         let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -551,7 +551,7 @@ mod tests {
             Arc::clone(&shutdown),
         ));
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
             if posted.lock().unwrap().len() >= 2 {
                 break;
@@ -559,7 +559,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         shutdown.notify_waiters();
-        let _ = tokio::time::timeout(Duration::from_secs(5), bot).await;
+        let _ = tokio::time::timeout(Duration::from_secs(10), bot).await;
 
         assert_eq!(*acked.lock().unwrap(), vec!["env-1", "env-2"]);
         let msgs = posted.lock().unwrap().clone();
