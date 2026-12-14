@@ -1664,7 +1664,8 @@ fn pdf_coverage_note(pages: &[&str], display_path: &str) -> String {
 Those pages are likely scanned images (or blank) — their content is MISSING from the extracted text below, \
 even where section headers appear with empty bodies. Unreadable gaps, each labeled with the last text extracted before it:\n\
 {}\n\
-Decide which gaps you actually need — do NOT OCR or render everything. For the gaps that matter, render just that range with \
+Decide which gaps you actually need — do NOT OCR or render everything. For the gaps that matter, use `execute_code` with \
+`from hermes_tools import pdf_extract_images, vision_analyze` (pure-Rust, works without Poppler/Python), or render with \
 `pdftoppm -jpeg -r 150 -f <first> -l <last> {} $TMPDIR/page` and inspect each image with the vision_analyze tool, or use the \
 ocr-and-documents skill (marker-pdf) for bulk OCR of large ranges.]\n",
         gap_lines.join("\n"),
@@ -1697,7 +1698,8 @@ fn extract_pdf(data: &[u8], display_path: &str) -> Result<String, String> {
                     let quoted = shell_single_quote(display_path);
                     return Ok(format!(
                         "[NEEDS OCR: all {} pages of this PDF are scanned images with no text layer — their content is MISSING below. \
-If the missing pages matter: render just those pages with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
+If the missing pages matter: extract embedded page images in `execute_code` via `from hermes_tools import pdf_extract_images, vision_analyze` \
+(works on all platforms without Poppler), or render with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
 and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n",
                         pages.len()
                     ));
@@ -1728,14 +1730,16 @@ and inspect via vision_analyze, or check whether an OCR skill is available (skil
     if !pages.is_empty() {
         return Ok(format!(
             "[NEEDS OCR: all {} pages of this PDF are scanned images with no text layer — their content is MISSING below. \
-If the missing pages matter: render just those pages with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
+If the missing pages matter: extract embedded page images in `execute_code` via `from hermes_tools import pdf_extract_images, vision_analyze` \
+(works on all platforms without Poppler), or render with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
 and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n",
             pages.len()
         ));
     }
     Ok(format!(
         "[NEEDS OCR: pages unknown of this PDF are scanned images with no text layer (or `pdftotext` is not installed) — their content is MISSING below. \
-If the missing pages matter: render just those pages with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
+If the missing pages matter: extract embedded page images in `execute_code` via `from hermes_tools import pdf_extract_images, vision_analyze` \
+(works on all platforms without Poppler), or render just those pages with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
 and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n"
     ))
 }

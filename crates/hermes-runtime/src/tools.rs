@@ -141,7 +141,7 @@ fn read_file_schema() -> Value {
         "type": "function",
         "function": {
             "name": READ_FILE,
-            "description": "Read a text file, directory listing, or extractable document within the current working directory with line numbers. Pass a directory path to list its entries, or `tail` to read the last N lines of a file. Auto-extracts .ipynb, Office (.docx/.xlsx/.pptx), PDF, and SQLite (.db/.sqlite/.sqlite3) into readable paginated text, and loads images (PNG/JPEG/GIF/WebP) for vision inspection.",
+            "description": "Read a text file, directory listing, or extractable document within the current working directory with line numbers. Pass a directory path to list its entries, or `tail` to read the last N lines of a file. Auto-extracts .ipynb, Office (.docx/.xlsx/.pptx), PDF, and SQLite (.db/.sqlite/.sqlite3) into readable paginated text, and loads images (PNG/JPEG/GIF/WebP) for vision inspection. To create or modify Office documents (.xlsx/.docx/.pptx), query SQLite programmatically, or batch-OCR scanned PDFs, use `execute_code` (`hermes_tools`).",
             "parameters": {
                 "type": "object",
                 "properties": {

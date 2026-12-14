@@ -280,6 +280,7 @@ pub(crate) async fn execute(
     };
     let image_url = args
         .get("image_url")
+        .or_else(|| args.get("path"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("");
@@ -343,15 +344,20 @@ pub(crate) async fn execute(
             }]
         });
         return match route.provider.complete(&request, |_| {}).await {
-            Ok(completion) => json!({
-                "success": true,
-                "analysis": completion.content,
-                "model_used": route.model,
-                "mime_type": loaded.mime_type,
-                "image_size_bytes": loaded.size_bytes
-            }),
+            Ok(completion) => {
+                let analysis =
+                    crate::unicode_sanitize::strip_tags_and_bidi_overrides(&completion.content)
+                        .into_owned();
+                json!({
+                    "success": true,
+                    "analysis": analysis,
+                    "model_used": route.model,
+                    "mime_type": loaded.mime_type,
+                    "image_size_bytes": loaded.size_bytes
+                })
+            }
             Err(err) => {
-                let msg = format!("Auxiliary vision call failed: {err:?}");
+                let msg = format!("Vision model call failed: {err:?}");
                 json!({"success": false, "error": msg, "analysis": msg})
             }
         };
