@@ -27,6 +27,30 @@ const MAX_PAGE_TREE_DEPTH: usize = 32;
 const MAX_XOBJECT_DEPTH: usize = 8;
 const MAX_BFRANGE_SPAN: u32 = 65_536;
 const MAX_PARSE_DEPTH: usize = 64;
+const MAX_EXTRACTED_IMAGE_BYTES: usize = 15 * 1024 * 1024;
+const MAX_TOTAL_EXTRACTED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_IMAGE_DIMENSION: u32 = 10_000;
+const MIN_SIGNIFICANT_IMAGE_DIM: u32 = 16;
+
+/// One raster image extracted from a PDF page (JPEG directly from `/DCTDecode`, or PNG encoded
+/// from `/FlateDecode`/raw `/DeviceRGB`, `/DeviceGray`, or `/DeviceCMYK` streams).
+pub(crate) struct ExtractedPdfImage {
+    pub page: usize,
+    pub index: usize,
+    pub mime_type: &'static str,
+    pub ext: &'static str,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+}
+
+/// Result of pure-Rust PDF image extraction.
+pub(crate) struct PureRustPdfImagesResult {
+    pub page_count: usize,
+    pub images: Vec<ExtractedPdfImage>,
+    pub skipped_unsupported: usize,
+    pub truncated: bool,
+}
 
 /// Result of pure-Rust PDF text extraction, including whether resource safety limits caused
 /// extraction to stop early.
@@ -173,6 +197,457 @@ pub(crate) fn extract_pdf_pages_pure_rust(data: &[u8]) -> Vec<String> {
     extract_pdf_pure_rust_full(data).pages
 }
 
+/// Extract embedded raster images (`/DCTDecode` JPEG and `/FlateDecode`/raw Gray/RGB/CMYK
+/// encoded as PNG) from PDF pages in pure Rust for OCR via `vision_analyze`.
+pub(crate) fn extract_pdf_images_pure_rust(
+    data: &[u8],
+    pages_filter: Option<&[usize]>,
+    max_images: usize,
+) -> PureRustPdfImagesResult {
+    let cap = max_images.clamp(1, 50);
+    let mut budget = PdfBudget::new();
+    let doc = PdfDoc::parse(data, &mut budget);
+    let pages = doc.collect_pages(&mut budget);
+    let page_count = pages.len();
+    let mut images = Vec::new();
+    let mut skipped_unsupported = 0usize;
+    let mut total_bytes = 0usize;
+    let mut truncated = budget.truncated;
+
+    for (page_idx, page) in pages.iter().enumerate() {
+        let page_num = page_idx + 1;
+        if let Some(filter) = pages_filter {
+            if !filter.contains(&page_num) {
+                continue;
+            }
+        }
+        if !budget.check_deadline() || images.len() >= cap {
+            if images.len() >= cap {
+                truncated = true;
+            }
+            break;
+        }
+        let mut page_img_idx = 0usize;
+        let mut visited_ids: HashSet<u32> = HashSet::new();
+        let mut ctx = ImageExtractCtx {
+            doc: &doc,
+            budget: &mut budget,
+            cap,
+            total_bytes: &mut total_bytes,
+            images: &mut images,
+            skipped_unsupported: &mut skipped_unsupported,
+            truncated: &mut truncated,
+        };
+        ctx.collect_from_resources(
+            page_num,
+            &page.resources,
+            0,
+            &mut visited_ids,
+            &mut page_img_idx,
+        );
+    }
+
+    if budget.truncated {
+        truncated = true;
+    }
+
+    PureRustPdfImagesResult {
+        page_count,
+        images,
+        skipped_unsupported,
+        truncated,
+    }
+}
+
+struct ImageExtractCtx<'a> {
+    doc: &'a PdfDoc<'a>,
+    budget: &'a mut PdfBudget,
+    cap: usize,
+    total_bytes: &'a mut usize,
+    images: &'a mut Vec<ExtractedPdfImage>,
+    skipped_unsupported: &'a mut usize,
+    truncated: &'a mut bool,
+}
+
+impl<'a> ImageExtractCtx<'a> {
+    fn collect_from_resources(
+        &mut self,
+        page_num: usize,
+        resources: &BTreeMap<String, PdfObj>,
+        depth: usize,
+        visited_ids: &mut HashSet<u32>,
+        page_img_idx: &mut usize,
+    ) {
+        if depth > MAX_XOBJECT_DEPTH || !self.budget.check_deadline() {
+            return;
+        }
+        let Some(xobj_dict) = resources
+            .get("XObject")
+            .and_then(|x| self.doc.resolve(x))
+            .and_then(PdfObj::as_dict)
+        else {
+            return;
+        };
+        for xobj_ref in xobj_dict.values() {
+            if !self.budget.check_deadline() {
+                *self.truncated = true;
+                return;
+            }
+            if self.images.len() >= self.cap {
+                *self.truncated = true;
+                return;
+            }
+            let Some((target_id, resolved)) = self.doc.resolve_with_id(xobj_ref) else {
+                continue;
+            };
+            if let Some(id) = target_id {
+                if !visited_ids.insert(id) {
+                    continue;
+                }
+            }
+            let PdfObj::Stream { dict, data } = resolved else {
+                continue;
+            };
+            let subtype = dict
+                .get("Subtype")
+                .and_then(|s| self.doc.resolve(s))
+                .and_then(PdfObj::as_name)
+                .unwrap_or("");
+            if subtype == "Form" {
+                if let Some(form_res) = dict
+                    .get("Resources")
+                    .and_then(|r| self.doc.resolve(r))
+                    .and_then(PdfObj::as_dict)
+                {
+                    self.collect_from_resources(
+                        page_num,
+                        form_res,
+                        depth + 1,
+                        visited_ids,
+                        page_img_idx,
+                    );
+                }
+                continue;
+            }
+            if subtype != "Image" {
+                continue;
+            }
+            // Skip 1-bit stencil / alpha masks.
+            if dict
+                .get("ImageMask")
+                .and_then(|v| self.doc.resolve(v))
+                .and_then(PdfObj::as_bool)
+                == Some(true)
+            {
+                continue;
+            }
+            let width = dict
+                .get("Width")
+                .and_then(|v| self.doc.resolve(v))
+                .and_then(PdfObj::as_int)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            let height = dict
+                .get("Height")
+                .and_then(|v| self.doc.resolve(v))
+                .and_then(PdfObj::as_int)
+                .and_then(|n| u32::try_from(n).ok())
+                .unwrap_or(0);
+            if width == 0
+                || height == 0
+                || (width < MIN_SIGNIFICANT_IMAGE_DIM && height < MIN_SIGNIFICANT_IMAGE_DIM)
+            {
+                continue;
+            }
+            if width > MAX_IMAGE_DIMENSION || height > MAX_IMAGE_DIMENSION {
+                *self.skipped_unsupported += 1;
+                continue;
+            }
+            let remaining = MAX_TOTAL_EXTRACTED_IMAGE_BYTES.saturating_sub(*self.total_bytes);
+            if remaining == 0 {
+                *self.truncated = true;
+                return;
+            }
+            let img_limit = MAX_EXTRACTED_IMAGE_BYTES.min(remaining);
+            match self.decode_image_stream(dict, data.clone(), resolved, width, height, img_limit) {
+                Some((mime_type, ext, bytes)) => {
+                    *self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+                    *page_img_idx += 1;
+                    self.images.push(ExtractedPdfImage {
+                        page: page_num,
+                        index: *page_img_idx,
+                        mime_type,
+                        ext,
+                        width,
+                        height,
+                        bytes,
+                    });
+                }
+                None => {
+                    *self.skipped_unsupported += 1;
+                }
+            }
+        }
+    }
+
+    fn decode_image_stream(
+        &mut self,
+        dict: &BTreeMap<String, PdfObj>,
+        data_range: Range<usize>,
+        stream_obj: &PdfObj,
+        width: u32,
+        height: u32,
+        img_limit: usize,
+    ) -> Option<(&'static str, &'static str, Vec<u8>)> {
+        let filters = self.doc.extract_filters(dict);
+        let parms = self.doc.extract_decode_parms(dict);
+
+        // Case 1: Embedded JPEG (`/DCTDecode` or `/DCT` as the final filter).
+        if filters
+            .last()
+            .is_some_and(|f| f == "DCTDecode" || f == "DCT")
+        {
+            let raw = self.doc.data.get(data_range)?;
+            if raw.len() > img_limit {
+                return None;
+            }
+            let mut buf = raw.to_vec();
+            for (idx, filter) in filters[..filters.len() - 1].iter().enumerate() {
+                if !self.budget.check_deadline() {
+                    return None;
+                }
+                match filter.as_str() {
+                    "FlateDecode" | "Fl" => {
+                        let inflated = inflate_zlib(&buf, img_limit)
+                            .or_else(|_| inflate_raw(&buf, img_limit))
+                            .ok()?;
+                        let parm = parms.get(idx).and_then(|p| p.as_ref());
+                        buf = if let Some(p) = parm {
+                            apply_predictor(&inflated, p).unwrap_or(inflated)
+                        } else {
+                            inflated
+                        };
+                    }
+                    "ASCIIHexDecode" | "AHx" => {
+                        buf = decode_ascii_hex(&buf, img_limit)?;
+                    }
+                    "ASCII85Decode" | "A85" => {
+                        buf = decode_ascii85(&buf, img_limit)?;
+                    }
+                    _ => return None,
+                }
+                if buf.len() > img_limit {
+                    return None;
+                }
+            }
+            if crate::file_tools::detect_image_mime(&buf) != Some("image/jpeg") {
+                return None;
+            }
+            return Some(("image/jpeg", "jpg", buf));
+        }
+
+        // Case 2: Raw / FlateDecode / ASCII85 / ASCIIHex raster image -> lossless PNG.
+        let bpc = dict
+            .get("BitsPerComponent")
+            .and_then(|v| self.doc.resolve(v))
+            .and_then(PdfObj::as_int)
+            .unwrap_or(8);
+        if bpc != 8 && bpc != 1 {
+            return None;
+        }
+        let color_kind = self.resolve_image_colorspace(dict)?;
+        let (src_channels, png_color_type, out_bpc) = match (color_kind, bpc) {
+            (ImageColorSpace::Gray, 8) => (1usize, 0u8, 8u8),
+            (ImageColorSpace::Gray, 1) => (1usize, 0u8, 1u8),
+            (ImageColorSpace::Rgb, 8) => (3usize, 2u8, 8u8),
+            (ImageColorSpace::Cmyk, 8) => (4usize, 2u8, 8u8),
+            _ => return None,
+        };
+        let row_bits = (width as usize)
+            .checked_mul(src_channels)?
+            .checked_mul(bpc as usize)?;
+        let src_row_bytes = row_bits.div_ceil(8);
+        let expected_raw = src_row_bytes.checked_mul(height as usize)?;
+        if expected_raw == 0 || expected_raw > MAX_EXTRACTED_IMAGE_BYTES {
+            return None;
+        }
+        let decoded = self.doc.decode_stream_obj(stream_obj, self.budget)?;
+        if decoded.len() < expected_raw {
+            return None;
+        }
+        let (png_rows, png_row_bytes) = if matches!(color_kind, ImageColorSpace::Cmyk) {
+            let rgb_row_bytes = (width as usize).checked_mul(3)?;
+            let rgb_total = rgb_row_bytes.checked_mul(height as usize)?;
+            if rgb_total > img_limit {
+                return None;
+            }
+            let mut rgb = Vec::with_capacity(rgb_total);
+            for y in 0..(height as usize) {
+                let row = &decoded[y * src_row_bytes..(y + 1) * src_row_bytes];
+                let (chunks, _) = row.as_chunks::<4>();
+                for px in chunks {
+                    let c = 255u16 - u16::from(px[0]);
+                    let m = 255u16 - u16::from(px[1]);
+                    let yv = 255u16 - u16::from(px[2]);
+                    let k = 255u16 - u16::from(px[3]);
+                    rgb.push(((c * k) / 255) as u8);
+                    rgb.push(((m * k) / 255) as u8);
+                    rgb.push(((yv * k) / 255) as u8);
+                }
+            }
+            (rgb, rgb_row_bytes)
+        } else {
+            (decoded[..expected_raw].to_vec(), src_row_bytes)
+        };
+        let png = encode_png_stored(
+            width,
+            height,
+            out_bpc,
+            png_color_type,
+            &png_rows,
+            png_row_bytes,
+            img_limit,
+        )?;
+        if crate::file_tools::detect_image_mime(&png) != Some("image/png") {
+            return None;
+        }
+        Some(("image/png", "png", png))
+    }
+
+    fn resolve_image_colorspace(&self, dict: &BTreeMap<String, PdfObj>) -> Option<ImageColorSpace> {
+        let cs = dict.get("ColorSpace").and_then(|v| self.doc.resolve(v))?;
+        match cs {
+            PdfObj::Name(name) => match name.as_str() {
+                "DeviceGray" | "G" | "CalGray" => Some(ImageColorSpace::Gray),
+                "DeviceRGB" | "RGB" | "CalRGB" => Some(ImageColorSpace::Rgb),
+                "DeviceCMYK" | "CMYK" => Some(ImageColorSpace::Cmyk),
+                _ => None,
+            },
+            PdfObj::Array(arr) => {
+                let head = arr.first().and_then(|v| self.doc.resolve(v))?.as_name()?;
+                match head {
+                    "CalGray" => Some(ImageColorSpace::Gray),
+                    "CalRGB" => Some(ImageColorSpace::Rgb),
+                    "ICCBased" => {
+                        let icc_dict = arr
+                            .get(1)
+                            .and_then(|v| self.doc.resolve(v))
+                            .and_then(PdfObj::as_dict)?;
+                        match icc_dict
+                            .get("N")
+                            .and_then(|v| self.doc.resolve(v))
+                            .and_then(PdfObj::as_int)
+                        {
+                            Some(1) => Some(ImageColorSpace::Gray),
+                            Some(3) => Some(ImageColorSpace::Rgb),
+                            Some(4) => Some(ImageColorSpace::Cmyk),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ImageColorSpace {
+    Gray,
+    Rgb,
+    Cmyk,
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+fn adler32(bytes: &[u8]) -> u32 {
+    const MOD: u32 = 65_521;
+    let mut s1 = 1u32;
+    let mut s2 = 0u32;
+    for &b in bytes {
+        s1 = (s1 + u32::from(b)) % MOD;
+        s2 = (s2 + s1) % MOD;
+    }
+    (s2 << 16) | s1
+}
+
+fn push_png_chunk(out: &mut Vec<u8>, chunk_type: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(chunk_type);
+    out.extend_from_slice(payload);
+    let crc = crc32_ieee(&out[start..]);
+    out.extend_from_slice(&crc.to_be_bytes());
+}
+
+/// Pure-Rust PNG encoder using uncompressed (stored) DEFLATE blocks inside a standard zlib stream.
+fn encode_png_stored(
+    width: u32,
+    height: u32,
+    bit_depth: u8,
+    color_type: u8,
+    pixels: &[u8],
+    row_bytes: usize,
+    max_output_bytes: usize,
+) -> Option<Vec<u8>> {
+    let raw_scanlines_len = (row_bytes + 1).checked_mul(height as usize)?;
+    // Estimate zlib overhead (2 header + 5 bytes per 65535-byte stored block + 4 adler32) + PNG headers.
+    let blocks = raw_scanlines_len.div_ceil(65_535).max(1);
+    let est_size = raw_scanlines_len
+        .checked_add(blocks.checked_mul(5)?)?
+        .checked_add(128)?;
+    if est_size > max_output_bytes {
+        return None;
+    }
+    let mut raw_scanlines = Vec::with_capacity(raw_scanlines_len);
+    for y in 0..(height as usize) {
+        raw_scanlines.push(0u8); // Filter type 0 (None)
+        let start = y * row_bytes;
+        raw_scanlines.extend_from_slice(&pixels[start..start + row_bytes]);
+    }
+    let mut zlib = Vec::with_capacity(raw_scanlines.len() + blocks * 5 + 6);
+    zlib.push(0x78); // CMF: deflate, 32K window
+    zlib.push(0x01); // FLG: no preset dict, FCHECK valid for 0x7801 (30721 % 31 == 0)
+    let mut offset = 0usize;
+    while offset < raw_scanlines.len() {
+        let len = (raw_scanlines.len() - offset).min(65_535);
+        let is_final = offset + len >= raw_scanlines.len();
+        zlib.push(u8::from(is_final));
+        let len_u16 = len as u16;
+        zlib.extend_from_slice(&len_u16.to_le_bytes());
+        zlib.extend_from_slice(&(!len_u16).to_le_bytes());
+        zlib.extend_from_slice(&raw_scanlines[offset..offset + len]);
+        offset += len;
+    }
+    zlib.extend_from_slice(&adler32(&raw_scanlines).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 64);
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&width.to_be_bytes());
+    ihdr[4..8].copy_from_slice(&height.to_be_bytes());
+    ihdr[8] = bit_depth;
+    ihdr[9] = color_type;
+    ihdr[10] = 0; // compression
+    ihdr[11] = 0; // filter
+    ihdr[12] = 0; // interlace
+    push_png_chunk(&mut png, b"IHDR", &ihdr);
+    push_png_chunk(&mut png, b"IDAT", &zlib);
+    push_png_chunk(&mut png, b"IEND", &[]);
+    (png.len() <= max_output_bytes).then_some(png)
+}
+
 /// Extract text per page from raw PDF bytes in pure Rust, reporting whether resource budgets
 /// truncated extraction.
 pub(crate) fn extract_pdf_pure_rust_full(data: &[u8]) -> PureRustPdfResult {
@@ -309,7 +784,7 @@ fn is_non_content_stream(dict: &BTreeMap<String, PdfObj>) -> bool {
 #[derive(Clone, Debug)]
 enum PdfObj {
     Null,
-    Bool,
+    Bool(bool),
     Int(i64),
     Real(f64),
     Name(String),
@@ -335,6 +810,13 @@ impl PdfObj {
         match self {
             PdfObj::Int(n) => Some(*n),
             PdfObj::Real(f) if f.is_finite() => Some(*f as i64),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            PdfObj::Bool(b) => Some(*b),
             _ => None,
         }
     }
@@ -567,7 +1049,8 @@ fn parse_obj(data: &[u8], pos: usize, depth: usize) -> Option<(PdfObj, usize)> {
             let tok = std::str::from_utf8(&data[start..idx]).ok()?;
             match tok {
                 "null" => Some((PdfObj::Null, idx)),
-                "true" | "false" => Some((PdfObj::Bool, idx)),
+                "true" => Some((PdfObj::Bool(true), idx)),
+                "false" => Some((PdfObj::Bool(false), idx)),
                 _ => {
                     if let Ok(n) = tok.parse::<i64>() {
                         // Look ahead for indirect reference `<obj> <gen> R`.
@@ -3108,5 +3591,92 @@ endbfrange
         assert_eq!(decode_ascii85(b"a~>", 1024), None);
         // Enforces output byte limit
         assert_eq!(decode_ascii85(b"zzzzz~>", 8), None);
+    }
+
+    #[test]
+    fn extracts_jpeg_flate_rgb_and_1bit_gray_images_from_scanned_pdf() {
+        // Minimal valid JPEG SOI + EOI bytes
+        let fake_jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0xFF, 0xD9,
+        ];
+        // 16x16 8-bit RGB raster (768 bytes)
+        let rgb_pixels = vec![0x7Fu8; 16 * 16 * 3];
+        // 16x16 1-bit grayscale B&W raster (32 bytes)
+        let bw_pixels = vec![0xAAu8; 16 * 2];
+
+        let pdf = build_pdf(
+            &[
+                (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+                (2, b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec()),
+                (
+                    3,
+                    b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 5 0 R /ImMask 8 0 R >> >> >>".to_vec(),
+                ),
+                (
+                    4,
+                    b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Fm1 9 0 R >> >> >>".to_vec(),
+                ),
+                (
+                    5,
+                    stream_obj(
+                        "/Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode",
+                        &fake_jpeg,
+                    ),
+                ),
+                (
+                    6,
+                    stream_obj(
+                        "/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace /DeviceRGB /BitsPerComponent 8",
+                        &rgb_pixels,
+                    ),
+                ),
+                (
+                    7,
+                    stream_obj(
+                        "/Type /XObject /Subtype /Image /Width 16 /Height 16 /ColorSpace /DeviceGray /BitsPerComponent 1",
+                        &bw_pixels,
+                    ),
+                ),
+                (
+                    8,
+                    stream_obj(
+                        "/Type /XObject /Subtype /Image /ImageMask true /Width 32 /Height 32 /BitsPerComponent 1",
+                        &[0xFFu8; 128],
+                    ),
+                ),
+                (
+                    9,
+                    stream_obj(
+                        "/Type /XObject /Subtype /Form /Resources << /XObject << /ImRgb 6 0 R /ImBw 7 0 R >> >>",
+                        b"",
+                    ),
+                ),
+            ],
+            1,
+        );
+
+        let res = extract_pdf_images_pure_rust(&pdf, None, 30);
+        assert_eq!(res.page_count, 2);
+        assert_eq!(
+            res.images.len(),
+            3,
+            "expected JPEG + RGB PNG + 1-bit PNG (skipping ImageMask)"
+        );
+        assert_eq!(res.images[0].page, 1);
+        assert_eq!(res.images[0].mime_type, "image/jpeg");
+        assert_eq!(res.images[0].bytes, fake_jpeg);
+
+        assert_eq!(res.images[1].page, 2);
+        assert_eq!(res.images[1].mime_type, "image/png");
+        assert!(res.images[1].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        assert_eq!(res.images[2].page, 2);
+        assert_eq!(res.images[2].mime_type, "image/png");
+        assert!(res.images[2].bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        // Page filter extracts only page 2.
+        let p2 = extract_pdf_images_pure_rust(&pdf, Some(&[2]), 30);
+        assert_eq!(p2.images.len(), 2);
+        assert!(p2.images.iter().all(|img| img.page == 2));
     }
 }

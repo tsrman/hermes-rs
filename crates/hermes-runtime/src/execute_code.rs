@@ -68,7 +68,7 @@ pub(crate) const DEFAULT_TIMEOUT: u64 = 300;
 pub(crate) const DEFAULT_MAX_TOOL_CALLS: usize = 50;
 
 /// The tools a script may call, in the reference's order.
-const SANDBOX_TOOLS: [&str; 7] = [
+const SANDBOX_TOOLS: [&str; 8] = [
     "web_search",
     "web_extract",
     "read_file",
@@ -76,6 +76,7 @@ const SANDBOX_TOOLS: [&str; 7] = [
     "search_files",
     "patch",
     "terminal",
+    "vision_analyze",
 ];
 
 /// The tools of `env` a script can call: those offered to the model that the sandbox allows.
@@ -96,6 +97,7 @@ pub(crate) fn sandbox_tools(env: &ToolEnv) -> Vec<&'static str> {
             "read_file" | "search_files" => true,
             "write_file" | "patch" => env.write_files,
             "terminal" => env.terminal,
+            "vision_analyze" => env.vision_available,
             _ => false,
         })
         .collect()
@@ -118,9 +120,20 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
             }
         }
         if embedded_python {
-            text.push_str(
-                "\n\nBuilt-in RustPython + Office/Document/HTTP helpers (no system Python or Office required): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, http_request`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported or `pip install`ed here; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop).",
-            );
+            let has_vision = tools.contains(&"vision_analyze");
+            let helper_imports = if has_vision {
+                "xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images, vision_analyze, http_request"
+            } else {
+                "xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images, http_request"
+            };
+            let vision_line = if has_vision {
+                "\n- vision_analyze(image_url, question='Describe this image in detail.', region=None): call the configured vision LLM (`auxiliary.vision` or the active vision-capable model) on a local image path, extracted PDF page image, `data:` URL, or `http(s)` URL and return `{'success': True, 'analysis': '...'}` directly to Python (ideal for batch OCR over images or scanned PDFs)."
+            } else {
+                ""
+            };
+            text.push_str(&format!(
+                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- pdf_extract_images(path, pages=None, max_images=30, out_dir=None): pure-Rust extraction of embedded page images (JPEG/PNG) from scanned PDFs into `<profile>/cache/images/` (or workspace `out_dir`), ready for OCR via `vision_analyze`.{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported or `pip install`ed here; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
+            ));
         }
         function["description"] = Value::String(text);
     }
@@ -130,7 +143,7 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
 /// The Python the subprocess kernel runs: the cell loop, and the `hermes_tools` module with
 /// helpers and one function per tool the script may call.
 fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
-    const STUBS: [(&str, &str); 15] = [
+    const STUBS: [(&str, &str); 17] = [
         ("web_search", "def web_search(query, limit=5):\n    return _call('web_search', {'query': query, 'limit': limit})\n"),
         ("web_extract", "def web_extract(urls, char_limit=None):\n    return _call('web_extract', {'urls': urls, 'char_limit': char_limit})\n"),
         ("read_file", "def read_file(path, offset=1, limit=2000):\n    return _call('read_file', {'path': path, 'offset': offset, 'limit': limit})\n"),
@@ -138,6 +151,7 @@ fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
         ("search_files", "def search_files(pattern, target='content', path='.', file_glob=None, limit=50, offset=0, output_mode='content', context=0, order='discovery'):\n    return _call('search_files', {'pattern': pattern, 'target': target, 'path': path, 'file_glob': file_glob, 'limit': limit, 'offset': offset, 'output_mode': output_mode, 'context': context, 'order': order})\n"),
         ("patch", "def patch(path=None, old_string=None, new_string=None, replace_all=False, mode='replace'):\n    return _call('patch', {'path': path, 'old_string': old_string, 'new_string': new_string, 'replace_all': replace_all, 'mode': mode})\n"),
         ("terminal", "def terminal(command, timeout=None, workdir=None):\n    return _call('terminal', {'command': command, 'timeout': timeout, 'workdir': workdir})\n"),
+        ("vision_analyze", "def vision_analyze(image_url, question='Describe this image in detail.', region=None):\n    return _call('vision_analyze', {'image_url': image_url, 'question': question, 'region': region})\n"),
         ("xlsx_read", "def xlsx_read(path, sheet=None, max_rows=5000):\n    return _call('xlsx_read', {'path': path, 'sheet': sheet, 'max_rows': max_rows})\n"),
         ("xlsx_write", "def xlsx_write(path, sheets):\n    return _call('xlsx_write', {'path': path, 'sheets': sheets})\n"),
         ("docx_read", "def docx_read(path, max_paragraphs=5000):\n    return _call('docx_read', {'path': path, 'max_paragraphs': max_paragraphs})\n"),
@@ -145,6 +159,7 @@ fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
         ("pptx_read", "def pptx_read(path, max_slides=200):\n    return _call('pptx_read', {'path': path, 'max_slides': max_slides})\n"),
         ("pptx_write", "def pptx_write(path, slides, title=None, author=None, theme=None):\n    return _call('pptx_write', {'path': path, 'slides': slides, 'title': title, 'author': author, 'theme': theme})\n"),
         ("pdf_read", "def pdf_read(path, max_chars=100000):\n    return _call('pdf_read', {'path': path, 'max_chars': max_chars})\n"),
+        ("pdf_extract_images", "def pdf_extract_images(path, pages=None, max_images=30, out_dir=None):\n    return _call('pdf_extract_images', {'path': path, 'pages': pages, 'max_images': max_images, 'out_dir': out_dir})\n"),
         ("http_request", "def http_request(url, method='GET', headers=None, body=None, body_b64=None, timeout=30):\n    return _call('http_request', {'url': url, 'method': method, 'headers': headers, 'body': body, 'body_b64': body_b64, 'timeout': timeout})\n"),
     ];
     let stubs: String = STUBS
@@ -159,6 +174,7 @@ fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
                     | "pptx_read"
                     | "pptx_write"
                     | "pdf_read"
+                    | "pdf_extract_images"
                     | "http_request"
             ) || tools.contains(name)
         })
@@ -175,6 +191,7 @@ fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
         "pptx_read",
         "pptx_write",
         "pdf_read",
+        "pdf_extract_images",
         "http_request",
     ]
     .iter()
@@ -1064,6 +1081,135 @@ pub(crate) fn pdf_read_tool(workspace_root: &Path, profile: Option<&Path>, args:
     }
 }
 
+/// Extract embedded raster images (JPEG / PNG) from a scanned PDF inside `workspace_root` in
+/// pure Rust, saving them into `<profile>/cache/images/pdf_<hash>/` (or an explicit workspace
+/// `out_dir`) so they can be passed directly to `vision_analyze`.
+pub(crate) fn pdf_extract_images_tool(
+    workspace_root: &Path,
+    profile: Option<&Path>,
+    args: &Value,
+) -> Value {
+    let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
+        return json!({"error": "pdf_extract_images requires a 'path' string argument"});
+    };
+    let resolved =
+        match excel_tools::resolve_workspace_path(workspace_root, profile, raw_path, true) {
+            Ok(p) => p,
+            Err(err) => return json!({"error": err}),
+        };
+    let meta = match std::fs::metadata(&resolved) {
+        Ok(m) => m,
+        Err(err) => return json!({"error": format!("failed inspecting {raw_path}: {err}")}),
+    };
+    if meta.len() > crate::doc_extract::MAX_DOCUMENT_BYTES {
+        return json!({
+            "error": format!(
+                "Document too large ({} bytes, limit is {} bytes)",
+                meta.len(),
+                crate::doc_extract::MAX_DOCUMENT_BYTES
+            )
+        });
+    }
+    let data = match std::fs::read(&resolved) {
+        Ok(bytes) => bytes,
+        Err(err) => return json!({"error": format!("failed reading {raw_path}: {err}")}),
+    };
+    if !data.starts_with(b"%PDF-") {
+        return json!({"error": "Not a valid PDF document (missing %PDF- header)"});
+    }
+    let pages_filter: Option<Vec<usize>> = match args.get("pages") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => match n.as_u64().filter(|&v| v > 0) {
+            Some(v) => Some(vec![v as usize]),
+            None => return json!({"error": "pages must contain positive 1-based page numbers"}),
+        },
+        Some(Value::Array(arr)) => {
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(v) = item.as_u64().filter(|&v| v > 0) else {
+                    return json!({"error": "pages must contain positive 1-based page numbers"});
+                };
+                parsed.push(v as usize);
+            }
+            Some(parsed)
+        }
+        Some(_) => return json!({"error": "pages must be a list of positive 1-based page numbers"}),
+    };
+    let max_images = args
+        .get("max_images")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 50))
+        .unwrap_or(30);
+
+    let dest_dir = if let Some(out_dir_raw) = args
+        .get("out_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        match excel_tools::resolve_workspace_path(workspace_root, profile, out_dir_raw, false) {
+            Ok(p) => p,
+            Err(err) => return json!({"error": err}),
+        }
+    } else if let Some(prof) = profile {
+        let digest = crate::sha256_hex(&data);
+        prof.join("cache")
+            .join("images")
+            .join(format!("pdf_{}", &digest[..16]))
+    } else {
+        return json!({
+            "error": "No profile cache directory available; pass 'out_dir' inside the workspace."
+        });
+    };
+
+    let extracted = crate::pdf_extract::extract_pdf_images_pure_rust(
+        &data,
+        pages_filter.as_deref(),
+        max_images,
+    );
+    if !extracted.images.is_empty() {
+        if let Err(err) = std::fs::create_dir_all(&dest_dir) {
+            return json!({
+                "error": format!("failed creating output directory {}: {err}", dest_dir.display())
+            });
+        }
+    }
+
+    let mut items = Vec::with_capacity(extracted.images.len());
+    for img in extracted.images {
+        let filename = format!("page_{:03}_img_{:02}.{}", img.page, img.index, img.ext);
+        let file_path = dest_dir.join(&filename);
+        if let Err(err) = std::fs::write(&file_path, &img.bytes) {
+            return json!({
+                "error": format!("failed writing extracted image {}: {err}", file_path.display())
+            });
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o600));
+        }
+        items.push(json!({
+            "page": img.page,
+            "index": img.index,
+            "path": file_path.to_string_lossy(),
+            "mime_type": img.mime_type,
+            "width": img.width,
+            "height": img.height,
+            "bytes": img.bytes.len(),
+        }));
+    }
+
+    json!({
+        "status": "ok",
+        "path": raw_path,
+        "page_count": extracted.page_count,
+        "images": items,
+        "skipped_unsupported": extracted.skipped_unsupported,
+        "truncated": extracted.truncated,
+    })
+}
+
 /// Policy-gated HTTP(S) client for `execute_code` (`hermes_tools.http_request`, `urllib.request`,
 /// and `requests`). Enforces `website_policy` and `url_safety::is_safe_url` on the initial URL
 /// and on every redirect hop, caps request/response sizes, bypasses ambient proxy env vars so DNS
@@ -1378,6 +1524,96 @@ async fn dispatch_sandbox_tool(
             }
         };
     }
+    if name == "pdf_extract_images" {
+        *calls += 1;
+        if let Some(out_dir) = raw_args
+            .get("out_dir")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if !cx.options.can_write_files() {
+                return Ok(approval_error(ApprovalDecision::Unavailable));
+            }
+            let Some(timeout_secs) = cx.options.approval_timeout_secs else {
+                return Ok(approval_error(ApprovalDecision::Unavailable));
+            };
+            let action = if workspace_root.join(out_dir).exists() {
+                ApprovalAction::ReplaceFile
+            } else {
+                ApprovalAction::CreateFile
+            };
+            let summary = raw_args.to_string();
+            let mut ask = |request: ApprovalRequest| (cx.approve)(request);
+            let decision = request_approval(
+                ApprovalRequest {
+                    target: out_dir.to_owned(),
+                    content: summary,
+                    action,
+                    timeout_secs,
+                    argv: None,
+                },
+                cx.options.approval_policy,
+                &mut ask,
+            )
+            .await;
+            if !matches!(decision, ApprovalDecision::Approved) {
+                return Ok(approval_error(decision));
+            }
+        }
+        let ws = workspace_root.to_path_buf();
+        let profile = cx.options.profile.map(Path::to_path_buf);
+        let args = raw_args.clone();
+        let cap_deadline = deadline.min(Instant::now() + crate::doc_extract::PDF_EXTRACT_TIMEOUT);
+        let task = tokio::task::spawn_blocking(move || {
+            pdf_extract_images_tool(&ws, profile.as_deref(), &args)
+        });
+        return match tokio::time::timeout_at(cap_deadline.into(), task).await {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => Ok(json!({
+                "error": format!("pdf_extract_images worker failed: {err}")
+            })),
+            Err(_) => {
+                if Instant::now() >= deadline {
+                    Err(())
+                } else {
+                    Ok(json!({
+                        "error": "pdf_extract_images timed out while extracting images from PDF"
+                    }))
+                }
+            }
+        };
+    }
+    if name == "vision_analyze" {
+        if !allowed_tools.contains(&"vision_analyze") {
+            return Ok(json!({
+                "success": false,
+                "error": "vision_analyze is not enabled in this session"
+            }));
+        }
+        *calls += 1;
+        let mut args = match raw_args {
+            Value::Object(map) => map.clone(),
+            _ => Map::new(),
+        };
+        args.retain(|_, value| !value.is_null());
+        let text = Value::Object(args).to_string();
+        let settings = cx.options.vision.cloned().unwrap_or_default();
+        // Inside execute_code we must return the OCR/vision analysis text directly to Python,
+        // so use `auxiliary.vision` when configured, or fall back to the active session model.
+        let route = cx.options.vision_route.unwrap_or(cx.route);
+        let fut = crate::vision_tool::execute(
+            &text,
+            workspace_root,
+            cx.options.profile,
+            &settings,
+            Some(route),
+        );
+        return match tokio::time::timeout_at(deadline.into(), fut).await {
+            Ok(val) => Ok(val),
+            Err(_) => Err(()),
+        };
+    }
     if name == "http_request" {
         *calls += 1;
         let web_allowed =
@@ -1500,6 +1736,7 @@ async fn dispatch_sandbox_tool(
             "pptx_read",
             "pptx_write",
             "pdf_read",
+            "pdf_extract_images",
             "http_request",
         ]);
         names.sort_unstable();
@@ -3069,5 +3306,208 @@ mod tests {
 
         let _ = kernel.child.start_kill();
         let _ = tokio::time::timeout(Duration::from_secs(2), kernel.child.wait()).await;
+    }
+
+    #[tokio::test]
+    async fn sandbox_pdf_extract_images_and_vision_analyze_perform_end_to_end_ocr() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Local mock vision-capable OpenAI server asserting image_url data URL reaches the model.
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let saw_jpeg_data_url = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&saw_jpeg_data_url);
+        let server = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut expected_len = None;
+                let mut header_end = None;
+                loop {
+                    let n = stream.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    req.extend_from_slice(&buf[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let hdr = String::from_utf8_lossy(&req[..pos]);
+                            for line in hdr.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        expected_len = v.trim().parse::<usize>().ok();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let (Some(he), Some(cl)) = (header_end, expected_len) {
+                        if req.len() >= he + cl {
+                            break;
+                        }
+                    }
+                }
+                let text = String::from_utf8_lossy(&req);
+                if text.contains("data:image/jpeg;base64,") {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                let sse = "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"OCR: Invoice #42\"},\"finish_reason\":null}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                    sse.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        // 2. Build a minimal 1-page scanned PDF containing an embedded JPEG XObject.
+        let fake_jpeg = [
+            0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0xFF, 0xD9,
+        ];
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let objs: Vec<(u32, Vec<u8>)> = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 4 0 R >> >> >>"
+                    .to_vec(),
+            ),
+            (4, {
+                let mut v = format!(
+                    "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                    fake_jpeg.len()
+                )
+                .into_bytes();
+                v.extend_from_slice(&fake_jpeg);
+                v.extend_from_slice(b"\nendstream");
+                v
+            }),
+        ];
+        let mut offsets = vec![0usize; objs.len() + 1];
+        for (id, body) in &objs {
+            offsets[*id as usize] = pdf.len();
+            pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = dir.path().join("ws");
+        let profile = dir.path().join("profile");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(ws.join("scan.pdf"), &pdf).unwrap();
+
+        let provider = OpenAiProvider::new(
+            &format!("http://{addr}/v1"),
+            "sk-test",
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let route = ModelRoute {
+            provider: Provider::OpenAi(provider),
+            provider_name: "custom",
+            model: "vision-mock".into(),
+        };
+        let vision_settings = crate::vision_tool::VisionSettings::default();
+        let policy = ToolPolicy::default();
+        let intent = IntentAckContinuation::Auto;
+        let opts = crate::turn::TurnOptions {
+            profile: Some(&profile),
+            vision: Some(&vision_settings),
+            ..test_turn_options(&ws, &policy, &intent, None)
+        };
+        let skills = SkillCatalog::default();
+        let mut files = FileWorkspace::new(&ws, Some(&profile));
+        let mut memory_turn = MemoryTurn::default();
+        let mut todo = TodoStore::default();
+        let mut approve = |_req: ApprovalRequest| -> crate::tools::BoxFuture<'_, ApprovalDecision> {
+            Box::pin(async { ApprovalDecision::Denied })
+        };
+        let mut cx = ToolContext {
+            options: &opts,
+            skills: &skills,
+            files: &mut files,
+            memory_turn: &mut memory_turn,
+            todo: &mut todo,
+            approve: &mut approve,
+            route: &route,
+            fallbacks: &[],
+            tool_output: None,
+        };
+
+        let mut calls = 0usize;
+        let deadline = Instant::now() + Duration::from_secs(10);
+
+        // Step 1: pdf_extract_images writes into <profile>/cache/images/ without workspace approval.
+        let extracted = dispatch_sandbox_tool(
+            "pdf_extract_images",
+            &json!({"path": "scan.pdf"}),
+            &["read_file", "vision_analyze"],
+            &ws,
+            &mut cx,
+            deadline,
+            10,
+            &mut calls,
+        )
+        .await
+        .expect("pdf_extract_images");
+        assert_eq!(extracted["status"], "ok", "{extracted:?}");
+        let img_path = extracted["images"][0]["path"].as_str().expect("img path");
+        assert!(img_path.ends_with(".jpg"), "{img_path}");
+
+        // Step 2: vision_analyze reads the extracted cache image and queries the active vision route.
+        let ocr = dispatch_sandbox_tool(
+            "vision_analyze",
+            &json!({"image_url": img_path, "question": "Extract all text verbatim"}),
+            &["read_file", "vision_analyze"],
+            &ws,
+            &mut cx,
+            deadline,
+            10,
+            &mut calls,
+        )
+        .await
+        .expect("vision_analyze");
+        assert_eq!(ocr["success"], true, "{ocr:?}");
+        assert_eq!(ocr["analysis"], "OCR: Invoice #42");
+        assert_eq!(ocr["model_used"], "vision-mock");
+        assert_eq!(calls, 2);
+        assert!(saw_jpeg_data_url.load(Ordering::SeqCst));
+        let _ = server.await;
+    }
+
+    #[test]
+    fn embedded_python_schema_gates_vision_analyze_on_availability() {
+        let with_vision = schema(&["read_file", "vision_analyze"], true);
+        let with_desc = with_vision["function"]["description"].as_str().unwrap();
+        assert!(with_desc.contains("pdf_extract_images"));
+        assert!(with_desc.contains("- vision_analyze("));
+        assert!(with_desc.contains("pdf_extract_images, vision_analyze, http_request"));
+
+        let without_vision = schema(&["read_file"], true);
+        let without_desc = without_vision["function"]["description"].as_str().unwrap();
+        assert!(without_desc.contains("pdf_extract_images"));
+        assert!(!without_desc.contains("- vision_analyze("));
+        assert!(without_desc.contains("pdf_extract_images, http_request"));
     }
 }

@@ -870,12 +870,12 @@ impl<'a> FileWorkspace<'a> {
         }
         if crate::doc_extract::is_sqlite_sidecar(&target) {
             return Err(format!(
-                "Refusing to write plain text to binary SQLite sidecar '{path}'. Use sqlite3 CLI or a SQLite library via the terminal."
+                "Refusing to write plain text to binary SQLite sidecar '{path}'. Use `execute_code` (built-in `sqlite3`) or the `sqlite3` CLI via `terminal`."
             ));
         }
         if target.exists() && crate::doc_extract::is_binary_document(&target) {
             return Err(format!(
-                "Refusing to overwrite existing binary document '{path}' with plain text. Use appropriate libraries or utilities via the terminal to modify it."
+                "Refusing to overwrite existing binary document '{path}' with plain text. Use `execute_code` (`from hermes_tools import xlsx_write, docx_write, pptx_write` or built-in `sqlite3`) or appropriate utilities via `terminal` to modify it."
             ));
         }
         platform::Target::open(&root, &target)

@@ -1855,7 +1855,7 @@ fn resolve_system_python_executable(
 }
 
 fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
-    const STUBS: [(&str, &str); 15] = [
+    const STUBS: [(&str, &str); 17] = [
         ("web_search", "def web_search(query, limit=5):\n    return _call('web_search', {'query': query, 'limit': limit})\n"),
         ("web_extract", "def web_extract(urls, char_limit=None):\n    return _call('web_extract', {'urls': urls, 'char_limit': char_limit})\n"),
         ("read_file", "def read_file(path, offset=1, limit=2000):\n    return _call('read_file', {'path': path, 'offset': offset, 'limit': limit})\n"),
@@ -1863,6 +1863,7 @@ fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
         ("search_files", "def search_files(pattern, target='content', path='.', file_glob=None, limit=50, offset=0, output_mode='content', context=0, order='discovery'):\n    return _call('search_files', {'pattern': pattern, 'target': target, 'path': path, 'file_glob': file_glob, 'limit': limit, 'offset': offset, 'output_mode': output_mode, 'context': context, 'order': order})\n"),
         ("patch", "def patch(path=None, old_string=None, new_string=None, replace_all=False, mode='replace'):\n    return _call('patch', {'path': path, 'old_string': old_string, 'new_string': new_string, 'replace_all': replace_all, 'mode': mode})\n"),
         ("terminal", "def terminal(command, timeout=None, workdir=None):\n    return _call('terminal', {'command': command, 'timeout': timeout, 'workdir': workdir})\n"),
+        ("vision_analyze", "def vision_analyze(image_url, question='Describe this image in detail.', region=None):\n    return _call('vision_analyze', {'image_url': image_url, 'question': question, 'region': region})\n"),
         ("xlsx_read", "def xlsx_read(path, sheet=None, max_rows=5000):\n    return _call('xlsx_read', {'path': path, 'sheet': sheet, 'max_rows': max_rows})\n"),
         ("xlsx_write", "def xlsx_write(path, sheets):\n    return _call('xlsx_write', {'path': path, 'sheets': sheets})\n"),
         ("docx_read", "def docx_read(path, max_paragraphs=5000):\n    return _call('docx_read', {'path': path, 'max_paragraphs': max_paragraphs})\n"),
@@ -1870,6 +1871,7 @@ fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
         ("pptx_read", "def pptx_read(path, max_slides=200):\n    return _call('pptx_read', {'path': path, 'max_slides': max_slides})\n"),
         ("pptx_write", "def pptx_write(path, slides, title=None, author=None, theme=None):\n    return _call('pptx_write', {'path': path, 'slides': slides, 'title': title, 'author': author, 'theme': theme})\n"),
         ("pdf_read", "def pdf_read(path, max_chars=100000):\n    return _call('pdf_read', {'path': path, 'max_chars': max_chars})\n"),
+        ("pdf_extract_images", "def pdf_extract_images(path, pages=None, max_images=30, out_dir=None):\n    return _call('pdf_extract_images', {'path': path, 'pages': pages, 'max_images': max_images, 'out_dir': out_dir})\n"),
         ("http_request", "def http_request(url, method='GET', headers=None, body=None, body_b64=None, timeout=30):\n    return _call('http_request', {'url': url, 'method': method, 'headers': headers, 'body': body, 'body_b64': body_b64, 'timeout': timeout})\n"),
     ];
     let stubs: String = STUBS
@@ -1884,6 +1886,7 @@ fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
                     | "pptx_read"
                     | "pptx_write"
                     | "pdf_read"
+                    | "pdf_extract_images"
                     | "http_request"
             ) || tools.contains(name)
         })
@@ -1900,6 +1903,7 @@ fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
         "pptx_read",
         "pptx_write",
         "pdf_read",
+        "pdf_extract_images",
         "http_request",
     ];
     for t in tools {
@@ -3923,6 +3927,14 @@ mod tests {
                         "pptx_write" => crate::office_tools::pptx_write(dir, None, &args),
                         "pptx_read" => crate::office_tools::pptx_read(dir, None, &args),
                         "pdf_read" => crate::execute_code::pdf_read_tool(dir, None, &args),
+                        "pdf_extract_images" => {
+                            let prof = dir.join(".hermes-profile");
+                            crate::execute_code::pdf_extract_images_tool(dir, Some(&prof), &args)
+                        }
+                        "vision_analyze" => json!({
+                            "success": true,
+                            "analysis": format!("mock-ocr:{}", args["image_url"].as_str().unwrap_or(""))
+                        }),
                         "http_request" => {
                             crate::execute_code::sandbox_http_request(&args, None, deadline)
                                 .await
@@ -4931,6 +4943,87 @@ print("PATH_EXE_OK", repr(sys.executable))
                 .unwrap_or("")
                 .contains("PATH_EXE_OK"),
             "{out2}"
+        );
+    }
+
+    #[tokio::test]
+    async fn embedded_rustpython_can_extract_pdf_images_and_call_vision_analyze() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fake_jpeg = [
+            0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46, 0x00, 0xFF, 0xD9,
+        ];
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        let objs: Vec<(u32, Vec<u8>)> = vec![
+            (1, b"<< /Type /Catalog /Pages 2 0 R >>".to_vec()),
+            (2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec()),
+            (
+                3,
+                b"<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 4 0 R >> >> >>"
+                    .to_vec(),
+            ),
+            (4, {
+                let mut v = format!(
+                    "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                    fake_jpeg.len()
+                )
+                .into_bytes();
+                v.extend_from_slice(&fake_jpeg);
+                v.extend_from_slice(b"\nendstream");
+                v
+            }),
+        ];
+        let mut offsets = vec![0usize; objs.len() + 1];
+        for (id, body) in &objs {
+            offsets[*id as usize] = pdf.len();
+            pdf.extend_from_slice(format!("{id} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+        }
+        let xref_pos = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for off in &offsets[1..] {
+            pdf.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        std::fs::write(tmp.path().join("scan.pdf"), &pdf).expect("write pdf");
+
+        let mut kernel = EmbeddedKernel::spawn(&["read_file", "vision_analyze"], Vec::new(), None)
+            .expect("spawn embedded kernel");
+        let script = r#"
+from hermes_tools import pdf_extract_images, vision_analyze
+imgs = pdf_extract_images("scan.pdf")
+assert imgs["status"] == "ok", imgs
+assert len(imgs["images"]) == 1, imgs
+img_path = imgs["images"][0]["path"]
+ocr = vision_analyze(img_path, "Extract text")
+assert ocr["success"] is True, ocr
+assert ocr["analysis"].startswith("mock-ocr:"), ocr
+print("RUSTPYTHON_OCR_OK", imgs["images"][0]["mime_type"])
+"#;
+        let out = run_test_cell(
+            &mut kernel,
+            script,
+            tmp.path(),
+            Instant::now() + Duration::from_secs(15),
+        )
+        .await;
+        kernel.shutdown();
+        assert_eq!(out["status"], "ok", "{out}");
+        assert!(
+            out["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("RUSTPYTHON_OCR_OK image/jpeg"),
+            "{out}"
         );
     }
 }

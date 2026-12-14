@@ -1,6 +1,6 @@
 {
   "name": "vision_analyze",
-  "description": "Load an image into the conversation so you can see it. Call it any time the user references an image — then answer from what you see.",
+  "description": "Analyze an image or perform OCR (extract text from scans, screenshots, photos, receipts, forms, diagrams) using the vision-capable LLM. Call this directly for single images; for multi-page scanned PDFs or batches of images, call `execute_code` with `from hermes_tools import pdf_extract_images, vision_analyze` to extract page images in pure Rust and run OCR across them in a loop.",
   "parameters": {
     "type": "object",
     "properties": {
