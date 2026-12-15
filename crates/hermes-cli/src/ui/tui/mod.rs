@@ -1180,7 +1180,7 @@ pub(super) fn handle_turn_event(app: &mut TuiApp, state: &mut ReplState, ev: Cha
                 state.compressions = state.compressions.saturating_add(1);
                 TuiApp::push_notice(state, NoticeKind::Info, msg);
             }
-            ParsedStderr::IterationLimit(msg) => {
+            ParsedStderr::IterationLimit(msg) | ParsedStderr::OutputTruncated(msg) => {
                 TuiApp::push_notice(state, NoticeKind::Warn, msg);
             }
             ParsedStderr::Other(msg) => {

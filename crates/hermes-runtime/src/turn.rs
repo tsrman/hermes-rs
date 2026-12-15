@@ -1032,6 +1032,9 @@ pub enum TurnEvent<'a> {
         duration: std::time::Duration,
     },
     IterationLimit(u32),
+    /// The model stopped with `finish_reason == "length"` (reached its `max_tokens` output limit)
+    /// and the partial text response was saved as-is.
+    OutputTruncated,
     /// The provider rejected the request as too large and the earlier steps of this turn were
     /// replaced by a summary; the request is sent again.
     ContextSqueezed,
@@ -1537,11 +1540,15 @@ where
                         &route.model,
                         matches!(route.provider, Provider::Responses(_)),
                     );
+                    let has_tool_work =
+                        crate::stall_guards::tool_results_since_last_user(&sent) > 0;
                     let stall_continue = !tools.is_empty()
-                        && crate::stall_guards::trailing_continue_intent(&stripped);
+                        && (crate::stall_guards::trailing_continue_intent(&stripped)
+                            || (has_tool_work
+                                && crate::stall_guards::trailing_tool_lead_in(&stripped)));
                     let degenerate = !stall_continue
                         && ack_mode != "off"
-                        && crate::stall_guards::tool_results_since_last_user(&sent) > 0
+                        && has_tool_work
                         && crate::stall_guards::looks_like_degenerate_final(&stripped, query);
                     if stall_continue || degenerate {
                         stall_continuations += 1;
@@ -1580,6 +1587,30 @@ where
             Some("length") if result.tool_calls.is_empty() && !result.content.trim().is_empty() => {
                 // Save output-token-truncated replies instead of discarding the entire turn on resume.
                 let stored = redact_assistant_reply(&result.content, options.keep_phone_numbers);
+                if options.stall_guards
+                    && stall_continuations < crate::stall_guards::MAX_STALL_CONTINUATIONS
+                    && !tools.is_empty()
+                {
+                    let stripped = crate::stall_guards::strip_think_blocks(&result.content);
+                    let has_tool_work =
+                        crate::stall_guards::tool_results_since_last_user(&sent) > 0;
+                    if crate::stall_guards::trailing_continue_intent(&stripped)
+                        || (has_tool_work && crate::stall_guards::trailing_tool_lead_in(&stripped))
+                    {
+                        stall_continuations += 1;
+                        let interim = json!({"role": "assistant", "content": stored});
+                        let nudge = json!({
+                            "role": "user",
+                            "content": crate::stall_guards::CONTINUE_INTENT_NUDGE
+                        });
+                        sent.push(interim.clone());
+                        messages.push(interim);
+                        sent.push(nudge.clone());
+                        messages.push(nudge);
+                        continue;
+                    }
+                }
+                on_event(TurnEvent::OutputTruncated);
                 messages.push(json!({"role": "assistant", "content": stored}));
                 let appended = messages.split_off(first_new_message);
                 messages.remove(0);

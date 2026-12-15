@@ -1884,6 +1884,10 @@ fn format_json_event(event: TurnEvent<'_>) -> Event {
             fields.insert("limit".into(), serde_json::json!(limit));
             json_event("iteration_limit", fields)
         }
+        TurnEvent::OutputTruncated => {
+            fields.insert("reason".into(), serde_json::json!("length"));
+            json_event("output_truncated", fields)
+        }
         TurnEvent::ContextSqueezed => {
             fields.insert("reason".into(), serde_json::json!("midturn"));
             json_event("context_compressed", fields)
@@ -1933,6 +1937,10 @@ fn format_event(event: TurnEvent<'_>, detailed: bool) -> Event {
         TurnEvent::IterationLimit(limit) => Event::Stderr(format!(
             "Iteration limit reached ({limit}). Requesting summary."
         )),
+        TurnEvent::OutputTruncated => Event::Stderr(
+            "Response truncated: model reached its max_tokens output limit. Send \"continue\" or raise max_tokens."
+                .into(),
+        ),
         TurnEvent::ContextSqueezed => Event::Stderr(
             "Context window exceeded: replacing earlier steps of this turn with a summary and retrying."
                 .into(),
