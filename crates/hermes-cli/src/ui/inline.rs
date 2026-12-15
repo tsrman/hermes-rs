@@ -1029,7 +1029,8 @@ pub async fn run(
                                     }
                                     output_open
                                 }
-                                ParsedStderr::IterationLimit(msg) => {
+                                ParsedStderr::IterationLimit(msg)
+                                | ParsedStderr::OutputTruncated(msg) => {
                                     sp_for_events.pause_and_clear();
                                     if styled {
                                         eprintln!("  {FG_YELLOW}⚠{RESET} {msg}");

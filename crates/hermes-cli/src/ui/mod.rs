@@ -505,6 +505,7 @@ pub enum ParsedStderr {
     Fallback(String),
     ContextCompressed(String),
     IterationLimit(String),
+    OutputTruncated(String),
     Other(String),
 }
 
@@ -673,6 +674,9 @@ pub fn parse_stderr_event(text: &str) -> ParsedStderr {
     }
     if text.starts_with("Iteration limit reached") {
         return ParsedStderr::IterationLimit(text.to_owned());
+    }
+    if text.starts_with("Response truncated:") {
+        return ParsedStderr::OutputTruncated(text.to_owned());
     }
     ParsedStderr::Other(text.to_owned())
 }
@@ -1546,6 +1550,15 @@ mod tests {
                 tokens: 3200,
                 estimated: true
             }
+        );
+        assert_eq!(
+            parse_stderr_event(
+                "Response truncated: model reached its max_tokens output limit. Send \"continue\" or raise max_tokens."
+            ),
+            ParsedStderr::OutputTruncated(
+                "Response truncated: model reached its max_tokens output limit. Send \"continue\" or raise max_tokens."
+                    .into()
+            )
         );
     }
 

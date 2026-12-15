@@ -325,6 +325,114 @@ pub fn trailing_continue_intent(text: &str) -> bool {
     RE.is_match(&tail)
 }
 
+/// Multilingual mid-turn tool-call lead-in detector used after real tool work in the current turn.
+///
+/// Catches premature text stops that `trailing_continue_intent` (English-only reference regex)
+/// misses:
+/// 1. Short non-code replies (`<= 400` chars, `<= 3` non-empty lines) ending in a dangling colon
+///    (`:` / `：`) — e.g. `"Проверю ещё, как старый движок ведёт себя с datatable (карточка 118):"`
+///    or `"Let me inspect src/parser.rs:"`.
+/// 2. Short Russian or English first-person next-action announcements without a tool call (excluding
+///    questions, conditionals, and offers to the user).
+pub fn trailing_tool_lead_in(text: &str) -> bool {
+    static RU_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?iu)(?:^|[\s,;\u{2014}\u{2013}-])(?:(?:сейчас|теперь|далее|затем|потом|ещё|еще|сначала|давай(?:те)?|попробую)\s+)?(?:проверю|посмотрю|гляну|открою|прочитаю|изучу|поищу|найду|запущу|выполню|прогоню|протестирую|сравню|исправлю|поправлю|добавлю|обновлю|изменю|перечитаю|перепроверю|доделаю|продолжу|загляну|убежусь)\b[^\n]{0,160}$",
+        )
+        .unwrap()
+    });
+    static EN_INTENT_RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)(?:\blet me\b|\bi(?:['\u{2019}])?ll\b|\bi will\b)\s+(?:also\s+|first\s+|next\s+|now\s+)?(?:check|inspect|read|open|run|test|search|look|verify|investigate|examine|grep|find|review|compare|trace|debug|fix|update|edit|continue)\b[^\n]{0,160}$",
+        )
+        .unwrap()
+    });
+
+    let trimmed = text.trim();
+    let count = trimmed.chars().count();
+    if count == 0 || count > TRAILING_CONTINUE_INTENT_MAX_CHARS {
+        return false;
+    }
+    if trimmed.contains("```") {
+        return false;
+    }
+    let non_empty: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if non_empty.is_empty() || non_empty.len() > 3 {
+        return false;
+    }
+    let last_line = non_empty[non_empty.len() - 1];
+    if !last_line.chars().any(char::is_alphabetic) {
+        return false;
+    }
+
+    // Rule 1: Dangling colon at the end of a short lead-in after tool work.
+    if last_line.ends_with(':') || last_line.ends_with('\u{ff1a}') {
+        let lower = last_line.to_ascii_lowercase();
+        if lower.ends_with("http:") || lower.ends_with("https:") {
+            return false;
+        }
+        return true;
+    }
+
+    // Rule 2: Explicit first-person next-action announcement (RU / EN) in the final sentence,
+    // keeping dotted file names (e.g. `config.rs`) intact while excluding questions and
+    // conditional offers to the user.
+    let tail_sentence = last_sentence(last_line);
+    if tail_sentence.is_empty()
+        || tail_sentence.ends_with('?')
+        || tail_sentence.ends_with('!')
+        || tail_sentence.ends_with('\u{ff1f}')
+        || tail_sentence.ends_with('\u{ff01}')
+        || tail_sentence.chars().count() > 220
+    {
+        return false;
+    }
+    let lower = tail_sentence.to_lowercase();
+    const USER_HANDOFF_MARKERS: &[&str] = &[
+        "если ",
+        "могу ",
+        "можете ",
+        "скажите",
+        "подтвердите",
+        "уточните",
+        "нужно ли",
+        "хотите",
+        "if you",
+        "would you",
+        "let me know",
+        "please confirm",
+        "feel free",
+    ];
+    if USER_HANDOFF_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return false;
+    }
+    RU_INTENT_RE.is_match(tail_sentence) || EN_INTENT_RE.is_match(tail_sentence)
+}
+
+/// Extract the final sentence from a single line by splitting on sentence-ending punctuation
+/// followed by whitespace (so dotted paths like `config.rs` stay intact).
+fn last_sentence(line: &str) -> &str {
+    let mut start = 0usize;
+    let mut chars = line.char_indices().peekable();
+    while let Some((_, ch)) = chars.next() {
+        if matches!(ch, '.' | '!' | '?' | '\u{3002}' | '\u{ff01}' | '\u{ff1f}') {
+            if let Some(&(next_idx, next_ch)) = chars.peek() {
+                if next_ch.is_whitespace() {
+                    start = next_idx;
+                }
+            }
+        }
+    }
+    line[start..].trim()
+}
+
 /// Collapsed-fragment detector (`agent.agent_runtime_helpers.looks_like_degenerate_final`):
 /// true when a text stop after real tool work is `<= 24` chars, lacks terminal punctuation, and
 /// either opens with stray punctuation before a letter or is pure non-ASCII letters in an ASCII prompt.
