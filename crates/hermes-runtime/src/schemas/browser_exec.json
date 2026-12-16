@@ -1,6 +1,6 @@
 {
   "name": "browser_exec",
-  "description": "Execute a Python browser automation script against the live CDP browser session. Preloaded stdlib helpers are available without imports: cdp(method, params=None, target_id=None, timeout=30.0), ensure_real_tab(), goto_url(url, wait=True), wait_for_load(timeout=15.0), page_info(), js(expression, await_promise=True), fill_input(selector, value), click_at_xy(x, y), capture_screenshot(path=None, full_page=False), new_tab(url='about:blank'), switch_tab(target_id), list_tabs(), close_tab(target_id), list_frames(). Standard output is returned verbatim; call browser_exec with one cohesive script per step. (Requires a system Python interpreter; if unavailable, use browser_cdp directly.)",
+  "description": "Execute a Python browser automation script against the live CDP browser session. Preloaded stdlib helpers are available without imports: cdp(method, params=None, target_id=None, timeout=30.0), ensure_real_tab(), goto_url(url, wait=True), wait_for_load(timeout=15.0), page_info(), js(expression, await_promise=True), fill_input(selector, value), click_at_xy(x, y), capture_screenshot(path=None, full_page=False), new_tab(url='about:blank'), switch_tab(target_id), list_tabs(), close_tab(target_id), list_frames(). Standard output is returned verbatim; call browser_exec with one cohesive script per step. (Uses system Python when available, or the embedded RustPython interpreter on Windows/embedded builds; use browser_cdp directly if unavailable.)",
   "parameters": {
     "type": "object",
     "properties": {

@@ -3738,6 +3738,75 @@ fn run_stdio_worker_inner() -> Result<u8, String> {
     result.map(|()| 0)
 }
 
+/// Run a one-shot Python script inside the sandboxed RustPython VM with `_sandbox_os`
+/// (plus Windows `_sandbox_winreg`/`_sandbox_winapi`) and one caller-supplied native module.
+/// Returns `None` on clean completion or `Some(error_message)` on compilation/runtime exception.
+pub(crate) fn run_one_shot_sandboxed(
+    cwd: PathBuf,
+    source: &str,
+    extra_module: impl FnOnce(&rustpython_vm::Context) -> &'static rustpython_vm::builtins::PyModuleDef,
+) -> Option<String> {
+    let abort = Arc::new(AbortState::new());
+    let _exit_guard = ExitGuard(Arc::clone(&abort));
+    BRIDGE.with(|slot| {
+        *slot.borrow_mut() = Some(BridgeState::new(
+            BridgeTransport::Stdio,
+            cwd,
+            None,
+            Vec::new(),
+            Arc::clone(&abort),
+        ));
+    });
+
+    let builder = Interpreter::builder(Settings::default());
+    let stdlib_defs = rustpython_stdlib::stdlib_module_defs(&builder.ctx);
+    let os_def = _sandbox_os::module_def(&builder.ctx);
+    let signal_def = _sandbox_signal::module_def(&builder.ctx);
+    let bridge_def = _hermes_bridge::module_def(&builder.ctx);
+    let extra_def = extra_module(&builder.ctx);
+    #[cfg(windows)]
+    let winreg_def = _sandbox_winreg::module_def(&builder.ctx);
+    #[cfg(windows)]
+    let winapi_def = _sandbox_winapi::module_def(&builder.ctx);
+    let builder = builder
+        .add_native_modules(&stdlib_defs)
+        .add_native_module(os_def)
+        .add_native_module(signal_def)
+        .add_native_module(bridge_def)
+        .add_native_module(extra_def);
+    #[cfg(windows)]
+    let builder = builder
+        .add_native_module(winreg_def)
+        .add_native_module(winapi_def);
+    let interp = builder
+        .add_frozen_modules(rustpython_pylib::FROZEN_STDLIB)
+        .build();
+
+    let boot_src = bootstrap_source(&[], &[]);
+    interp.enter(|vm| {
+        let scope = vm.new_scope_with_builtins();
+        let boot_code = match vm.compile(&boot_src, Mode::Exec, "<sandbox_bootstrap>") {
+            Ok(c) => c,
+            Err(err) => return Some(format!("Failed to compile sandbox bootstrap: {err}")),
+        };
+        if let Err(exc) = vm.run_code_obj(boot_code, scope.clone()) {
+            let mut msg = String::new();
+            let _ = vm.write_exception(&mut msg, &exc);
+            return Some(msg);
+        }
+        let compiled = match vm.compile(source, Mode::Exec, "<browser_exec_runner>") {
+            Ok(c) => c,
+            Err(err) => return Some(format!("Failed to compile runner: {err}")),
+        };
+        if let Err(exc) = vm.run_code_obj(compiled, scope) {
+            let mut msg = String::new();
+            let _ = vm.write_exception(&mut msg, &exc);
+            return Some(msg);
+        }
+        None
+    })
+}
+
 pub(crate) struct EmbeddedSubprocessKernel {
     pub(crate) child: tokio::process::Child,
     #[cfg(unix)]

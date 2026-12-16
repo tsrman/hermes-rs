@@ -10,9 +10,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use hermes_runtime::local_owner::{
-    self, read_frame, send_v2_command, write_frame, ActiveTurnSummary, ApprovalScope, GuiCommand,
-    GuiReply, ProfileEntry, SequencedTurnEvent, SessionSummary, TranscriptItem, TurnStreamEvent,
-    V2Envelope, PROTOCOL_V2,
+    self, read_frame, send_v2_command, send_v2_command_with_timeout, write_frame,
+    ActiveTurnSummary, ApprovalScope, GuiCommand, GuiReply, ProfileEntry, SequencedTurnEvent,
+    SessionSummary, TranscriptItem, TurnStreamEvent, V2Envelope, PROTOCOL_V2,
 };
 use hermes_runtime::turn::ApprovalDecision;
 use tokio::runtime::Runtime;
@@ -62,6 +62,12 @@ pub enum BackendUpdate {
         profile: PathBuf,
         message: String,
         is_error: bool,
+    },
+    BrowserResult {
+        profile: PathBuf,
+        is_error: bool,
+        message: String,
+        connected: bool,
     },
     ConversationError(String),
     Error(String),
@@ -379,6 +385,58 @@ impl OwnerClient {
                 }
                 Err(err) => {
                     let _ = tx.send(BackendUpdate::Error(err));
+                }
+                _ => {}
+            }
+        });
+    }
+
+    pub fn browser_command(&self, profile: PathBuf, argument: String) {
+        let tx = self.sender(Request::Profile);
+        self.runtime().spawn(async move {
+            if let Err(err) = ensure_owner_running(&profile).await {
+                let _ = tx.send(BackendUpdate::BrowserResult {
+                    profile,
+                    is_error: true,
+                    message: err,
+                    connected: false,
+                });
+                return;
+            }
+            match send_v2_command_with_timeout(
+                &profile,
+                GuiCommand::Browser { argument },
+                Duration::from_secs(30),
+            )
+            .await
+            {
+                Ok(GuiReply::BrowserResult {
+                    is_error,
+                    message,
+                    connected,
+                }) => {
+                    let _ = tx.send(BackendUpdate::BrowserResult {
+                        profile,
+                        is_error,
+                        message,
+                        connected,
+                    });
+                }
+                Ok(GuiReply::Error { message }) => {
+                    let _ = tx.send(BackendUpdate::BrowserResult {
+                        profile,
+                        is_error: true,
+                        message,
+                        connected: false,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(BackendUpdate::BrowserResult {
+                        profile,
+                        is_error: true,
+                        message: err,
+                        connected: false,
+                    });
                 }
                 _ => {}
             }

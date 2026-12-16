@@ -414,6 +414,18 @@ pub async fn disconnect_browser(task_id: &str) -> bool {
     was_attached || killed
 }
 
+/// Return whether a live CDP supervisor is currently attached for `task_id`.
+pub async fn is_connected(task_id: &str) -> bool {
+    browser_supervisor::get(task_id).await.is_some()
+}
+
+/// Ensure a live CDP supervisor is attached to `ws_url` for `task_id`.
+pub async fn attach_existing_endpoint(task_id: &str, ws_url: &str) -> Result<(), String> {
+    browser_supervisor::ensure(task_id, ws_url)
+        .await
+        .map(|_| ())
+}
+
 /// Inspect the current browser connection, open page tabs, and pending dialogs for `task_id`.
 pub async fn browser_status(task_id: &str, configured_url: Option<&str>) -> BrowserStatusInfo {
     let spawned_pid = spawned_pid_for(task_id);

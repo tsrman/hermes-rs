@@ -173,6 +173,10 @@ const GUI_SLASH_COMMANDS: &[(&str, &str)] = &[
         "switch project working directory (or open folder picker)",
     ),
     ("/attach", "attach file(s) to message / copy into workspace"),
+    (
+        "/browser",
+        "connect or manage local CDP browser (connect [--launch] | status | disconnect)",
+    ),
     ("/setup", "open profile setup & provider settings"),
     ("/new", "start a new conversation"),
     ("/reset", "alias for /new"),
@@ -340,7 +344,7 @@ impl GuiState {
         } else {
             self.composer_input.clear();
             let mut text = item.replacement.clone();
-            if matches!(text.as_str(), "/skills" | "/cd" | "/attach")
+            if matches!(text.as_str(), "/skills" | "/cd" | "/attach" | "/browser")
                 || item.detail.starts_with("[skill]")
             {
                 text.push(' ');
@@ -1083,6 +1087,16 @@ mod tests {
         st.composer_input.insert_str("/au");
         let (_, slash_items) = st.compute_completions(&work).expect("slash completions");
         assert!(slash_items.iter().any(|i| i.replacement == "/audit"));
+
+        st.composer_input.clear();
+        st.composer_input.insert_str("/bro");
+        let (_, browser_items) = st.compute_completions(&work).expect("browser completions");
+        let browser_item = browser_items
+            .into_iter()
+            .find(|i| i.replacement == "/browser")
+            .expect("/browser completion");
+        st.insert_completion(&browser_item);
+        assert_eq!(st.composer_input.as_str(), "/browser ");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

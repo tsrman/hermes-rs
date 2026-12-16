@@ -402,6 +402,8 @@ async fn handle_v1(mut stream: OwnerStream, home: &Path, request: ChatRequest) -
     Ok(())
 }
 
+const GUI_BROWSER_SCOPE: &str = "gui";
+
 async fn handle_v2(
     mut stream: OwnerStream,
     home: Arc<Path>,
@@ -455,6 +457,8 @@ async fn handle_v2(
                 match hermes_runtime::storage::delete_session(&home, &session_id) {
                     Ok(_) => {
                         hermes_runtime::terminal::forget_session(&session_id);
+                        let _ =
+                            hermes_runtime::browser_connect::disconnect_browser(&session_id).await;
                         hub.forget_session_grants(&session_id);
                         GuiReply::Ack
                     }
@@ -476,7 +480,7 @@ async fn handle_v2(
             cwd,
             yolo,
         } => {
-            let request = match chat::prepare_gui_turn(
+            let mut request = match chat::prepare_gui_turn(
                 &home,
                 session_id.clone(),
                 query.clone(),
@@ -489,6 +493,20 @@ async fn handle_v2(
                     return write_frame(&mut stream, &GuiReply::Error { message }).await;
                 }
             };
+            if let Some(override_url) = hub.browser_cdp_override() {
+                request.set_browser_cdp_url(override_url);
+            }
+            if let Some(cdp_url) = request.browser_cdp_url().map(str::to_owned) {
+                if hermes_runtime::browser_connect::is_connected(GUI_BROWSER_SCOPE).await {
+                    let task_key = session_id.as_deref().unwrap_or("default");
+                    if hermes_runtime::browser_connect::attach_existing_endpoint(task_key, &cdp_url)
+                        .await
+                        .is_ok()
+                    {
+                        hub.record_browser_scope(task_key.to_owned());
+                    }
+                }
+            }
             hermes_runtime::approval_policy::warm_up();
             let policy = request.approval_policy();
             if let (Some(sid), Some(pol)) = (session_id.as_deref(), policy.as_deref()) {
@@ -559,6 +577,41 @@ async fn handle_v2(
             };
             write_frame(&mut stream, &reply).await
         }
+        GuiCommand::Browser { argument } => {
+            let configured = match hub.browser_cdp_override() {
+                Some(override_url) => override_url,
+                None => hermes_runtime::config::load_chat_settings(Some(&home))
+                    .ok()
+                    .and_then(|c| c.browser.cdp_url),
+            };
+            let (is_error, message, cdp_update) = crate::browser::execute_slash_browser(
+                Some(&home),
+                GUI_BROWSER_SCOPE,
+                configured.as_deref(),
+                &argument,
+            )
+            .await;
+            if let Some(new_url) = cdp_update {
+                if new_url.is_none() {
+                    for attached_scope in hub.take_browser_scopes() {
+                        let _ =
+                            hermes_runtime::browser_connect::disconnect_browser(&attached_scope)
+                                .await;
+                    }
+                }
+                hub.set_browser_cdp_override(new_url);
+            }
+            let connected = hermes_runtime::browser_connect::is_connected(GUI_BROWSER_SCOPE).await;
+            write_frame(
+                &mut stream,
+                &GuiReply::BrowserResult {
+                    is_error,
+                    message,
+                    connected,
+                },
+            )
+            .await
+        }
     }
 }
 
@@ -611,8 +664,8 @@ async fn run_managed_turn(
         true
     };
     let approve = |req| {
-        let rx = emitter.request_approval(req);
-        async move { rx.await.unwrap_or(ApprovalDecision::Unavailable) }
+        let waiter = emitter.request_approval_guarded(req);
+        async move { waiter.wait().await }
     };
 
     let mut cancelled = false;

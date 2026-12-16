@@ -91,19 +91,52 @@ fn random_hex_token() -> Result<String, String> {
     Ok(out)
 }
 
-fn detect_python_bin() -> &'static str {
-    for candidate in ["python3", "python"] {
-        if std::process::Command::new(candidate)
-            .arg("--version")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success())
-        {
-            return candidate;
+fn is_windows_store_python_stub(path: &Path) -> bool {
+    let lower = path.to_string_lossy().to_ascii_lowercase();
+    lower.contains("\\microsoft\\windowsapps\\") || lower.contains("/microsoft/windowsapps/")
+}
+
+fn embedded_engine_requested() -> bool {
+    #[cfg(any(windows, feature = "embedded-python"))]
+    {
+        std::env::var("HERMES_PYTHON_ENGINE").ok().is_some_and(|v| {
+            v.eq_ignore_ascii_case("embedded") || v.eq_ignore_ascii_case("rustpython")
+        })
+    }
+    #[cfg(not(any(windows, feature = "embedded-python")))]
+    {
+        false
+    }
+}
+
+fn detect_system_python_bin() -> Option<PathBuf> {
+    if embedded_engine_requested() {
+        return None;
+    }
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let names: &[&str] = if cfg!(windows) {
+        &["python3.exe", "python.exe"]
+    } else {
+        &["python3", "python"]
+    };
+    for name in names {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if !candidate.is_file() || is_windows_store_python_stub(&candidate) {
+                continue;
+            }
+            if std::process::Command::new(&candidate)
+                .arg("--version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                return Some(candidate);
+            }
         }
     }
-    "python3"
+    None
 }
 
 fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -118,7 +151,7 @@ fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-const PYTHON_RUNNER: &str = r#"import base64
+const PYTHON_RUNNER_HEAD: &str = r#"import base64
 import json
 import os
 import sys
@@ -158,8 +191,9 @@ def _bridge_request(path, payload=None):
     if isinstance(parsed, dict) and parsed.get("error"):
         raise RuntimeError(str(parsed["error"]))
     return parsed
+"#;
 
-
+const BROWSER_HELPERS_PY: &str = r#"
 def _active_target():
     res = _bridge_request("/active_target")
     return res.get("target_id")
@@ -333,11 +367,8 @@ def capture_screenshot(path=None, full_page=False):
     return out_path
 
 
-def main():
-    user_path = sys.argv[1]
-    with open(user_path, "r", encoding="utf-8") as f:
-        user_code = f.read()
-    env = {
+def _make_exec_env():
+    return {
         "__name__": "__main__",
         "cdp": cdp,
         "list_tabs": list_tabs,
@@ -354,6 +385,14 @@ def main():
         "click_at_xy": click_at_xy,
         "capture_screenshot": capture_screenshot,
     }
+"#;
+
+const PYTHON_RUNNER_TAIL: &str = r#"
+def main():
+    user_path = sys.argv[1]
+    with open(user_path, "r", encoding="utf-8") as f:
+        user_code = f.read()
+    env = _make_exec_env()
     exec(compile(user_code, "<browser_exec>", "exec"), env, env)
 
 
@@ -361,22 +400,20 @@ if __name__ == "__main__":
     main()
 "#;
 
-async fn handle_bridge_connection(
-    mut stream: TcpStream,
-    token: String,
-    supervisor: Arc<CdpSupervisor>,
+async fn dispatch_bridge_request(
+    method: &str,
+    path: &str,
+    body: &[u8],
+    supervisor: &Arc<CdpSupervisor>,
     allow_private_urls: bool,
-) {
-    let Ok((method, path, body)) = read_http_request(&mut stream, &token).await else {
-        return;
-    };
-    let (status, payload) = match (method.as_str(), path.as_str()) {
+) -> (u16, Value) {
+    match (method, path) {
         ("GET", "/active_target") => {
             let tid = supervisor.active_target_id().await;
             (200, json!({"target_id": tid}))
         }
         ("POST", "/active_target") => {
-            let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            let req: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
             if let Some(tid) = req.get("target_id").and_then(Value::as_str) {
                 supervisor.set_active_target(tid);
                 (200, json!({"ok": true, "target_id": tid}))
@@ -389,24 +426,16 @@ async fn handle_bridge_connection(
             Err(err) => (500, json!({"error": redact_sensitive_text(&err)})),
         },
         ("POST", "/cdp") => {
-            let req: Value = match serde_json::from_slice(&body) {
+            let req: Value = match serde_json::from_slice(body) {
                 Ok(v) => v,
-                Err(err) => {
-                    let _ =
-                        write_http_response(&mut stream, 400, &json!({"error": err.to_string()}))
-                            .await;
-                    return;
-                }
+                Err(err) => return (400, json!({"error": err.to_string()})),
             };
             let cdp_method = req
                 .get("method")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if cdp_method.is_empty() {
-                let _ =
-                    write_http_response(&mut stream, 400, &json!({"error": "CDP method required"}))
-                        .await;
-                return;
+                return (400, json!({"error": "CDP method required"}));
             }
             let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
             let target_id = req
@@ -432,8 +461,7 @@ async fn handle_bridge_connection(
                     .get("error")
                     .and_then(Value::as_str)
                     .unwrap_or("Blocked by browser URL policy");
-                let _ = write_http_response(&mut stream, 403, &json!({"error": msg})).await;
-                return;
+                return (403, json!({"error": msg}));
             }
 
             match supervisor
@@ -448,7 +476,20 @@ async fn handle_bridge_connection(
             }
         }
         _ => (404, json!({"error": "Not found"})),
+    }
+}
+
+async fn handle_bridge_connection(
+    mut stream: TcpStream,
+    token: String,
+    supervisor: Arc<CdpSupervisor>,
+    allow_private_urls: bool,
+) {
+    let Ok((method, path, body)) = read_http_request(&mut stream, &token).await else {
+        return;
     };
+    let (status, payload) =
+        dispatch_bridge_request(&method, &path, &body, &supervisor, allow_private_urls).await;
     let _ = write_http_response(&mut stream, status, &payload).await;
 }
 
@@ -670,6 +711,38 @@ pub(crate) async fn call(
         Err(err) => return json!({"error": err}),
     };
 
+    let Ok(tempdir) = tempfile::Builder::new()
+        .prefix("hermes-browser-exec-")
+        .tempdir()
+    else {
+        return json!({"error": "Failed to allocate temporary workspace for browser_exec."});
+    };
+    let artifact_dir = tempdir.path().join("artifacts");
+    if let Err(err) = std::fs::create_dir_all(&artifact_dir) {
+        return json!({"error": format!("Failed to prepare artifact dir: {err}")});
+    }
+
+    let Some(python) = detect_system_python_bin() else {
+        #[cfg(any(windows, feature = "embedded-python"))]
+        {
+            return embedded_runner::run_in_embedded_python(
+                code,
+                &artifact_dir,
+                supervisor,
+                settings.allow_private_urls,
+                timeout_secs,
+                vision_native,
+            )
+            .await;
+        }
+        #[cfg(not(any(windows, feature = "embedded-python")))]
+        {
+            return json!({
+                "error": "No system Python interpreter (python3/python) found for browser_exec. Install Python or use browser_cdp directly."
+            });
+        }
+    };
+
     let token = match random_hex_token() {
         Ok(t) => t,
         Err(err) => return json!({"error": err}),
@@ -685,30 +758,18 @@ pub(crate) async fn call(
         Err(err) => return json!({"error": err}),
     };
 
-    let Ok(tempdir) = tempfile::Builder::new()
-        .prefix("hermes-browser-exec-")
-        .tempdir()
-    else {
-        let _ = stop_bridge.send(());
-        return json!({"error": "Failed to allocate temporary workspace for browser_exec."});
-    };
     let runner_path = tempdir.path().join("_runner.py");
     let user_path = tempdir.path().join("script.py");
-    let artifact_dir = tempdir.path().join("artifacts");
-    if let Err(err) = std::fs::create_dir_all(&artifact_dir) {
-        let _ = stop_bridge.send(());
-        return json!({"error": format!("Failed to prepare artifact dir: {err}")});
-    }
-    if std::fs::write(&runner_path, PYTHON_RUNNER).is_err()
+    let runner_source = format!("{PYTHON_RUNNER_HEAD}{BROWSER_HELPERS_PY}{PYTHON_RUNNER_TAIL}");
+    if std::fs::write(&runner_path, runner_source).is_err()
         || std::fs::write(&user_path, code).is_err()
     {
         let _ = stop_bridge.send(());
         return json!({"error": "Failed to write script to temporary workspace."});
     }
 
-    let python = detect_python_bin();
     let started = Instant::now();
-    let mut cmd = tokio::process::Command::new(python);
+    let mut cmd = tokio::process::Command::new(&python);
     cmd.arg("-I")
         .arg(&runner_path)
         .arg(&user_path)
@@ -730,7 +791,7 @@ pub(crate) async fn call(
         Ok(c) => c,
         Err(err) => {
             let _ = stop_bridge.send(());
-            return json!({"error": format!("Failed to spawn {python}: {err}")});
+            return json!({"error": format!("Failed to spawn {}: {err}", python.display())});
         }
     };
 
@@ -758,46 +819,301 @@ pub(crate) async fn call(
             let exit_code = out.status.code().unwrap_or(-1);
             let raw_stdout = String::from_utf8_lossy(&out.stdout);
             let raw_stderr = String::from_utf8_lossy(&out.stderr);
-            let stdout = clip_head(
-                &crate::browser_vault::scrub_registered_secrets(&redact_sensitive_text(
-                    &raw_stdout,
-                )),
-                STDOUT_CAP_CHARS,
-            );
-            let stderr = clip_tail(
-                &crate::browser_vault::scrub_registered_secrets(&redact_sensitive_text(
-                    &raw_stderr,
-                )),
-                STDERR_CAP_CHARS,
-            );
-            let (screenshots, multimodal) =
-                collect_screenshots(&artifact_dir, &stdout, vision_native);
+            format_exec_result(
+                exit_code,
+                &raw_stdout,
+                &raw_stderr,
+                elapsed_ms,
+                &artifact_dir,
+                vision_native,
+            )
+        }
+    }
+}
 
-            let mut obj = Map::new();
-            obj.insert("success".into(), json!(out.status.success()));
-            obj.insert("exit_code".into(), json!(exit_code));
-            obj.insert("elapsed_ms".into(), json!(elapsed_ms));
-            obj.insert("stdout".into(), json!(stdout));
-            if !stderr.is_empty() {
-                obj.insert("stderr".into(), json!(stderr));
+fn format_exec_result(
+    exit_code: i32,
+    raw_stdout: &str,
+    raw_stderr: &str,
+    elapsed_ms: u64,
+    artifact_dir: &Path,
+    vision_native: bool,
+) -> Value {
+    let stdout = clip_head(
+        &crate::browser_vault::scrub_registered_secrets(&redact_sensitive_text(raw_stdout)),
+        STDOUT_CAP_CHARS,
+    );
+    let stderr = clip_tail(
+        &crate::browser_vault::scrub_registered_secrets(&redact_sensitive_text(raw_stderr)),
+        STDERR_CAP_CHARS,
+    );
+    let (screenshots, multimodal) = collect_screenshots(artifact_dir, &stdout, vision_native);
+    let ok = exit_code == 0;
+
+    let mut obj = Map::new();
+    obj.insert("success".into(), json!(ok));
+    obj.insert("exit_code".into(), json!(exit_code));
+    obj.insert("elapsed_ms".into(), json!(elapsed_ms));
+    obj.insert("stdout".into(), json!(stdout));
+    if !stderr.is_empty() {
+        obj.insert("stderr".into(), json!(stderr));
+    }
+    if !screenshots.is_empty() {
+        obj.insert("screenshots".into(), json!(screenshots));
+    }
+    if !multimodal.is_empty() {
+        obj.insert("_hermes_multimodal_images".into(), Value::Array(multimodal));
+    }
+    if !ok {
+        obj.insert(
+            "error".into(),
+            json!(if stderr.is_empty() {
+                format!("Script exited with status {exit_code}")
+            } else {
+                stderr.clone()
+            }),
+        );
+    }
+    Value::Object(obj)
+}
+
+#[cfg(any(windows, feature = "embedded-python"))]
+mod embedded_runner {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use rustpython_vm::{pymodule, PyResult, VirtualMachine};
+
+    struct EmbeddedBridgeState {
+        supervisor: Arc<CdpSupervisor>,
+        allow_private_urls: bool,
+        handle: tokio::runtime::Handle,
+        abort: Arc<AtomicBool>,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+    }
+
+    thread_local! {
+        static EMBEDDED_BRIDGE: RefCell<Option<EmbeddedBridgeState>> = const { RefCell::new(None) };
+    }
+
+    #[pymodule]
+    mod _hermes_browser_bridge {
+        use super::*;
+
+        #[pyfunction]
+        fn request(
+            path: String,
+            payload_json: Option<String>,
+            vm: &VirtualMachine,
+        ) -> PyResult<String> {
+            let (supervisor, allow_private_urls, handle, abort) = EMBEDDED_BRIDGE.with(|slot| {
+                let borrow = slot.borrow();
+                let Some(state) = borrow.as_ref() else {
+                    return Err(vm.new_runtime_error("browser bridge not initialized"));
+                };
+                Ok((
+                    Arc::clone(&state.supervisor),
+                    state.allow_private_urls,
+                    state.handle.clone(),
+                    Arc::clone(&state.abort),
+                ))
+            })?;
+            if abort.load(Ordering::Acquire) {
+                return Err(vm.new_exception_msg(
+                    vm.ctx.exceptions.keyboard_interrupt.to_owned(),
+                    "browser_exec timed out".into(),
+                ));
             }
-            if !screenshots.is_empty() {
-                obj.insert("screenshots".into(), json!(screenshots));
+            let (method, body) = match payload_json {
+                Some(raw) => ("POST", raw.into_bytes()),
+                None => ("GET", Vec::new()),
+            };
+            let (status, payload) = handle.block_on(dispatch_bridge_request(
+                method,
+                &path,
+                &body,
+                &supervisor,
+                allow_private_urls,
+            ));
+            if status >= 400 {
+                let detail = payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("Bridge HTTP {status}"));
+                return Err(vm.new_runtime_error(detail));
             }
-            if !multimodal.is_empty() {
-                obj.insert("_hermes_multimodal_images".into(), Value::Array(multimodal));
+            serde_json::to_string(&payload).map_err(|e| vm.new_runtime_error(e.to_string()))
+        }
+
+        #[pyfunction]
+        fn finish(exit_code: i32, stdout: String, stderr: String) {
+            EMBEDDED_BRIDGE.with(|slot| {
+                if let Some(state) = slot.borrow_mut().as_mut() {
+                    state.exit_code = exit_code;
+                    state.stdout = stdout;
+                    state.stderr = stderr;
+                }
+            });
+        }
+    }
+
+    const EMBEDDED_HEAD: &str = r#"import base64
+import contextlib
+import io
+import json
+import os
+import sys
+import time
+import traceback
+import _hermes_browser_bridge
+
+_SHOT_META_PATH = os.path.join(_ARTIFACT_DIR, ".screenshots.json")
+_SHOT_COUNTER = 0
+
+
+def _bridge_request(path, payload=None):
+    raw = _hermes_browser_bridge.request(
+        path,
+        None if payload is None else json.dumps(payload),
+    )
+    parsed = json.loads(raw) if raw else {}
+    if isinstance(parsed, dict) and parsed.get("error"):
+        raise RuntimeError(str(parsed["error"]))
+    return parsed
+"#;
+
+    const EMBEDDED_TAIL: &str = r#"
+_stdout_buf = io.StringIO()
+_stderr_buf = io.StringIO()
+_exit_code = 0
+with contextlib.redirect_stdout(_stdout_buf), contextlib.redirect_stderr(_stderr_buf):
+    try:
+        _env = _make_exec_env()
+        exec(compile(_USER_CODE, "<browser_exec>", "exec"), _env, _env)
+    except SystemExit as _exc:
+        if isinstance(_exc.code, int):
+            _exit_code = _exc.code
+        elif _exc.code is None:
+            _exit_code = 0
+        else:
+            _stderr_buf.write(str(_exc.code) + "\n")
+            _exit_code = 1
+    except BaseException:
+        traceback.print_exc()
+        _exit_code = 1
+_hermes_browser_bridge.finish(_exit_code, _stdout_buf.getvalue(), _stderr_buf.getvalue())
+"#;
+
+    pub(super) async fn run_in_embedded_python(
+        code: &str,
+        artifact_dir: &Path,
+        supervisor: Arc<CdpSupervisor>,
+        allow_private_urls: bool,
+        timeout_secs: f64,
+        vision_native: bool,
+    ) -> Value {
+        let started = Instant::now();
+        let abort = Arc::new(AtomicBool::new(false));
+        let abort_worker = Arc::clone(&abort);
+        let handle = tokio::runtime::Handle::current();
+        let code_owned = code.to_owned();
+        let artifact_owned = artifact_dir.to_path_buf();
+
+        let (done_tx, done_rx) = oneshot::channel::<Result<(i32, String, String), String>>();
+        let spawn_res = std::thread::Builder::new()
+            .name("hsr-browser-rustpython".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    EMBEDDED_BRIDGE.with(|slot| {
+                        *slot.borrow_mut() = Some(EmbeddedBridgeState {
+                            supervisor,
+                            allow_private_urls,
+                            handle,
+                            abort: abort_worker,
+                            exit_code: 0,
+                            stdout: String::new(),
+                            stderr: String::new(),
+                        });
+                    });
+
+                    let artifact_json = serde_json::to_string(&artifact_owned.to_string_lossy())
+                        .unwrap_or_else(|_| "\"\"".into());
+                    let user_code_json =
+                        serde_json::to_string(&code_owned).unwrap_or_else(|_| "\"\"".into());
+                    let full_source = format!(
+                        "_ARTIFACT_DIR = {artifact_json}\n_USER_CODE = {user_code_json}\n{EMBEDDED_HEAD}{BROWSER_HELPERS_PY}{EMBEDDED_TAIL}"
+                    );
+
+                    let run_err = crate::embedded_python::run_one_shot_sandboxed(
+                        artifact_owned,
+                        &full_source,
+                        _hermes_browser_bridge::module_def,
+                    );
+
+                    let state = EMBEDDED_BRIDGE.with(|slot| slot.borrow_mut().take());
+                    match (run_err, state) {
+                        (None, Some(st)) => Ok((st.exit_code, st.stdout, st.stderr)),
+                        (Some(err), Some(st)) => Ok((
+                            1,
+                            st.stdout,
+                            if st.stderr.is_empty() {
+                                err
+                            } else {
+                                format!("{}\n{err}", st.stderr)
+                            },
+                        )),
+                        (Some(err), None) => Err(err),
+                        (None, None) => Err("embedded browser_exec state missing".into()),
+                    }
+                }));
+                let outcome = match result {
+                    Ok(inner) => inner,
+                    Err(_) => Err("embedded RustPython panicked during browser_exec".into()),
+                };
+                let _ = done_tx.send(outcome);
+            });
+
+        if let Err(err) = spawn_res {
+            return json!({
+                "success": false,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "error": format!("Failed spawning embedded RustPython thread for browser_exec: {err}"),
+            });
+        }
+
+        match tokio::time::timeout(Duration::from_secs_f64(timeout_secs), done_rx).await {
+            Err(_) => {
+                abort.store(true, Ordering::Release);
+                json!({
+                    "success": false,
+                    "timed_out": true,
+                    "elapsed_ms": started.elapsed().as_millis() as u64,
+                    "error": format!("browser_exec timed out after {timeout_secs}s"),
+                })
             }
-            if !out.status.success() {
-                obj.insert(
-                    "error".into(),
-                    json!(if stderr.is_empty() {
-                        format!("Script exited with status {exit_code}")
-                    } else {
-                        stderr.clone()
-                    }),
-                );
-            }
-            Value::Object(obj)
+            Ok(Err(_)) => json!({
+                "success": false,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "error": "embedded RustPython worker exited unexpectedly".to_owned(),
+            }),
+            Ok(Ok(Err(err))) => json!({
+                "success": false,
+                "elapsed_ms": started.elapsed().as_millis() as u64,
+                "error": err,
+            }),
+            Ok(Ok(Ok((exit_code, raw_stdout, raw_stderr)))) => format_exec_result(
+                exit_code,
+                &raw_stdout,
+                &raw_stderr,
+                started.elapsed().as_millis() as u64,
+                artifact_dir,
+                vision_native,
+            ),
         }
     }
 }
@@ -898,6 +1214,127 @@ mod tests {
         assert!(stdout.contains("META_BLOCKED=Blocked:"));
 
         browser_supervisor::stop("exec-mock-test").await;
+        server.abort();
+    }
+
+    #[test]
+    fn windows_store_python_stub_is_skipped() {
+        assert!(is_windows_store_python_stub(Path::new(
+            r"C:\Users\alice\AppData\Local\Microsoft\WindowsApps\python.exe"
+        )));
+        assert!(!is_windows_store_python_stub(Path::new(
+            r"C:\Python312\python.exe"
+        )));
+    }
+
+    #[cfg(any(windows, feature = "embedded-python"))]
+    #[tokio::test]
+    async fn browser_exec_runs_on_embedded_rustpython_and_enforces_metadata_guard() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let ws_url = format!("ws://127.0.0.1:{port}/devtools/browser/embedded-test");
+
+        // Minimal 1x1 PNG (valid PNG magic header).
+        let tiny_png_b64 = base64_encode(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde");
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(txt))) = ws.next().await {
+                let req: Value = serde_json::from_str(&txt).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                match method {
+                    "Target.getTargets" => {
+                        ws.send(Message::text(
+                            json!({
+                                "id": id,
+                                "result": {
+                                    "targetInfos": [{
+                                        "targetId": "T-EMB",
+                                        "type": "page",
+                                        "url": "https://example.com"
+                                    }]
+                                }
+                            })
+                            .to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "Target.attachToTarget" => {
+                        ws.send(Message::text(
+                            json!({"id": id, "result": {"sessionId": "S-EMB"}}).to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "Runtime.evaluate" => {
+                        ws.send(Message::text(
+                            json!({
+                                "id": id,
+                                "result": {"result": {"type": "string", "value": "RustPython CDP Title"}}
+                            })
+                            .to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    "Page.captureScreenshot" => {
+                        ws.send(Message::text(
+                            json!({
+                                "id": id,
+                                "result": {"data": tiny_png_b64}
+                            })
+                            .to_string(),
+                        ))
+                        .await
+                        .unwrap();
+                    }
+                    _ => {
+                        ws.send(Message::text(json!({"id": id, "result": {}}).to_string()))
+                            .await
+                            .unwrap();
+                    }
+                }
+            }
+        });
+
+        let sup = browser_supervisor::ensure("exec-embedded-test", &ws_url)
+            .await
+            .unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        let artifact_dir = tmp.path().join("artifacts");
+        std::fs::create_dir_all(&artifact_dir).unwrap();
+
+        let script = r#"
+info = js('document.title')
+print('TITLE=' + str(info))
+shot = capture_screenshot()
+print('SHOT=' + shot)
+try:
+    cdp('Page.navigate', {'url': 'http://' + '169.254.169.254/latest'})
+except Exception as e:
+    print('META_BLOCKED=' + str(e))
+"#;
+        let out =
+            embedded_runner::run_in_embedded_python(script, &artifact_dir, sup, true, 30.0, true)
+                .await;
+        assert_eq!(out["success"], json!(true), "out was: {out}");
+        let stdout = out["stdout"].as_str().unwrap();
+        assert!(stdout.contains("TITLE=RustPython CDP Title"), "{stdout}");
+        assert!(stdout.contains("META_BLOCKED=Blocked:"), "{stdout}");
+        assert_eq!(
+            out["screenshots"].as_array().map(Vec::len),
+            Some(1),
+            "{out}"
+        );
+        assert_eq!(
+            out["_hermes_multimodal_images"].as_array().map(Vec::len),
+            Some(1),
+            "{out}"
+        );
+
+        browser_supervisor::stop("exec-embedded-test").await;
         server.abort();
     }
 }

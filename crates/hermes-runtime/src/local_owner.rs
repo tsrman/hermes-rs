@@ -693,6 +693,9 @@ pub enum GuiCommand {
         #[serde(default)]
         scope: ApprovalScope,
     },
+    Browser {
+        argument: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -808,6 +811,11 @@ pub enum GuiReply {
         turn_id: String,
     },
     TurnEvent(SequencedTurnEvent),
+    BrowserResult {
+        is_error: bool,
+        message: String,
+        connected: bool,
+    },
     Ack,
     Error {
         message: String,
@@ -849,6 +857,8 @@ impl ManagedTurn {
 struct TurnRegistry {
     turns: HashMap<String, Arc<Mutex<ManagedTurn>>>,
     session_grants: HashMap<String, SessionGrants>,
+    browser_cdp_override: Option<Option<String>>,
+    browser_attached_scopes: std::collections::HashSet<String>,
     completed: VecDeque<(Instant, String)>,
     next_id: u64,
 }
@@ -955,10 +965,28 @@ impl TurnEmitter {
         &self,
         request: ApprovalRequest,
     ) -> oneshot::Receiver<ApprovalDecision> {
+        let (_, rx) = self.request_approval_with_id(request);
+        rx
+    }
+
+    pub fn request_approval_guarded(&self, request: ApprovalRequest) -> PendingApprovalWaiter {
+        let (approval_id, rx) = self.request_approval_with_id(request);
+        PendingApprovalWaiter {
+            emitter: self.clone(),
+            approval_id,
+            rx: Some(rx),
+            resolved: approval_id.is_none(),
+        }
+    }
+
+    fn request_approval_with_id(
+        &self,
+        request: ApprovalRequest,
+    ) -> (Option<u64>, oneshot::Receiver<ApprovalDecision>) {
         let (tx, rx) = oneshot::channel();
         let mut guard = lock_unpoisoned(&self.turn);
         if guard.finished {
-            return rx;
+            return (None, rx);
         }
         guard.next_approval_id += 1;
         let approval_id = guard.next_approval_id;
@@ -967,13 +995,71 @@ impl TurnEmitter {
             approval_id,
             request,
         });
-        rx
+        (Some(approval_id), rx)
+    }
+
+    pub fn clear_pending_approval(&self, approval_id: u64) {
+        let mut guard = lock_unpoisoned(&self.turn);
+        if guard
+            .pending_approval
+            .as_ref()
+            .is_some_and(|(id, _, _)| *id == approval_id)
+        {
+            guard.pending_approval = None;
+            guard.publish(TurnStreamEvent::ApprovalResolved { approval_id });
+        }
+    }
+}
+
+/// Guarded approval receiver that clears `pending_approval` and emits `ApprovalResolved` if
+/// dropped before a decision arrives (for example, when an approval times out or the turn cancels).
+pub struct PendingApprovalWaiter {
+    emitter: TurnEmitter,
+    approval_id: Option<u64>,
+    rx: Option<oneshot::Receiver<ApprovalDecision>>,
+    resolved: bool,
+}
+
+impl PendingApprovalWaiter {
+    pub async fn wait(mut self) -> ApprovalDecision {
+        let decision = match self.rx.take() {
+            Some(rx) => rx.await.unwrap_or(ApprovalDecision::Unavailable),
+            None => ApprovalDecision::Unavailable,
+        };
+        self.resolved = true;
+        decision
+    }
+}
+
+impl Drop for PendingApprovalWaiter {
+    fn drop(&mut self) {
+        if !self.resolved {
+            if let Some(id) = self.approval_id {
+                self.emitter.clear_pending_approval(id);
+            }
+        }
     }
 }
 
 impl TurnHub {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn browser_cdp_override(&self) -> Option<Option<String>> {
+        self.registry().browser_cdp_override.clone()
+    }
+
+    pub fn set_browser_cdp_override(&self, url: Option<String>) {
+        self.registry().browser_cdp_override = Some(url);
+    }
+
+    pub fn record_browser_scope(&self, scope: String) {
+        self.registry().browser_attached_scopes.insert(scope);
+    }
+
+    pub fn take_browser_scopes(&self) -> Vec<String> {
+        self.registry().browser_attached_scopes.drain().collect()
     }
 
     pub fn create_turn(&self, session_id: Option<String>, query: String) -> TurnHandle {
@@ -1351,6 +1437,14 @@ pub fn load_profile_transcript(
 
 /// Convenience v2 single request-response client call (for non-streaming RPCs).
 pub async fn send_v2_command(home: &Path, command: GuiCommand) -> Result<GuiReply, String> {
+    send_v2_command_with_timeout(home, command, IO_TIMEOUT).await
+}
+
+pub async fn send_v2_command_with_timeout(
+    home: &Path,
+    command: GuiCommand,
+    reply_timeout: Duration,
+) -> Result<GuiReply, String> {
     let Some(mut stream) = connect(home).await? else {
         return Err("Local session owner is not running for this profile.".into());
     };
@@ -1362,7 +1456,7 @@ pub async fn send_v2_command(home: &Path, command: GuiCommand) -> Result<GuiRepl
         .await
         .map_err(|_| "local owner request timed out".to_owned())?
         .map_err(|e| format!("local owner write failed: {e}"))?;
-    timeout(IO_TIMEOUT, read_frame(&mut stream))
+    timeout(reply_timeout, read_frame(&mut stream))
         .await
         .map_err(|_| "local owner reply timed out".to_owned())?
         .map_err(|e| format!("local owner read failed: {e}"))
@@ -1542,5 +1636,69 @@ mod tests {
         let reply = send_v2_command(p1.path(), GuiCommand::Ping).await.unwrap();
         assert!(matches!(reply, GuiReply::Pong { profile_home } if profile_home == "p1"));
         srv.await.unwrap();
+    }
+
+    #[test]
+    fn turn_hub_tracks_gui_browser_override_and_attached_scopes() {
+        let hub = TurnHub::new();
+        assert_eq!(hub.browser_cdp_override(), None);
+
+        hub.set_browser_cdp_override(Some("ws://127.0.0.1:9222/devtools/browser/1".into()));
+        assert_eq!(
+            hub.browser_cdp_override(),
+            Some(Some("ws://127.0.0.1:9222/devtools/browser/1".into()))
+        );
+        hub.record_browser_scope("sess-a".into());
+        hub.record_browser_scope("sess-b".into());
+        let mut scopes = hub.take_browser_scopes();
+        scopes.sort();
+        assert_eq!(scopes, vec!["sess-a", "sess-b"]);
+        assert!(hub.take_browser_scopes().is_empty());
+
+        hub.set_browser_cdp_override(None);
+        assert_eq!(hub.browser_cdp_override(), Some(None));
+
+        let cmd = GuiCommand::Browser {
+            argument: "connect --launch".into(),
+        };
+        let encoded = serde_json::to_string(&cmd).unwrap();
+        let decoded: GuiCommand = serde_json::from_str(&encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            GuiCommand::Browser { argument } if argument == "connect --launch"
+        ));
+    }
+
+    #[test]
+    fn dropping_pending_approval_waiter_clears_modal_and_emits_resolved() {
+        let hub = TurnHub::new();
+        let handle = hub.create_turn(None, "run script".into());
+        let turn_id = handle.turn_id();
+        let (emitter, _cancel) = handle.split();
+
+        let waiter = emitter.request_approval_guarded(ApprovalRequest {
+            target: "/tmp".into(),
+            content: "print(1)".into(),
+            action: ApprovalAction::RunCode,
+            timeout_secs: 60,
+            argv: None,
+        });
+        assert!(hub
+            .active_turns()
+            .iter()
+            .any(|t| t.turn_id == turn_id && t.has_pending_approval));
+
+        // Dropping the waiter simulates an approval timeout: pending_approval must clear and
+        // subscribers must observe ApprovalResolved so the GUI closes the modal.
+        drop(waiter);
+        assert!(hub
+            .active_turns()
+            .iter()
+            .any(|t| t.turn_id == turn_id && !t.has_pending_approval));
+        let (events, _, _) = hub.subscribe(&turn_id, 0).unwrap();
+        assert!(events.iter().any(|ev| matches!(
+            ev.event,
+            TurnStreamEvent::ApprovalResolved { approval_id: 1 }
+        )));
     }
 }
