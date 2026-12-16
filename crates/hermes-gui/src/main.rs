@@ -282,6 +282,26 @@ impl HermesAppView {
                         self.state.status_message = message;
                     }
                 }
+                BackendUpdate::BrowserResult {
+                    profile,
+                    is_error,
+                    message,
+                    connected,
+                } => {
+                    if profile == self.state.active_profile {
+                        self.state.feed.push(FeedRow::Notice {
+                            is_error,
+                            text: message,
+                        });
+                        self.state.status_message = if connected {
+                            "Browser connected".into()
+                        } else if is_error {
+                            "Browser command failed".into()
+                        } else {
+                            "Browser status updated".into()
+                        };
+                    }
+                }
                 BackendUpdate::ConversationError(msg) => {
                     self.state.streaming = false;
                     self.state.loading_session = false;
@@ -840,7 +860,7 @@ impl HermesAppView {
                 "help" => {
                     self.state.feed.push(FeedRow::Notice {
                         is_error: false,
-                        text: "Commands: /cd [dir], /attach [file], /setup, /new (/reset), /clear, /undo, /skills [search], /yolo, /<skill-name> [args]\nShortcuts: @file:path[:a-b], @folder:dir, @diff, @staged, @git:N, @url:https://..., !<shell cmd>, Ctrl+P palette, drag & drop files/folders".into(),
+                        text: "Commands: /cd [dir], /attach [file], /browser [connect [url|port|--launch|--headless|--save] | status | disconnect], /setup, /new (/reset), /clear, /undo, /skills [search], /yolo, /<skill-name> [args]\nShortcuts: @file:path[:a-b], @folder:dir, @diff, @staged, @git:N, @url:https://..., !<shell cmd>, Ctrl+P palette, drag & drop files/folders".into(),
                     });
                     cx.notify();
                     return;
@@ -890,6 +910,13 @@ impl HermesAppView {
                     self.setup = SetupDraft::load_from_profile(&self.state.active_profile);
                     self.setup.open = true;
                     self.input_target = InputTarget::Setup(SetupField::Model);
+                    cx.notify();
+                    return;
+                }
+                "browser" => {
+                    self.state.status_message = "Running /browser…".into();
+                    self.client
+                        .browser_command(self.state.active_profile.clone(), arg.to_owned());
                     cx.notify();
                     return;
                 }

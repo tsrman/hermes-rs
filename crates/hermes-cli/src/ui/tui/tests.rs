@@ -1528,3 +1528,37 @@ async fn double_esc_opens_prompt_rewind_and_loads_selected_prompt() {
     assert_eq!(app.input, "First prompt");
     assert_eq!(app.cursor, "First prompt".len());
 }
+
+#[test]
+fn stale_approval_modal_auto_dismisses_when_receiver_drops_on_timeout() {
+    let mut app = TuiApp::new();
+    let mut state = sample_state();
+    let (reply_tx, reply_rx) = oneshot::channel();
+    open_modal(
+        &mut app,
+        ApprovalRequest {
+            target: "/tmp/work".into(),
+            content: "print('hi')".into(),
+            action: ApprovalAction::RunCode,
+            timeout_secs: 60,
+            argv: None,
+        },
+        reply_tx,
+    );
+    assert!(matches!(app.modal, Some(ActiveModal::Approval { .. })));
+    // While receiver is still alive, modal stays open.
+    assert!(!dismiss_stale_modal(&mut app, &mut state, true));
+    assert!(matches!(app.modal, Some(ActiveModal::Approval { .. })));
+
+    // Dropping receiver simulates approval timeout: modal closes and posts a warning notice.
+    drop(reply_rx);
+    assert!(dismiss_stale_modal(&mut app, &mut state, true));
+    assert!(app.modal.is_none());
+    assert!(state.feed_entries.iter().any(|entry| matches!(
+        entry,
+        FeedEntry::Notice {
+            kind: NoticeKind::Warn,
+            text
+        } if text.contains("Approval prompt timed out")
+    )));
+}

@@ -844,6 +844,7 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
         tokio::select! {
             _ = tick.tick(), if app.is_busy() => {
                 app.spinner_tick = app.spinner_tick.wrapping_add(1);
+                dismiss_stale_modal(&mut app, state, true);
                 dirty = true;
             }
             maybe_msg = async {
@@ -858,6 +859,7 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
                 loop {
                     match msg_opt {
                         Some(TurnMsg::Event(ev)) => {
+                            dismiss_stale_modal(&mut app, state, true);
                             handle_turn_event(&mut app, state, ev);
                             drained += 1;
                             if drained >= MAX_TURN_EVENTS_PER_FRAME {
@@ -1191,7 +1193,47 @@ pub(super) fn handle_turn_event(app: &mut TuiApp, state: &mut ReplState, ev: Cha
     }
 }
 
+pub(super) fn dismiss_stale_modal(app: &mut TuiApp, state: &mut ReplState, notify: bool) -> bool {
+    let stale_kind = match &app.modal {
+        Some(ActiveModal::Approval { reply, .. })
+            if reply.as_ref().is_none_or(oneshot::Sender::is_closed) =>
+        {
+            Some("Approval")
+        }
+        Some(ActiveModal::Clarify { reply, .. })
+            if reply.as_ref().is_none_or(oneshot::Sender::is_closed) =>
+        {
+            Some("Clarify")
+        }
+        _ => None,
+    };
+    let Some(label) = stale_kind else {
+        return false;
+    };
+    app.modal = None;
+    let status = if app.is_busy() {
+        crate::ui::TerminalStatus::Working
+    } else {
+        crate::ui::TerminalStatus::Idle
+    };
+    crate::ui::emit_terminal_status(
+        state.request.terminal_osc().status,
+        ActiveUi::Tui,
+        status,
+        None,
+    );
+    if notify {
+        TuiApp::push_notice(
+            state,
+            NoticeKind::Warn,
+            format!("{label} prompt timed out."),
+        );
+    }
+    true
+}
+
 pub(super) fn finish_turn(app: &mut TuiApp, state: &mut ReplState, result: Result<u8, String>) {
+    dismiss_stale_modal(app, state, false);
     let elapsed = app
         .turn_started
         .take()
