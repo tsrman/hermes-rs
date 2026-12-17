@@ -1,10 +1,14 @@
 //! Sync and seed bundled Hermes skills into `<profile>/skills/`.
 //!
 //! Supports:
+//! - Extracting bundled or custom skills from a local `.zip` archive or directory completely
+//!   offline (including auto-discovering `bundled-skills.zip`, `skills/`, `custom-skills/`, or
+//!   `custom-skills.zip` next to the running executable or via `HERMES_SKILLS_BUNDLE` /
+//!   `HERMES_CUSTOM_SKILLS`).
+//! - Layering corporate/custom skills on top of (or instead of) official bundled skills.
 //! - Downloading the official upstream `NousResearch/hermes-agent` archive (or a custom URL via
-//!   `HERMES_SKILLS_ARCHIVE_URL` / `--skills-url`) and extracting entries under `skills/` using
-//!   the crate's pure-Rust ZIP/DEFLATE reader (zero external dependencies).
-//! - Copying skills from a local directory (such as an existing `~/.hermes/skills` profile).
+//!   `HERMES_SKILLS_ARCHIVE_URL` / `--url`) using the crate's pure-Rust ZIP/DEFLATE reader (zero
+//!   external dependencies).
 //! - Respecting `<profile>/.no-bundled-skills` opt-out and `<profile>/skills/.bundled_manifest`
 //!   so user edits and intentional deletions are never silently overwritten unless `force = true`.
 
@@ -22,6 +26,11 @@ use crate::doc_extract::ZipArchive;
 pub const DEFAULT_SKILLS_ARCHIVE_URL: &str =
     "https://github.com/NousResearch/hermes-agent/archive/refs/heads/main.zip";
 pub const SKILLS_ARCHIVE_URL_ENV: &str = "HERMES_SKILLS_ARCHIVE_URL";
+pub const SKILLS_BUNDLE_ENV: &str = "HERMES_SKILLS_BUNDLE";
+pub const CUSTOM_SKILLS_ENV: &str = "HERMES_CUSTOM_SKILLS";
+pub const BUNDLED_SKILLS_ZIP_NAME: &str = "bundled-skills.zip";
+pub const CUSTOM_SKILLS_DIR_NAME: &str = "custom-skills";
+pub const CUSTOM_SKILLS_ZIP_NAME: &str = "custom-skills.zip";
 const BUNDLED_MANIFEST: &str = ".bundled_manifest";
 const NO_BUNDLED_MARKER: &str = ".no-bundled-skills";
 const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
@@ -37,10 +46,71 @@ pub struct SkillsSyncReport {
     pub opted_out: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LocalSkillsSource {
+    Zip(PathBuf),
+    Dir(PathBuf),
+}
+
+impl LocalSkillsSource {
+    pub fn from_path(path: PathBuf) -> Result<Self, String> {
+        if path.is_dir() {
+            Ok(Self::Dir(path))
+        } else if path.is_file() {
+            Ok(Self::Zip(path))
+        } else {
+            Err(format!("skills source does not exist: {}", path.display()))
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Zip(path) | Self::Dir(path) => path.as_path(),
+        }
+    }
+
+    pub fn display_name(&self) -> String {
+        self.path()
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| self.path().display().to_string())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BundledSkillsPlan {
+    pub official: Option<LocalSkillsSource>,
+    pub custom: Option<LocalSkillsSource>,
+}
+
+impl BundledSkillsPlan {
+    pub fn is_empty(&self) -> bool {
+        self.official.is_none() && self.custom.is_none()
+    }
+
+    pub fn summary_label(&self) -> Option<String> {
+        match (&self.official, &self.custom) {
+            (Some(official), Some(custom)) => Some(format!(
+                "{} + {}",
+                official.display_name(),
+                custom.display_name()
+            )),
+            (Some(official), None) => Some(official.display_name()),
+            (None, Some(custom)) => Some(custom.display_name()),
+            (None, None) => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SkillsSyncOptions {
     pub url: Option<String>,
     pub from_dir: Option<PathBuf>,
+    pub from_zip: Option<PathBuf>,
+    pub custom_from: Option<PathBuf>,
+    pub offline: bool,
+    pub prefer_remote: bool,
     pub force: bool,
 }
 
@@ -140,6 +210,127 @@ pub fn detect_sibling_skills_dir(home: &Path) -> Option<(PathBuf, usize)> {
     None
 }
 
+/// Detect locally shipped bundled and corporate/custom skills sources (via env vars or next to
+/// the running executable).
+pub fn detect_bundled_skills() -> BundledSkillsPlan {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    let bundle_env = non_empty_env_path(SKILLS_BUNDLE_ENV);
+    let custom_env = non_empty_env_path(CUSTOM_SKILLS_ENV);
+    detect_bundled_skills_in(
+        exe_dir.as_deref(),
+        bundle_env.as_deref(),
+        custom_env.as_deref(),
+    )
+}
+
+/// Whether at least one offline bundled or custom skills source is available locally.
+pub fn has_bundled_skills_source() -> bool {
+    !detect_bundled_skills().is_empty()
+}
+
+fn non_empty_env_path(name: &str) -> Option<PathBuf> {
+    let val = std::env::var(name).ok()?;
+    let trimmed = val.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+fn dir_contains_skills(dir: &Path) -> bool {
+    if !dir.is_dir() {
+        return false;
+    }
+    if dir.join("SKILL.md").is_file() {
+        return true;
+    }
+    let mut found = BTreeSet::new();
+    collect_skill_dirs(dir, dir, &mut found);
+    !found.is_empty()
+}
+
+fn detect_bundled_skills_in(
+    exe_dir: Option<&Path>,
+    bundle_env: Option<&Path>,
+    custom_env: Option<&Path>,
+) -> BundledSkillsPlan {
+    let official = bundle_env
+        .and_then(|p| LocalSkillsSource::from_path(p.to_path_buf()).ok())
+        .or_else(|| {
+            let dir = exe_dir?;
+            let share_dir = dir.parent().map(|parent| parent.join("share/hermes-rs"));
+            let mut candidates: Vec<PathBuf> = vec![
+                dir.join(BUNDLED_SKILLS_ZIP_NAME),
+                dir.join("skills.zip"),
+                dir.join("skills"),
+            ];
+            if let Some(share) = share_dir {
+                candidates.push(share.join(BUNDLED_SKILLS_ZIP_NAME));
+                candidates.push(share.join("skills"));
+            }
+            for candidate in candidates {
+                if candidate.is_file() {
+                    return Some(LocalSkillsSource::Zip(candidate));
+                }
+                if dir_contains_skills(&candidate) {
+                    return Some(LocalSkillsSource::Dir(candidate));
+                }
+            }
+            None
+        });
+
+    let custom = custom_env
+        .and_then(|p| LocalSkillsSource::from_path(p.to_path_buf()).ok())
+        .or_else(|| {
+            let dir = exe_dir?;
+            let share_dir = dir.parent().map(|parent| parent.join("share/hermes-rs"));
+            let mut candidates: Vec<PathBuf> = vec![
+                dir.join(CUSTOM_SKILLS_DIR_NAME),
+                dir.join(CUSTOM_SKILLS_ZIP_NAME),
+            ];
+            if let Some(share) = share_dir {
+                candidates.push(share.join(CUSTOM_SKILLS_DIR_NAME));
+                candidates.push(share.join(CUSTOM_SKILLS_ZIP_NAME));
+            }
+            for candidate in candidates {
+                if dir_contains_skills(&candidate) {
+                    return Some(LocalSkillsSource::Dir(candidate));
+                }
+                if candidate.is_file() {
+                    return Some(LocalSkillsSource::Zip(candidate));
+                }
+            }
+            None
+        });
+
+    BundledSkillsPlan { official, custom }
+}
+
+fn resolve_local_url_path(url: &str) -> Option<PathBuf> {
+    let trimmed = url.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        let stripped = rest
+            .strip_prefix("localhost/")
+            .or_else(|| rest.strip_prefix("localhost"))
+            .unwrap_or(rest);
+        // Handle `file:///C:/path` on Windows.
+        #[cfg(windows)]
+        let path_str = stripped
+            .strip_prefix('/')
+            .filter(|s| s.as_bytes().get(1) == Some(&b':'))
+            .unwrap_or(stripped);
+        #[cfg(not(windows))]
+        let path_str = stripped;
+        return Some(PathBuf::from(path_str));
+    }
+    if !trimmed.contains("://") {
+        let candidate = PathBuf::from(trimmed);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
 /// Download or copy bundled skills into `<home>/skills/`.
 pub async fn sync_skills(home: &Path, opts: SkillsSyncOptions) -> Result<SkillsSyncReport, String> {
     if is_opted_out(home) && !opts.force {
@@ -150,22 +341,230 @@ pub async fn sync_skills(home: &Path, opts: SkillsSyncOptions) -> Result<SkillsS
         });
     }
 
+    let explicit_custom = opts
+        .custom_from
+        .map(LocalSkillsSource::from_path)
+        .transpose()?;
+
     if let Some(src_dir) = opts.from_dir {
-        return sync_skills_from_dir(home, &src_dir, opts.force);
+        let primary = LocalSkillsSource::Dir(src_dir);
+        return sync_layered_local_sources(
+            home,
+            Some(&primary),
+            explicit_custom.as_ref(),
+            opts.force,
+        );
     }
 
-    let url = opts
-        .url
-        .or_else(|| {
-            std::env::var(SKILLS_ARCHIVE_URL_ENV)
-                .ok()
-                .map(|s| s.trim().to_owned())
-                .filter(|s| !s.is_empty())
-        })
-        .unwrap_or_else(|| DEFAULT_SKILLS_ARCHIVE_URL.to_owned());
+    if let Some(zip_path) = opts.from_zip {
+        let primary = LocalSkillsSource::Zip(zip_path);
+        return sync_layered_local_sources(
+            home,
+            Some(&primary),
+            explicit_custom.as_ref(),
+            opts.force,
+        );
+    }
 
+    let explicit_url = opts.url.or_else(|| {
+        std::env::var(SKILLS_ARCHIVE_URL_ENV)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+    });
+
+    if let Some(url) = explicit_url {
+        if let Some(local_path) = resolve_local_url_path(&url) {
+            let primary = LocalSkillsSource::from_path(local_path)?;
+            return sync_layered_local_sources(
+                home,
+                Some(&primary),
+                explicit_custom.as_ref(),
+                opts.force,
+            );
+        }
+        if opts.offline {
+            return Err(format!(
+                "offline mode enabled; refusing to download skills from remote URL {url}"
+            ));
+        }
+        let bytes = download_archive(&url).await?;
+        return sync_remote_with_optional_custom(
+            home,
+            &bytes,
+            &url,
+            explicit_custom.as_ref(),
+            opts.force,
+        );
+    }
+
+    let bundled = detect_bundled_skills();
+    let custom_source = explicit_custom.or(bundled.custom);
+    let official_source = if opts.prefer_remote {
+        None
+    } else {
+        bundled.official
+    };
+
+    if official_source.is_some() || custom_source.is_some() {
+        return sync_layered_local_sources(
+            home,
+            official_source.as_ref(),
+            custom_source.as_ref(),
+            opts.force,
+        );
+    }
+
+    if opts.offline {
+        return Err(
+            "no offline skills bundle found (place bundled-skills.zip, skills/, or custom-skills/ next to the executable, set HERMES_SKILLS_BUNDLE, or pass --from-zip / --from-dir)"
+                .into(),
+        );
+    }
+
+    let url = DEFAULT_SKILLS_ARCHIVE_URL.to_owned();
     let bytes = download_archive(&url).await?;
-    sync_skills_from_zip_bytes(home, &bytes, &url, opts.force)
+    sync_remote_with_optional_custom(home, &bytes, &url, None, opts.force)
+}
+
+fn sync_local_source(
+    home: &Path,
+    source: &LocalSkillsSource,
+    force: bool,
+) -> Result<SkillsSyncReport, String> {
+    match source {
+        LocalSkillsSource::Zip(path) => sync_skills_from_zip_file(home, path, force),
+        LocalSkillsSource::Dir(path) => sync_skills_from_dir(home, path, force),
+    }
+}
+
+/// Sync an optional official source plus an optional corporate/custom overlay so custom skills
+/// always take precedence over identically named official skills while still preserving user edits
+/// when `force == false`.
+fn sync_layered_local_sources(
+    home: &Path,
+    official: Option<&LocalSkillsSource>,
+    custom: Option<&LocalSkillsSource>,
+    force: bool,
+) -> Result<SkillsSyncReport, String> {
+    match (official, custom) {
+        (Some(official), None) => sync_local_source(home, official, force),
+        (None, Some(custom)) => sync_local_source(home, custom, force),
+        (Some(official), Some(custom)) => {
+            if force {
+                let first = sync_local_source(home, official, true)?;
+                let second = sync_local_source(home, custom, true)?;
+                Ok(merge_reports(first, second))
+            } else {
+                // Seed custom skills first so they claim their paths before official skills run.
+                let first = sync_local_source(home, custom, false)?;
+                let second = sync_local_source(home, official, false)?;
+                Ok(merge_reports(first, second))
+            }
+        }
+        (None, None) => Err("no skills source specified".into()),
+    }
+}
+
+fn sync_remote_with_optional_custom(
+    home: &Path,
+    zip_bytes: &[u8],
+    url: &str,
+    custom: Option<&LocalSkillsSource>,
+    force: bool,
+) -> Result<SkillsSyncReport, String> {
+    match custom {
+        None => sync_skills_from_zip_bytes(home, zip_bytes, url, force),
+        Some(custom) => {
+            if force {
+                let first = sync_skills_from_zip_bytes(home, zip_bytes, url, true)?;
+                let second = sync_local_source(home, custom, true)?;
+                Ok(merge_reports(first, second))
+            } else {
+                let first = sync_local_source(home, custom, false)?;
+                let second = sync_skills_from_zip_bytes(home, zip_bytes, url, false)?;
+                Ok(merge_reports(first, second))
+            }
+        }
+    }
+}
+
+fn merge_reports(first: SkillsSyncReport, second: SkillsSyncReport) -> SkillsSyncReport {
+    let mut installed: BTreeSet<String> = first.installed.into_iter().collect();
+    let mut updated: BTreeSet<String> = first.updated.into_iter().collect();
+    let mut skipped_existing: BTreeSet<String> = first.skipped_existing.into_iter().collect();
+    let mut skipped_deleted: BTreeSet<String> = first.skipped_deleted.into_iter().collect();
+
+    for skill in second.installed {
+        skipped_existing.remove(&skill);
+        skipped_deleted.remove(&skill);
+        installed.insert(skill);
+    }
+    for skill in second.updated {
+        skipped_existing.remove(&skill);
+        skipped_deleted.remove(&skill);
+        if !installed.contains(&skill) {
+            updated.insert(skill);
+        }
+    }
+    for skill in second.skipped_existing {
+        if !installed.contains(&skill) && !updated.contains(&skill) {
+            skipped_existing.insert(skill);
+        }
+    }
+    for skill in second.skipped_deleted {
+        if !installed.contains(&skill)
+            && !updated.contains(&skill)
+            && !skipped_existing.contains(&skill)
+        {
+            skipped_deleted.insert(skill);
+        }
+    }
+
+    SkillsSyncReport {
+        source: format!("{} + {}", first.source, second.source),
+        installed: installed.into_iter().collect(),
+        updated: updated.into_iter().collect(),
+        skipped_existing: skipped_existing.into_iter().collect(),
+        skipped_deleted: skipped_deleted.into_iter().collect(),
+        opted_out: first.opted_out && second.opted_out,
+    }
+}
+
+/// Extract skills from a local `.zip` archive file into `<home>/skills/` completely offline.
+pub fn sync_skills_from_zip_file(
+    home: &Path,
+    zip_path: &Path,
+    force: bool,
+) -> Result<SkillsSyncReport, String> {
+    if is_opted_out(home) && !force {
+        return Ok(SkillsSyncReport {
+            source: zip_path.display().to_string(),
+            opted_out: true,
+            ..SkillsSyncReport::default()
+        });
+    }
+    let meta = fs::metadata(zip_path).map_err(|error| {
+        format!(
+            "cannot access skills archive {}: {error}",
+            zip_path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(format!(
+            "skills archive is not a file: {}",
+            zip_path.display()
+        ));
+    }
+    if meta.len() > MAX_ARCHIVE_BYTES as u64 {
+        return Err(format!(
+            "skills archive ({} bytes) exceeds maximum allowed size ({MAX_ARCHIVE_BYTES} bytes)",
+            meta.len()
+        ));
+    }
+    let bytes = fs::read(zip_path)
+        .map_err(|error| format!("cannot read skills archive {}: {error}", zip_path.display()))?;
+    sync_skills_from_zip_bytes(home, &bytes, &zip_path.display().to_string(), force)
 }
 
 async fn download_archive(url: &str) -> Result<Vec<u8>, String> {
@@ -229,8 +628,9 @@ pub fn sync_skills_from_zip_bytes(
 
     let archive = ZipArchive::from_bytes(zip_bytes, "skills ZIP archive")?;
 
-    // Collect every normalized path under `skills/` (handling both `<repo-root>/skills/...` and
-    // direct `skills/...` layouts).
+    // Collect every normalized path under `skills/` (or `custom-skills/`), handling both
+    // `<repo-root>/skills/...` and direct `skills/...` layouts. If a custom corporate archive has
+    // no `skills/` prefix at all, fall back to root-level `<skill>/SKILL.md` entries.
     let mut files_by_rel: BTreeMap<String, String> = BTreeMap::new();
     for entry_name in archive.entry_names() {
         if entry_name.ends_with('/') {
@@ -249,16 +649,37 @@ pub fn sync_skills_from_zip_bytes(
     }
 
     // Group files by skill directory (any folder containing `SKILL.md`).
-    let skill_dirs: BTreeSet<String> = files_by_rel
+    let mut skill_dirs: BTreeSet<String> = files_by_rel
         .keys()
         .filter_map(|rel| rel.strip_suffix("/SKILL.md").map(str::to_owned))
         .filter(|dir| !dir.is_empty())
         .collect();
 
     if skill_dirs.is_empty() {
-        return Err(format!(
-            "no skills (*/SKILL.md) found under skills/ in {source_label}"
-        ));
+        files_by_rel.clear();
+        for entry_name in archive.entry_names() {
+            if entry_name.ends_with('/') {
+                continue;
+            }
+            let normalized = entry_name.replace('\\', "/");
+            let trimmed = normalized.trim_start_matches("./").trim_start_matches('/');
+            if !is_safe_rel_path(trimmed) {
+                continue;
+            }
+            files_by_rel.insert(trimmed.to_owned(), entry_name.clone());
+            if files_by_rel.len() >= MAX_SKILL_FILES {
+                break;
+            }
+        }
+        skill_dirs = files_by_rel
+            .keys()
+            .filter_map(|rel| rel.strip_suffix("/SKILL.md").map(str::to_owned))
+            .filter(|dir| !dir.is_empty())
+            .collect();
+    }
+
+    if skill_dirs.is_empty() {
+        return Err(format!("no skills (*/SKILL.md) found in {source_label}"));
     }
 
     let dest_root = home.join("skills");
@@ -326,8 +747,23 @@ pub fn sync_skills_from_dir(
         ));
     }
 
+    // Also allow selecting a single skill directory directly (containing `SKILL.md` at its root).
+    let single_skill_name = if src_root.join("SKILL.md").is_file() {
+        src_root
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|name| is_safe_rel_path(name))
+            .map(str::to_owned)
+    } else {
+        None
+    };
+
     let mut skill_dirs = BTreeSet::new();
-    collect_skill_dirs(src_root, src_root, &mut skill_dirs);
+    if let Some(single_name) = &single_skill_name {
+        skill_dirs.insert(single_name.clone());
+    } else {
+        collect_skill_dirs(src_root, src_root, &mut skill_dirs);
+    }
     if skill_dirs.is_empty() {
         return Err(format!(
             "no skills (*/SKILL.md) found in {}",
@@ -359,7 +795,11 @@ pub fn sync_skills_from_dir(
             continue;
         }
 
-        let src_skill = src_root.join(skill);
+        let src_skill = if single_skill_name.as_deref() == Some(skill.as_str()) {
+            src_root.to_path_buf()
+        } else {
+            src_root.join(skill)
+        };
         copy_skill_tree(&src_skill, &dest_root, skill)?;
         manifest.insert(skill.clone());
         if exists {
@@ -430,13 +870,19 @@ fn write_skill_file(dest_root: &Path, rel: &str, data: &[u8]) -> Result<(), Stri
 fn strip_skills_prefix(entry_name: &str) -> Option<String> {
     let normalized = entry_name.replace('\\', "/");
     let trimmed = normalized.trim_start_matches("./").trim_start_matches('/');
-    if let Some(rest) = trimmed.strip_prefix("skills/") {
-        return (!rest.is_empty()).then(|| rest.to_owned());
+    for prefix in ["skills/", "custom-skills/"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return (!rest.is_empty()).then(|| rest.to_owned());
+        }
     }
-    // GitHub repo archives wrap files in `<repo>-<ref>/skills/...`
+    // GitHub or custom repo archives wrap files in `<repo>-<ref>/skills/...`
     let (_, after_root) = trimmed.split_once('/')?;
-    let rest = after_root.strip_prefix("skills/")?;
-    (!rest.is_empty()).then(|| rest.to_owned())
+    for prefix in ["skills/", "custom-skills/"] {
+        if let Some(rest) = after_root.strip_prefix(prefix) {
+            return (!rest.is_empty()).then(|| rest.to_owned());
+        }
+    }
+    None
 }
 
 fn is_safe_rel_path(rel: &str) -> bool {
@@ -609,5 +1055,153 @@ mod tests {
         let seeded = sync_skills_from_zip_bytes(dir.path(), &zip, "test-zip", false).unwrap();
         assert!(!seeded.opted_out);
         assert_eq!(seeded.installed, vec!["sample"]);
+    }
+
+    #[test]
+    fn imports_root_level_corporate_zip_and_single_skill_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let corp_zip = build_stored_zip(&[
+            (
+                "corp-billing/SKILL.md",
+                b"---\nname: corp-billing\ndescription: Billing\n---\nCorp rules",
+            ),
+            (
+                "finance/audit/SKILL.md",
+                b"---\nname: audit\ndescription: Audit\n---\nAudit steps",
+            ),
+            ("../escape/SKILL.md", b"evil"),
+        ]);
+        let zip_path = dir.path().join("corp.zip");
+        fs::write(&zip_path, &corp_zip).unwrap();
+
+        let home = dir.path().join("profile");
+        let report = sync_skills_from_zip_file(&home, &zip_path, false).unwrap();
+        assert_eq!(report.installed, vec!["corp-billing", "finance/audit"]);
+        assert!(!home.join("escape").exists());
+
+        // Single skill directory directly selected by the user
+        let single_dir = dir.path().join("my-local-skill");
+        fs::create_dir_all(&single_dir).unwrap();
+        fs::write(
+            single_dir.join("SKILL.md"),
+            "---\nname: my-local-skill\n---\nHello",
+        )
+        .unwrap();
+        let single = sync_skills_from_dir(&home, &single_dir, false).unwrap();
+        assert_eq!(single.installed, vec!["my-local-skill"]);
+        assert!(home.join("skills/my-local-skill/SKILL.md").is_file());
+    }
+
+    #[test]
+    fn detects_bundled_and_custom_sources_and_layers_corporate_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe_dir = dir.path().join("install");
+        fs::create_dir_all(&exe_dir).unwrap();
+
+        let official_zip = build_stored_zip(&[
+            ("skills/dev/git/SKILL.md", b"official git"),
+            ("skills/ops/k8s/SKILL.md", b"official k8s"),
+        ]);
+        fs::write(exe_dir.join(BUNDLED_SKILLS_ZIP_NAME), &official_zip).unwrap();
+
+        let custom_dir = exe_dir.join(CUSTOM_SKILLS_DIR_NAME);
+        fs::create_dir_all(custom_dir.join("dev/git")).unwrap();
+        fs::create_dir_all(custom_dir.join("corp/vpn")).unwrap();
+        fs::write(custom_dir.join("dev/git/SKILL.md"), "corporate git").unwrap();
+        fs::write(custom_dir.join("corp/vpn/SKILL.md"), "corporate vpn").unwrap();
+
+        let plan = detect_bundled_skills_in(Some(&exe_dir), None, None);
+        assert_eq!(
+            plan.official,
+            Some(LocalSkillsSource::Zip(
+                exe_dir.join(BUNDLED_SKILLS_ZIP_NAME)
+            ))
+        );
+        assert_eq!(
+            plan.custom,
+            Some(LocalSkillsSource::Dir(custom_dir.clone()))
+        );
+        assert_eq!(
+            plan.summary_label().as_deref(),
+            Some("bundled-skills.zip + custom-skills")
+        );
+
+        let home = dir.path().join("profile");
+        let report =
+            sync_layered_local_sources(&home, plan.official.as_ref(), plan.custom.as_ref(), false)
+                .unwrap();
+        assert_eq!(report.installed, vec!["corp/vpn", "dev/git", "ops/k8s"]);
+        assert_eq!(
+            fs::read_to_string(home.join("skills/dev/git/SKILL.md")).unwrap(),
+            "corporate git"
+        );
+        assert_eq!(
+            fs::read_to_string(home.join("skills/ops/k8s/SKILL.md")).unwrap(),
+            "official k8s"
+        );
+        assert_eq!(
+            fs::read_to_string(home.join("skills/corp/vpn/SKILL.md")).unwrap(),
+            "corporate vpn"
+        );
+
+        // User edits a corporate skill: non-force re-sync preserves it.
+        fs::write(home.join("skills/dev/git/SKILL.md"), "user custom git").unwrap();
+        let resync =
+            sync_layered_local_sources(&home, plan.official.as_ref(), plan.custom.as_ref(), false)
+                .unwrap();
+        assert!(resync.installed.is_empty());
+        assert_eq!(
+            fs::read_to_string(home.join("skills/dev/git/SKILL.md")).unwrap(),
+            "user custom git"
+        );
+
+        // Force re-sync restores official + corporate overlay, and corporate STILL wins.
+        let forced =
+            sync_layered_local_sources(&home, plan.official.as_ref(), plan.custom.as_ref(), true)
+                .unwrap();
+        assert_eq!(forced.updated, vec!["corp/vpn", "dev/git", "ops/k8s"]);
+        assert_eq!(
+            fs::read_to_string(home.join("skills/dev/git/SKILL.md")).unwrap(),
+            "corporate git"
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_sync_works_with_local_zip_and_refuses_remote_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip_path = dir.path().join("bundled-skills.zip");
+        fs::write(
+            &zip_path,
+            build_stored_zip(&[("skills/sample/SKILL.md", b"---\nname: sample\n---\nHi")]),
+        )
+        .unwrap();
+
+        let home = dir.path().join("profile");
+        let ok = sync_skills(
+            &home,
+            SkillsSyncOptions {
+                from_zip: Some(zip_path),
+                offline: true,
+                ..SkillsSyncOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.installed, vec!["sample"]);
+
+        let err = sync_skills(
+            &home,
+            SkillsSyncOptions {
+                url: Some("https://example.invalid/skills.zip".into()),
+                offline: true,
+                ..SkillsSyncOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("offline mode enabled"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -444,22 +444,48 @@ impl OwnerClient {
     }
 
     pub fn sync_bundled_skills(&self, profile: PathBuf) {
+        self.run_skills_sync(
+            profile,
+            hermes_runtime::skills_sync::SkillsSyncOptions::default(),
+            "Skills sync failed",
+        );
+    }
+
+    pub fn import_skills_from_path(&self, profile: PathBuf, path: PathBuf) {
+        let opts = if path.is_dir() {
+            hermes_runtime::skills_sync::SkillsSyncOptions {
+                from_dir: Some(path),
+                offline: true,
+                ..hermes_runtime::skills_sync::SkillsSyncOptions::default()
+            }
+        } else {
+            hermes_runtime::skills_sync::SkillsSyncOptions {
+                from_zip: Some(path),
+                offline: true,
+                ..hermes_runtime::skills_sync::SkillsSyncOptions::default()
+            }
+        };
+        self.run_skills_sync(profile, opts, "Skills import failed");
+    }
+
+    fn run_skills_sync(
+        &self,
+        profile: PathBuf,
+        opts: hermes_runtime::skills_sync::SkillsSyncOptions,
+        err_prefix: &'static str,
+    ) {
         let tx = self.sender(Request::Profile);
         self.runtime().spawn(async move {
             let _ = hermes_runtime::config::ensure_profile_scaffold(&profile);
-            match hermes_runtime::skills_sync::sync_skills(
-                &profile,
-                hermes_runtime::skills_sync::SkillsSyncOptions::default(),
-            )
-            .await
-            {
+            match hermes_runtime::skills_sync::sync_skills(&profile, opts).await {
                 Ok(report) => {
                     let count = hermes_runtime::skills_sync::list_installed_skills(&profile).len();
                     let msg = if report.opted_out {
                         "Bundled skills opted out (.no-bundled-skills).".into()
                     } else {
                         format!(
-                            "Skills synced: {} installed, {} kept ({count} total).",
+                            "Skills synced ({}): {} installed, {} kept ({count} total).",
+                            report.source,
                             report.installed.len(),
                             report.skipped_existing.len()
                         )
@@ -476,7 +502,7 @@ impl OwnerClient {
                     let _ = tx.send(BackendUpdate::SkillsSynced {
                         profile,
                         count,
-                        message: format!("Skills download failed: {err}"),
+                        message: format!("{err_prefix}: {err}"),
                         is_error: true,
                     });
                 }

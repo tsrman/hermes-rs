@@ -715,6 +715,7 @@ impl HermesAppView {
             let oauth_busy = self.setup.oauth_in_progress;
             let skills_busy = self.setup.syncing_skills;
             let skills_count = self.setup.installed_skills_count;
+            let bundled_skills_label = self.setup.bundled_skills_label.clone();
             let notice = self.setup.notice.clone();
 
             div()
@@ -1085,7 +1086,15 @@ impl HermesAppView {
                                 .text_xs()
                                 .text_color(accent)
                                 .child(SharedString::from(if skills_busy {
-                                    "Downloading bundled skills...".into()
+                                    if bundled_skills_label.is_some() {
+                                        "Installing bundled skills...".into()
+                                    } else {
+                                        "Downloading bundled skills...".into()
+                                    }
+                                } else if bundled_skills_label.is_some() {
+                                    format!(
+                                        "📦 Install Offline Skills ({skills_count} installed)"
+                                    )
                                 } else {
                                     format!(
                                         "⬇ Download Official Skills ({skills_count} installed)"
@@ -1096,10 +1105,16 @@ impl HermesAppView {
                                     cx.listener(|view, _, _, cx| {
                                         if !view.setup.syncing_skills {
                                             view.setup.syncing_skills = true;
-                                            view.setup.notice = Some((
-                                                false,
-                                                "Downloading bundled skills from GitHub...".into(),
-                                            ));
+                                            let msg = match &view.setup.bundled_skills_label {
+                                                Some(label) => {
+                                                    format!("Installing offline skills from {label}...")
+                                                }
+                                                None => {
+                                                    "Downloading bundled skills from GitHub..."
+                                                        .into()
+                                                }
+                                            };
+                                            view.setup.notice = Some((false, msg));
                                             view.client.sync_bundled_skills(
                                                 view.state.active_profile.clone(),
                                             );
@@ -1107,8 +1122,56 @@ impl HermesAppView {
                                         }
                                     }),
                                 ),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(bg_card)
+                                .border_1()
+                                .border_color(border)
+                                .text_xs()
+                                .text_color(text_main)
+                                .child("📂 Import .zip")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _, cx| {
+                                        view.pick_import_skills_zip(cx);
+                                    }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .cursor_pointer()
+                                .bg(bg_card)
+                                .border_1()
+                                .border_color(border)
+                                .text_xs()
+                                .text_color(text_main)
+                                .child("📁 Import Folder")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|view, _, _, cx| {
+                                        view.pick_import_skills_dir(cx);
+                                    }),
+                                ),
                         ),
                 )
+                .when_some(bundled_skills_label, |el, label| {
+                    el.child(
+                        div()
+                            .text_xs()
+                            .text_color(text_dim)
+                            .child(format!(
+                                "Offline skills bundle detected: {label}"
+                            )),
+                    )
+                })
                 // Save button
                 .child(
                     div()

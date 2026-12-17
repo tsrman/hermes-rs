@@ -144,11 +144,12 @@ pub fn run_cli() -> ExitCode {
     runtime.block_on(async_main())
 }
 
-/// Handle internal background subcommands (`owner`, `__embedded-python`) when `hermes-cli` is
-/// embedded inside a standalone GUI binary (`hsr-gui`). Returns `None` when the process should
-/// proceed with normal GUI startup.
+/// Handle internal background and maintenance subcommands (`owner`, `__embedded-python`, `skills`)
+/// when `hermes-cli` is embedded inside a standalone GUI binary (`hsr-gui`). Returns `None` when
+/// the process should proceed with normal GUI startup.
 pub fn try_run_embedded_subcommand() -> Option<ExitCode> {
-    let first = std::env::args_os().nth(1)?;
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let first = args.get(1)?;
     #[cfg(any(windows, feature = "embedded-python"))]
     if first == "__embedded-python" {
         return Some(match hermes_runtime::embedded_python::run_stdio_worker() {
@@ -162,7 +163,70 @@ pub fn try_run_embedded_subcommand() -> Option<ExitCode> {
     if first == "owner" {
         return Some(run_embedded_owner());
     }
+    if is_embedded_skills_invocation(&args) {
+        return Some(run_embedded_skills());
+    }
     None
+}
+
+fn is_embedded_skills_invocation(args: &[std::ffi::OsString]) -> bool {
+    let Some(first) = args.get(1).and_then(|s| s.to_str()) else {
+        return false;
+    };
+    if first == "skills" {
+        return true;
+    }
+    if (first == "-p" || first == "--profile")
+        && args.get(3).and_then(|s| s.to_str()) == Some("skills")
+    {
+        return true;
+    }
+    if first.starts_with("--profile=") && args.get(2).and_then(|s| s.to_str()) == Some("skills") {
+        return true;
+    }
+    false
+}
+
+fn run_embedded_skills() -> ExitCode {
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(error) => {
+            let _ = error.print();
+            return if error.use_stderr() {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            };
+        }
+    };
+    let Some(Command::Skills { command }) = cli.command else {
+        return ExitCode::FAILURE;
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(error) => {
+            eprintln!("failed to start async runtime: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    runtime.block_on(async {
+        let outcome: Result<u8, String> = async {
+            let home = profile_home(cli.profile.as_deref())?;
+            let home = home.as_deref().ok_or("profile root is unavailable")?;
+            setup::run_skills(home, command).await
+        }
+        .await;
+        match outcome {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                eprintln!("{error}");
+                ExitCode::FAILURE
+            }
+        }
+    })
 }
 
 fn run_embedded_owner() -> ExitCode {
@@ -324,5 +388,41 @@ async fn run() -> Result<u8, String> {
             owner::serve(home.ok_or("profile root is unavailable")?).await?;
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_embedded_skills_invocation;
+    use std::ffi::OsString;
+
+    fn args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn recognizes_embedded_skills_invocations_only() {
+        assert!(is_embedded_skills_invocation(&args(&[
+            "hsr-gui",
+            "skills",
+            "sync",
+            "--offline"
+        ])));
+        assert!(is_embedded_skills_invocation(&args(&[
+            "hsr-gui", "-p", "work", "skills", "list"
+        ])));
+        assert!(is_embedded_skills_invocation(&args(&[
+            "hsr-gui",
+            "--profile=work",
+            "skills",
+            "sync"
+        ])));
+        assert!(!is_embedded_skills_invocation(&args(&["hsr-gui"])));
+        assert!(!is_embedded_skills_invocation(&args(&[
+            "hsr-gui", "-c", "print(1)"
+        ])));
+        assert!(!is_embedded_skills_invocation(&args(&[
+            "hsr-gui", "-p", "work", "chat"
+        ])));
     }
 }

@@ -209,3 +209,52 @@ Get-ScheduledTask -TaskName 'HermesRs-*' | Format-Table TaskName, State
 ```
 
 Секреты (`API_SERVER_KEY`, ключи провайдеров) размещайте в `%USERPROFILE%\.hsr\.env` (или в `config.yaml` профиля). Если требуется именно системная служба Windows SCM (до входа пользователя), используйте `nssm install HermesRsGateway C:\Tools\hsr\hsr.exe gateway run` с явным `HSR_HOME`.
+
+---
+
+## 5. Офлайн-установка Hermes GUI и скиллов (Windows, без интернета)
+
+Релизный архив `hsr-gui-<версия>-x86_64-pc-windows-msvc.zip` из GitHub Releases полностью автономен и включает:
+- `hsr-gui.exe` (встраивает `owner`, `skills` и встроенный Python);
+- `bundled-skills.zip` (предзагруженный снапшот официальных скиллов);
+- [install-gui.cmd](../deploy/windows/install-gui.cmd) / [install-gui.ps1](../deploy/windows/install-gui.ps1) и [uninstall-gui.ps1](../deploy/windows/uninstall-gui.ps1).
+
+### Стандартная установка на машине без интернета
+
+Распакуйте архив и запустите `install-gui.cmd` двойным кликом либо из PowerShell:
+
+```powershell
+.\install-gui.ps1 -DesktopShortcut
+```
+
+Установщик скопирует `hsr-gui.exe` и `bundled-skills.zip` в `%LOCALAPPDATA%\hermes-rs`, выполнит `hsr-gui.exe skills sync --offline` (развернув скиллы в `%USERPROFILE%\.hsr\skills` без сети) и создаст ярлык **Hermes GUI** в меню «Пуск».
+
+### Корпоративные скиллы поверх или вместо официальных
+
+- **Поверх официальных:** положите папку `custom-skills\` или архив `custom-skills.zip` рядом с `install-gui.ps1` (либо передайте `-CustomSkillsPath`):
+  ```powershell
+  .\install-gui.ps1 -CustomSkillsPath C:\Corp\hermes-skills
+  ```
+  Скиллы с совпадающими путями из `custom-skills` переопределяют официальные; остальные официальные скиллы ставятся рядом.
+- **Вместо официальных:**
+  ```powershell
+  .\install-gui.ps1 -SkipOfficialSkills -CustomSkillsPath C:\Corp\hermes-skills.zip
+  ```
+- **Переупаковка единого корпоративного ZIP для раскатки на рабочие станции** ([prepare-offline-gui-bundle.ps1](../deploy/windows/prepare-offline-gui-bundle.ps1), работает офлайн):
+  ```powershell
+  .\deploy\windows\prepare-offline-gui-bundle.ps1 `
+    -ReleaseZip .\hsr-gui-0.7.43-x86_64-pc-windows-msvc.zip `
+    -CustomSkillsPath C:\Corp\hermes-skills `
+    -OutputZip .\hsr-gui-corp-offline.zip
+  ```
+  Добавьте `-ReplaceOfficialSkills`, чтобы исключить официальный `bundled-skills.zip`.
+
+### Импорт и синхронизация скиллов в интерфейсе GUI и CLI
+
+- В `hsr-gui` (окно **⚙ Setup**) при наличии локального `bundled-skills.zip` / `custom-skills` рядом с `hsr-gui.exe` кнопка автоматически работает офлайн (`📦 Install Offline Skills`), а кнопки `📂 Import .zip` и `📁 Import Folder` позволяют в любой момент подгрузить корпоративный `.zip` или папку со скиллами (включая папку одного скилла с `SKILL.md`).
+- В CLI (`hsr` или встроенно через `hsr-gui.exe`):
+  ```powershell
+  .\hsr-gui.exe skills sync --offline
+  .\hsr-gui.exe skills sync --offline --from-zip C:\Corp\skills.zip
+  .\hsr-gui.exe skills sync --offline --from-zip .\bundled-skills.zip --custom-from C:\Corp\custom-skills
+  ```

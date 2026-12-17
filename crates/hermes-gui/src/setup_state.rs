@@ -145,6 +145,7 @@ pub struct SetupDraft {
     pub web_api_key: TextBuffer,
     pub memory_enabled: bool,
     pub installed_skills_count: usize,
+    pub bundled_skills_label: Option<String>,
     pub syncing_skills: bool,
     pub oauth_in_progress: bool,
     pub notice: Option<(bool, String)>,
@@ -182,6 +183,7 @@ impl SetupDraft {
 
         let has_existing_api_key = profile_has_key_for(profile, &provider);
         let installed_skills_count = skills_sync::list_installed_skills(profile).len();
+        let bundled_skills_label = skills_sync::detect_bundled_skills().summary_label();
 
         Self {
             open: needs_initial_setup,
@@ -195,6 +197,7 @@ impl SetupDraft {
             web_api_key: TextBuffer::new(),
             memory_enabled: true,
             installed_skills_count,
+            bundled_skills_label,
             syncing_skills: false,
             oauth_in_progress: false,
             notice: if needs_initial_setup {
