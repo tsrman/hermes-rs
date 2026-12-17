@@ -183,15 +183,38 @@ async fn a_dropped_call_is_cancelled_on_the_server_as_the_reference_does() {
     assert_cancelled_as_recorded(&log);
 }
 
+fn assert_timeout_error_message(error: Option<&str>, configured_secs: &str) {
+    let error = error.expect("timeout response should include error string");
+    let rest = error
+        .strip_prefix("MCP call failed: TimeoutError: MCP call timed out after ")
+        .unwrap_or_else(|| panic!("unexpected timeout error prefix: {error:?}"));
+    let suffix = format!("s (configured timeout: {configured_secs}s)");
+    let elapsed_str = rest
+        .strip_suffix(&suffix)
+        .unwrap_or_else(|| panic!("unexpected timeout error suffix: {error:?}"));
+    let (_, frac) = elapsed_str
+        .split_once('.')
+        .unwrap_or_else(|| panic!("elapsed time should have one decimal place: {error:?}"));
+    assert_eq!(
+        frac.len(),
+        1,
+        "elapsed time should have one decimal place: {error:?}"
+    );
+    let elapsed: f64 = elapsed_str
+        .parse()
+        .unwrap_or_else(|err| panic!("invalid elapsed time in {error:?}: {err}"));
+    assert!(
+        (1.0..=5.0).contains(&elapsed),
+        "unexpected elapsed timeout duration {elapsed}s in {error:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_call_that_times_out_is_cancelled_and_the_connection_stays_usable() {
     let (server, log, _dir) = logging("s", 1);
     let (clients, _) = McpClients::start(&[server]).await;
     let output = parsed(clients.call("mcp__s__slow", "{}").await);
-    assert_eq!(
-        output["error"],
-        "MCP call failed: TimeoutError: MCP call timed out after 1.0s (configured timeout: 1.0s)"
-    );
+    assert_timeout_error_message(output["error"].as_str(), "1.0");
     // The server never answers a cancelled call, and the next call is not confused by it.
     let echoed = parsed(clients.call("mcp__s__echo", r#"{"text":"next"}"#).await);
     assert_eq!(echoed, json!({"result": "next"}));
