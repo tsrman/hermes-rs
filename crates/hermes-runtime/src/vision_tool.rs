@@ -75,6 +75,7 @@ pub(crate) struct LoadedImage {
     pub data_url: String,
     pub mime_type: &'static str,
     pub size_bytes: usize,
+    pub raw_bytes: Vec<u8>,
 }
 
 fn mime_from_data_url_header(meta: &str) -> Option<&'static str> {
@@ -140,13 +141,20 @@ fn load_local_image(
             "Image exceeds maximum supported size ({MAX_IMAGE_BYTES} bytes)"
         ));
     }
+    if bytes.starts_with(b"%PDF-") {
+        return Err(format!(
+            "PDF files cannot be passed directly to vision_analyze ({trimmed}). Use execute_code with `from hermes_tools import pdf_extract_images, vision_analyze` to extract page images first."
+        ));
+    }
     let mime_type = detect_image_mime(&bytes)
         .ok_or_else(|| format!("Unsupported or unrecognized image format in {trimmed}"))?;
     let b64 = base64_encode(&bytes);
+    let size_bytes = bytes.len();
     Ok(LoadedImage {
         data_url: format!("data:{mime_type};base64,{b64}"),
         mime_type,
-        size_bytes: bytes.len(),
+        size_bytes,
+        raw_bytes: bytes,
     })
 }
 
@@ -219,11 +227,14 @@ async fn load_remote_image(url: &str, settings: &VisionSettings) -> Result<Loade
     let mime_type = detect_image_mime(&bytes).ok_or_else(|| {
         "Remote response is not a supported image (PNG, JPEG, GIF, or WebP)".to_owned()
     })?;
+    let bytes = bytes.to_vec();
     let b64 = base64_encode(&bytes);
+    let size_bytes = bytes.len();
     Ok(LoadedImage {
         data_url: format!("data:{mime_type};base64,{b64}"),
         mime_type,
-        size_bytes: bytes.len(),
+        size_bytes,
+        raw_bytes: bytes,
     })
 }
 
@@ -241,10 +252,12 @@ fn load_data_url(url: &str) -> Result<LoadedImage, String> {
         ));
     }
     let mime_type = detect_image_mime(&bytes).unwrap_or(declared);
+    let size_bytes = bytes.len();
     Ok(LoadedImage {
         data_url: format!("data:{mime_type};base64,{}", base64_encode(&bytes)),
         mime_type,
-        size_bytes: bytes.len(),
+        size_bytes,
+        raw_bytes: bytes,
     })
 }
 
@@ -265,6 +278,124 @@ pub(crate) async fn load_image(
     } else {
         load_local_image(trimmed, root, profile)
     }
+}
+
+fn decode_image_to_rgb(bytes: &[u8], mime_type: &str) -> Result<(u32, u32, Vec<u8>), String> {
+    match mime_type {
+        "image/jpeg" => crate::pdf_extract::decode_jpeg_to_rgb_pixels(bytes)
+            .ok_or_else(|| "Failed to decode JPEG for region crop".to_owned()),
+        "image/png" => {
+            let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+            decoder
+                .set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+            let mut reader = decoder
+                .read_info()
+                .map_err(|e| format!("Failed to read PNG header for region crop: {e}"))?;
+            let buf_size = reader
+                .output_buffer_size()
+                .ok_or_else(|| "PNG image too large for region crop".to_owned())?;
+            if buf_size > 64 * 1024 * 1024 {
+                return Err("PNG image exceeds pixel buffer limit for region crop".to_owned());
+            }
+            let mut buf = vec![0u8; buf_size];
+            let info = reader
+                .next_frame(&mut buf)
+                .map_err(|e| format!("Failed to decode PNG frame for region crop: {e}"))?;
+            let data = &buf[..info.buffer_size()];
+            let px_count = (info.width as usize)
+                .checked_mul(info.height as usize)
+                .ok_or_else(|| "PNG dimensions overflow".to_owned())?;
+            let rgb = match info.color_type {
+                png::ColorType::Rgb => data.to_vec(),
+                png::ColorType::Rgba => {
+                    let mut out = Vec::with_capacity(px_count * 3);
+                    for px in data.as_chunks::<4>().0 {
+                        let a = u16::from(px[3]);
+                        let inv = 255 - a;
+                        out.push(((u16::from(px[0]) * a + 255 * inv) / 255) as u8);
+                        out.push(((u16::from(px[1]) * a + 255 * inv) / 255) as u8);
+                        out.push(((u16::from(px[2]) * a + 255 * inv) / 255) as u8);
+                    }
+                    out
+                }
+                png::ColorType::Grayscale => {
+                    let mut out = Vec::with_capacity(px_count * 3);
+                    for &g in data {
+                        out.push(g);
+                        out.push(g);
+                        out.push(g);
+                    }
+                    out
+                }
+                png::ColorType::GrayscaleAlpha => {
+                    let mut out = Vec::with_capacity(px_count * 3);
+                    for px in data.as_chunks::<2>().0 {
+                        let a = u16::from(px[1]);
+                        let inv = 255 - a;
+                        let v = ((u16::from(px[0]) * a + 255 * inv) / 255) as u8;
+                        out.push(v);
+                        out.push(v);
+                        out.push(v);
+                    }
+                    out
+                }
+                other => {
+                    return Err(format!("Unsupported PNG color type for crop: {other:?}"));
+                }
+            };
+            Ok((info.width, info.height, rgb))
+        }
+        other => Err(format!(
+            "Pixel crop is only supported for PNG and JPEG images (got {other})"
+        )),
+    }
+}
+
+fn crop_loaded_image(
+    loaded: &LoadedImage,
+    region: [u32; 4],
+) -> Result<(LoadedImage, [u32; 4]), String> {
+    let (img_w, img_h, rgb) = decode_image_to_rgb(&loaded.raw_bytes, loaded.mime_type)?;
+    let x1 = region[0].min(img_w);
+    let y1 = region[1].min(img_h);
+    let x2 = region[2].min(img_w);
+    let y2 = region[3].min(img_h);
+    if x2 <= x1 || y2 <= y1 {
+        return Err(format!(
+            "Crop region [{}, {}, {}, {}] is outside image dimensions ({img_w}x{img_h})",
+            region[0], region[1], region[2], region[3]
+        ));
+    }
+    let crop_w = x2 - x1;
+    let crop_h = y2 - y1;
+    let src_stride = (img_w as usize) * 3;
+    let dst_stride = (crop_w as usize) * 3;
+    let mut cropped = Vec::with_capacity(dst_stride * (crop_h as usize));
+    for y in y1..y2 {
+        let row_start = (y as usize) * src_stride + (x1 as usize) * 3;
+        cropped.extend_from_slice(&rgb[row_start..row_start + dst_stride]);
+    }
+    let png = crate::pdf_extract::encode_png_compressed(
+        crop_w,
+        crop_h,
+        8,
+        2,
+        &cropped,
+        dst_stride,
+        MAX_IMAGE_BYTES,
+    )
+    .ok_or_else(|| "Failed to encode cropped PNG region".to_owned())?;
+    let size_bytes = png.len();
+    let data_url = format!("data:image/png;base64,{}", base64_encode(&png));
+    Ok((
+        LoadedImage {
+            data_url,
+            mime_type: "image/png",
+            size_bytes,
+            raw_bytes: png,
+        },
+        [x1, y1, x2, y2],
+    ))
 }
 
 pub(crate) async fn execute(
@@ -295,15 +426,17 @@ pub(crate) async fn execute(
     if question.is_empty() {
         return json!({"success": false, "error": "question is required"});
     }
-    let region_note = match args.get("region") {
+    let region_box: Option<[u32; 4]> = match args.get("region") {
         None | Some(Value::Null) => None,
         Some(Value::Array(arr)) if arr.len() == 4 => {
             let coords: Option<Vec<i64>> = arr.iter().map(Value::as_i64).collect();
             match coords {
-                Some(c) if c[2] > c[0] && c[3] > c[1] && c[0] >= 0 && c[1] >= 0 => Some(format!(
-                    "Focus specifically on region [{}, {}, {}, {}] in pixel coordinates.",
-                    c[0], c[1], c[2], c[3]
-                )),
+                Some(c) if c[2] > c[0] && c[3] > c[1] && c[0] >= 0 && c[1] >= 0 => Some([
+                    u32::try_from(c[0]).unwrap_or(u32::MAX),
+                    u32::try_from(c[1]).unwrap_or(u32::MAX),
+                    u32::try_from(c[2]).unwrap_or(u32::MAX),
+                    u32::try_from(c[3]).unwrap_or(u32::MAX),
+                ]),
                 _ => {
                     return json!({
                         "success": false,
@@ -320,9 +453,32 @@ pub(crate) async fn execute(
         }
     };
 
-    let loaded = match load_image(image_url, root, profile, settings).await {
+    let mut loaded = match load_image(image_url, root, profile, settings).await {
         Ok(img) => img,
         Err(err) => return json!({"success": false, "error": err, "analysis": err}),
+    };
+
+    let region_note = if let Some(region) = region_box {
+        match crop_loaded_image(&loaded, region) {
+            Ok((cropped, applied)) => {
+                loaded = cropped;
+                Some(format!(
+                    "Cropped to pixel region [{}, {}, {}, {}] ({}x{} px).",
+                    applied[0],
+                    applied[1],
+                    applied[2],
+                    applied[3],
+                    applied[2] - applied[0],
+                    applied[3] - applied[1]
+                ))
+            }
+            Err(_) => Some(format!(
+                "Focus specifically on region [{}, {}, {}, {}] in pixel coordinates.",
+                region[0], region[1], region[2], region[3]
+            )),
+        }
+    } else {
+        None
     };
 
     let prompt = match &region_note {
@@ -339,7 +495,7 @@ pub(crate) async fn execute(
                 "role": "user",
                 "content": [
                     {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": loaded.data_url}}
+                    {"type": "image_url", "image_url": {"url": loaded.data_url, "detail": "high"}}
                 ]
             }]
         });
@@ -381,7 +537,77 @@ pub(crate) async fn execute(
         "_hermes_multimodal_images": [{
             "data_url": loaded.data_url,
             "media_type": loaded.mime_type,
+            "detail": "high",
             "label": prompt
         }]
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn direct_pdf_path_returns_actionable_pdf_extract_images_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let pdf = dir.path().join("scan.pdf");
+        std::fs::write(&pdf, b"%PDF-1.6\n%%EOF\n").unwrap();
+        let out = execute(
+            &json!({"image_url": "scan.pdf", "question": "OCR"}).to_string(),
+            dir.path(),
+            None,
+            &VisionSettings::default(),
+            None,
+        )
+        .await;
+        assert_eq!(out["success"], json!(false));
+        let err = out["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("pdf_extract_images"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn region_parameter_actually_crops_png_pixels_for_zoomed_ocr() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pixels = vec![255u8; 32 * 32 * 3];
+        for y in 16..32 {
+            for x in 16..32 {
+                let idx = (y * 32 + x) * 3;
+                pixels[idx] = 220;
+                pixels[idx + 1] = 10;
+                pixels[idx + 2] = 10;
+            }
+        }
+        let png =
+            crate::pdf_extract::encode_png_compressed(32, 32, 8, 2, &pixels, 32 * 3, 1_000_000)
+                .unwrap();
+        let img_path = dir.path().join("quad.png");
+        std::fs::write(&img_path, &png).unwrap();
+
+        let out = execute(
+            &json!({
+                "image_url": "quad.png",
+                "question": "Read corner",
+                "region": [16, 16, 32, 32]
+            })
+            .to_string(),
+            dir.path(),
+            None,
+            &VisionSettings::default(),
+            None,
+        )
+        .await;
+        assert_eq!(out["success"], json!(true));
+        let data_url = out["_hermes_multimodal_images"][0]["data_url"]
+            .as_str()
+            .unwrap();
+        let b64 = data_url.strip_prefix("data:image/png;base64,").unwrap();
+        let cropped_bytes = base64_decode_flexible(b64).unwrap();
+        let (cw, ch, cropped_rgb) = decode_image_to_rgb(&cropped_bytes, "image/png").unwrap();
+        assert_eq!((cw, ch), (16, 16));
+        assert_eq!(&cropped_rgb[0..3], &[220, 10, 10]);
+        assert_eq!(out["_hermes_multimodal_images"][0]["detail"], json!("high"));
+    }
 }

@@ -1980,7 +1980,15 @@ where
             parts.push(json!({"type": "text", "text": caption}));
             for img in &attached_images {
                 if let Some(url) = img.get("data_url").and_then(Value::as_str) {
-                    parts.push(json!({"type": "image_url", "image_url": {"url": url}}));
+                    let mut image_url = json!({"url": url});
+                    if let Some(detail) = img
+                        .get("detail")
+                        .and_then(Value::as_str)
+                        .filter(|d| !d.is_empty())
+                    {
+                        image_url["detail"] = json!(detail);
+                    }
+                    parts.push(json!({"type": "image_url", "image_url": image_url}));
                 }
             }
             if parts.len() > 1 {

@@ -159,7 +159,7 @@ fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
         ("pptx_read", "def pptx_read(path, max_slides=200):\n    return _call('pptx_read', {'path': path, 'max_slides': max_slides})\n"),
         ("pptx_write", "def pptx_write(path, slides, title=None, author=None, theme=None):\n    return _call('pptx_write', {'path': path, 'slides': slides, 'title': title, 'author': author, 'theme': theme})\n"),
         ("pdf_read", "def pdf_read(path, max_chars=100000):\n    return _call('pdf_read', {'path': path, 'max_chars': max_chars})\n"),
-        ("pdf_extract_images", "def pdf_extract_images(path, pages=None, max_images=30, out_dir=None):\n    return _call('pdf_extract_images', {'path': path, 'pages': pages, 'max_images': max_images, 'out_dir': out_dir})\n"),
+        ("pdf_extract_images", "def pdf_extract_images(path, pages=None, max_images=30, out_dir=None, output_dir=None):\n    return _call('pdf_extract_images', {'path': path, 'pages': pages, 'max_images': max_images, 'out_dir': out_dir or output_dir})\n"),
         ("http_request", "def http_request(url, method='GET', headers=None, body=None, body_b64=None, timeout=30):\n    return _call('http_request', {'url': url, 'method': method, 'headers': headers, 'body': body, 'body_b64': body_b64, 'timeout': timeout})\n"),
     ];
     let stubs: String = STUBS
@@ -1143,6 +1143,7 @@ pub(crate) fn pdf_extract_images_tool(
 
     let dest_dir = if let Some(out_dir_raw) = args
         .get("out_dir")
+        .or_else(|| args.get("output_dir"))
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -1155,7 +1156,7 @@ pub(crate) fn pdf_extract_images_tool(
         let digest = crate::sha256_hex(&data);
         prof.join("cache")
             .join("images")
-            .join(format!("pdf_{}", &digest[..16]))
+            .join(format!("pdf_v2_{}", &digest[..16]))
     } else {
         return json!({
             "error": "No profile cache directory available; pass 'out_dir' inside the workspace."
@@ -1564,7 +1565,7 @@ async fn dispatch_sandbox_tool(
         let ws = workspace_root.to_path_buf();
         let profile = cx.options.profile.map(Path::to_path_buf);
         let args = raw_args.clone();
-        let cap_deadline = deadline.min(Instant::now() + crate::doc_extract::PDF_EXTRACT_TIMEOUT);
+        let cap_deadline = deadline.min(Instant::now() + Duration::from_secs(60));
         let task = tokio::task::spawn_blocking(move || {
             pdf_extract_images_tool(&ws, profile.as_deref(), &args)
         });

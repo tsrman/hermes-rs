@@ -424,7 +424,15 @@ pub(super) fn translate_request(request: &Value) -> Result<Map<String, Value>, P
                                         .or_else(|| part.get("image_url"))
                                         .and_then(Value::as_str);
                                     if let Some(u) = url.filter(|u| !u.is_empty()) {
-                                        blocks.push(json!({"type": "input_image", "image_url": u}));
+                                        let mut img = json!({"type": "input_image", "image_url": u});
+                                        if let Some(detail) = part
+                                            .pointer("/image_url/detail")
+                                            .and_then(Value::as_str)
+                                            .filter(|d| !d.is_empty())
+                                        {
+                                            img["detail"] = json!(detail);
+                                        }
+                                        blocks.push(img);
                                     }
                                 }
                                 Some("input_image") => {
