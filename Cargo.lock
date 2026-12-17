@@ -3080,12 +3080,15 @@ dependencies = [
  "chrono-tz",
  "dotenvy",
  "fancy-regex",
+ "fax",
+ "flate2",
  "futures-util",
  "hermes-core",
  "iana-time-zone",
  "icu_normalizer",
  "ignore",
  "libc",
+ "png 0.18.1",
  "regex",
  "reqwest",
  "ring",
@@ -3104,6 +3107,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "zip",
+ "zune-jpeg",
 ]
 
 [[package]]
