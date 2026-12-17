@@ -8,8 +8,8 @@
 //! - Centered interactive modals for `approval` and `clarify`
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
-use std::io;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -20,13 +20,14 @@ use crossterm::event::{
     Event as TermEvent, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags,
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
-use crossterm::execute;
 use crossterm::terminal::{
-    disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
+    disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
+    EnterAlternateScreen, LeaveAlternateScreen,
 };
+use crossterm::{execute, queue};
 use hermes_runtime::storage::{SessionStore, SessionSummary};
 use hermes_runtime::turn::{ApprovalAction, ApprovalDecision, ApprovalRequest};
-use ratatui::backend::CrosstermBackend;
+use ratatui::backend::{Backend, CrosstermBackend};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::Terminal;
@@ -92,6 +93,85 @@ impl Drop for TerminalGuard {
             DisableMouseCapture,
             LeaveAlternateScreen
         );
+    }
+}
+
+/// Buffers an entire ratatui frame diff in memory and flushes it to `inner` in a single atomic
+/// `write_all` wrapped in DEC Mode 2026 synchronized output (`BeginSynchronizedUpdate` /
+/// `EndSynchronizedUpdate`). While `defer_flush` is set during `draw_synced`, intermediate
+/// `execute!()` flushes inside `CrosstermBackend` (`hide_cursor`, `set_cursor_position`,
+/// `show_cursor`) stay buffered until the single end-of-frame flush.
+pub(super) struct SyncedFrameWriter<W: Write> {
+    inner: W,
+    buf: Vec<u8>,
+    defer_flush: Arc<AtomicBool>,
+}
+
+impl<W: Write> SyncedFrameWriter<W> {
+    pub(super) fn new(inner: W, defer_flush: Arc<AtomicBool>) -> Self {
+        Self {
+            inner,
+            buf: Vec::with_capacity(64 * 1024),
+            defer_flush,
+        }
+    }
+}
+
+impl<W: Write> Write for SyncedFrameWriter<W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        if self.buf.is_empty() {
+            let _ = queue!(&mut self.buf, BeginSynchronizedUpdate);
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        if self.defer_flush.load(Ordering::Relaxed) || self.buf.is_empty() {
+            return Ok(());
+        }
+        let _ = queue!(&mut self.buf, EndSynchronizedUpdate);
+        let res = self
+            .inner
+            .write_all(&self.buf)
+            .and_then(|()| self.inner.flush());
+        self.buf.clear();
+        res
+    }
+}
+
+pub(super) fn draw_synced<W: Write>(
+    terminal: &mut Terminal<CrosstermBackend<SyncedFrameWriter<W>>>,
+    defer_flush: &AtomicBool,
+    app: &TuiApp,
+    state: &ReplState,
+) -> io::Result<()> {
+    defer_flush.store(true, Ordering::Relaxed);
+    let draw_res = terminal
+        .draw(|frame| render_frame(frame, app, state))
+        .map(|_| ());
+    defer_flush.store(false, Ordering::Relaxed);
+    let flush_res = Backend::flush(terminal.backend_mut());
+    draw_res?;
+    flush_res
+}
+
+/// Locks `io::stdout()` once per frame flush so `SyncedFrameWriter` writes the entire diff
+/// atomically without per-cell lock overhead.
+struct LockedStdoutSink;
+
+impl Write for LockedStdoutSink {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut out = io::stdout().lock();
+        out.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::stdout().lock().flush()
     }
 }
 
@@ -176,14 +256,6 @@ pub(super) struct PaletteEntry {
     pub(super) at_start: Option<usize>,
 }
 
-pub(super) struct AtCompletionCache {
-    root: PathBuf,
-    token: String,
-    fetched_at: Instant,
-    items: Vec<PaletteEntry>,
-}
-
-const AT_COMPLETION_CACHE_TTL: Duration = Duration::from_secs(2);
 const MAX_EVENTS_PER_FRAME: usize = 64;
 const MAX_TURN_EVENTS_PER_FRAME: usize = 128;
 
@@ -290,9 +362,6 @@ pub struct TuiApp {
     feed_cache: RefCell<render::FeedRenderCache>,
     /// Last rendered wrapped feed geometry and text for exact mouse selection & copying.
     pub(super) feed_snapshot: RefCell<FeedSnapshot>,
-    /// Short-lived cache for `@` filesystem completion so navigating or redrawing avoids repeated
-    /// synchronous workspace walks for the same token.
-    pub(super) at_completion_cache: RefCell<Option<AtCompletionCache>>,
     pub(super) selection: Option<FeedSelection>,
     pub(super) last_click: Option<(Instant, FeedPos, u8)>,
     /// Transient footer notification `(created_at, is_error, message)` for copy/mouse actions.
@@ -332,7 +401,6 @@ impl TuiApp {
             last_max_scroll: Cell::new(0),
             feed_cache: RefCell::new(render::FeedRenderCache::default()),
             feed_snapshot: RefCell::new(FeedSnapshot::default()),
-            at_completion_cache: RefCell::new(None),
             selection: None,
             last_click: None,
             copy_status: None,
@@ -671,46 +739,18 @@ impl TuiApp {
             return None;
         }
         if let Some((at_start, token)) = active_at_token(&self.input, self.cursor) {
-            let items = {
-                let mut cache = self.at_completion_cache.borrow_mut();
-                let cached = cache.as_ref().and_then(|c| {
-                    (c.root == self.root
-                        && c.token == token
-                        && c.fetched_at.elapsed() < AT_COMPLETION_CACHE_TTL)
-                        .then(|| {
-                            c.items
-                                .iter()
-                                .map(|p| PaletteEntry {
-                                    replacement: p.replacement.clone(),
-                                    usage: p.usage.clone(),
-                                    description: p.description.clone(),
-                                    at_start: Some(at_start),
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                });
-                if let Some(items) = cached {
-                    items
-                } else {
-                    let fresh: Vec<PaletteEntry> =
-                        hermes_runtime::context_refs::complete_at_references(&self.root, token, 8)
-                            .into_iter()
-                            .map(|c| PaletteEntry {
-                                replacement: c.replacement,
-                                usage: c.display,
-                                description: c.detail,
-                                at_start: Some(at_start),
-                            })
-                            .collect();
-                    *cache = Some(AtCompletionCache {
-                        root: self.root.clone(),
-                        token: token.to_owned(),
-                        fetched_at: Instant::now(),
-                        items: fresh.clone(),
-                    });
-                    fresh
-                }
-            };
+            let items: Vec<PaletteEntry> =
+                hermes_runtime::context_refs::complete_at_references_nonblocking(
+                    &self.root, token, 8,
+                )
+                .into_iter()
+                .map(|c| PaletteEntry {
+                    replacement: c.replacement,
+                    usage: c.display,
+                    description: c.detail,
+                    at_start: Some(at_start),
+                })
+                .collect();
             if !items.is_empty() {
                 return Some((" Context (@file / @folder / @diff) — Tab to insert ", items));
             }
@@ -729,9 +769,9 @@ impl TuiApp {
                 })
                 .collect();
             let needle = self.input[1..].to_ascii_lowercase();
-            for skill in hermes_runtime::context_refs::cached_skill_commands_nonblocking(
-                self.home.as_deref(),
-            ) {
+            let skills =
+                hermes_runtime::context_refs::cached_skill_commands_arc(self.home.as_deref());
+            for skill in skills.iter() {
                 if needle.is_empty() || skill.name.starts_with(&needle) {
                     let slash_name = format!("/{}", skill.name);
                     if !items.iter().any(|p| p.replacement == slash_name) {
@@ -778,7 +818,11 @@ impl TuiApp {
 /// Run the fullscreen TUI loop until the user exits or switches to another UI mode (`/ui inline`).
 pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome, String> {
     let _guard = TerminalGuard::enter().map_err(|e| format!("cannot enter fullscreen TUI: {e}"))?;
-    let backend = CrosstermBackend::new(io::stdout());
+    let defer_flush = Arc::new(AtomicBool::new(false));
+    let backend = CrosstermBackend::new(SyncedFrameWriter::new(
+        LockedStdoutSink,
+        Arc::clone(&defer_flush),
+    ));
     let mut terminal =
         Terminal::new(backend).map_err(|e| format!("cannot initialize TUI terminal: {e}"))?;
     let _ = terminal.clear();
@@ -786,20 +830,42 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
     let mut app = TuiApp::new();
     app.home = home.map(Path::to_path_buf);
     hermes_runtime::context_refs::prewarm_skill_commands(home);
+    hermes_runtime::context_refs::prewarm_workspace_entries(&app.root);
     let stop_reader = Arc::new(AtomicBool::new(false));
-    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TermEvent>();
+    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<Vec<TermEvent>>();
     let stop_flag = Arc::clone(&stop_reader);
     let reader_thread = std::thread::spawn(move || {
         while !stop_flag.load(Ordering::Relaxed) {
             match event::poll(Duration::from_millis(25)) {
-                Ok(true) => match event::read() {
-                    Ok(ev) => {
-                        if ev_tx.send(ev).is_err() {
-                            break;
+                Ok(true) => {
+                    let mut batch = Vec::with_capacity(4);
+                    let mut read_failed = false;
+                    match event::read() {
+                        Ok(ev) => batch.push(ev),
+                        Err(_) => break,
+                    }
+                    // Drain any immediately queued events (e.g. key repeat bursts or mouse drags)
+                    // into one batch so the UI loop coalesces them before redrawing.
+                    while batch.len() < MAX_EVENTS_PER_FRAME {
+                        match event::poll(Duration::ZERO) {
+                            Ok(true) => match event::read() {
+                                Ok(ev) => batch.push(ev),
+                                Err(_) => {
+                                    read_failed = true;
+                                    break;
+                                }
+                            },
+                            Ok(false) => break,
+                            Err(_) => {
+                                read_failed = true;
+                                break;
+                            }
                         }
                     }
-                    Err(_) => break,
-                },
+                    if ev_tx.send(batch).is_err() || read_failed {
+                        break;
+                    }
+                }
                 Ok(false) => {}
                 Err(_) => break,
             }
@@ -807,8 +873,10 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
     });
 
     let mut tick = tokio::time::interval(Duration::from_millis(65));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut active_handle: Option<JoinHandle<()>> = None;
     let mut turn_rx: Option<mpsc::UnboundedReceiver<TurnMsg>> = None;
+    let mut pending_events: VecDeque<TermEvent> = VecDeque::new();
 
     if state.feed_entries.is_empty() {
         TuiApp::push_notice(
@@ -831,8 +899,7 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
             applied_mouse_capture = app.mouse_capture;
         }
         if dirty {
-            terminal
-                .draw(|frame| render_frame(frame, &app, state))
+            draw_synced(&mut terminal, &defer_flush, &app, state)
                 .map_err(|e| format!("TUI draw failed: {e}"))?;
             dirty = false;
         }
@@ -841,162 +908,175 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
             break outcome;
         }
 
-        tokio::select! {
-            _ = tick.tick(), if app.is_busy() => {
-                app.spinner_tick = app.spinner_tick.wrapping_add(1);
-                dismiss_stale_modal(&mut app, state, true);
-                dirty = true;
-            }
-            maybe_msg = async {
-                match turn_rx.as_mut() {
-                    Some(rx) => rx.recv().await,
-                    None => std::future::pending().await,
+        if pending_events.is_empty() {
+            tokio::select! {
+                _ = tick.tick(), if app.is_busy() => {
+                    app.spinner_tick = app.spinner_tick.wrapping_add(1);
+                    dismiss_stale_modal(&mut app, state, true);
+                    dirty = true;
+                    continue;
                 }
-            } => {
-                dirty = true;
-                let mut msg_opt = maybe_msg;
-                let mut drained = 0usize;
-                loop {
-                    match msg_opt {
-                        Some(TurnMsg::Event(ev)) => {
-                            dismiss_stale_modal(&mut app, state, true);
-                            handle_turn_event(&mut app, state, ev);
-                            drained += 1;
-                            if drained >= MAX_TURN_EVENTS_PER_FRAME {
+                maybe_msg = async {
+                    match turn_rx.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    dirty = true;
+                    let mut msg_opt = maybe_msg;
+                    let mut drained = 0usize;
+                    loop {
+                        match msg_opt {
+                            Some(TurnMsg::Event(ev)) => {
+                                dismiss_stale_modal(&mut app, state, true);
+                                handle_turn_event(&mut app, state, ev);
+                                drained += 1;
+                                if drained >= MAX_TURN_EVENTS_PER_FRAME {
+                                    break;
+                                }
+                                if let Some(rx) = turn_rx.as_mut() {
+                                    match rx.try_recv() {
+                                        Ok(next) => {
+                                            msg_opt = Some(next);
+                                            continue;
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
                                 break;
                             }
-                            if let Some(rx) = turn_rx.as_mut() {
-                                match rx.try_recv() {
-                                    Ok(next) => {
-                                        msg_opt = Some(next);
-                                        continue;
-                                    }
-                                    Err(_) => break,
-                                }
+                            Some(TurnMsg::Approval { request, reply }) => {
+                                let detail = if matches!(request.action, ApprovalAction::Clarify) {
+                                    "clarify"
+                                } else {
+                                    "approval"
+                                };
+                                crate::ui::emit_terminal_status(
+                                    state.request.terminal_osc().status,
+                                    ActiveUi::Tui,
+                                    crate::ui::TerminalStatus::Blocked,
+                                    Some(detail),
+                                );
+                                open_modal(&mut app, request, reply);
+                                break;
                             }
-                            break;
-                        }
-                        Some(TurnMsg::Approval { request, reply }) => {
-                            let detail = if matches!(request.action, ApprovalAction::Clarify) {
-                                "clarify"
-                            } else {
-                                "approval"
-                            };
-                            crate::ui::emit_terminal_status(
-                                state.request.terminal_osc().status,
-                                ActiveUi::Tui,
-                                crate::ui::TerminalStatus::Blocked,
-                                Some(detail),
-                            );
-                            open_modal(&mut app, request, reply);
-                            break;
-                        }
-                        Some(TurnMsg::Finished(res)) => {
-                            active_handle = None;
-                            turn_rx = None;
-                            finish_turn(&mut app, state, res);
-                            break;
-                        }
-                        Some(TurnMsg::BackgroundDone(outcome)) => {
-                            active_handle = None;
-                            turn_rx = None;
-                            finish_background(&mut app, state, home, outcome);
-                            break;
-                        }
-                        None => {
-                            active_handle = None;
-                            turn_rx = None;
-                            app.background_status = None;
-                            break;
+                            Some(TurnMsg::Finished(res)) => {
+                                active_handle = None;
+                                turn_rx = None;
+                                finish_turn(&mut app, state, res);
+                                break;
+                            }
+                            Some(TurnMsg::BackgroundDone(outcome)) => {
+                                active_handle = None;
+                                turn_rx = None;
+                                finish_background(&mut app, state, home, outcome);
+                                break;
+                            }
+                            None => {
+                                active_handle = None;
+                                turn_rx = None;
+                                app.background_status = None;
+                                app.active_tools.clear();
+                                app.active_tool_output.clear();
+                                finalize_running_tools(state, "interrupted");
+                                break;
+                            }
                         }
                     }
+                    continue;
+                }
+                maybe_batch = ev_rx.recv() => {
+                    let Some(first_batch) = maybe_batch else {
+                        break UiOutcome::Exit;
+                    };
+                    pending_events.extend(first_batch);
                 }
             }
-            maybe_ev = ev_rx.recv() => {
-                let Some(first_ev) = maybe_ev else {
-                    break UiOutcome::Exit;
-                };
-                let mut ev_opt = Some(first_ev);
-                let mut processed = 0usize;
-                let modal_before = app.modal.is_some();
-                while let Some(ev) = ev_opt {
-                    let mut stop_batch = false;
-                    match ev {
-                        TermEvent::Key(key) => {
-                            dirty = true;
-                            if let Some(action) = handle_key_event(
-                                &mut app,
-                                state,
-                                home,
-                                key,
-                                &mut active_handle,
-                                &mut turn_rx,
-                            ).await {
-                                match action {
-                                    TuiAction::Turn(query) => {
-                                        start_turn(
-                                            home,
-                                            &mut app,
-                                            state,
-                                            query,
-                                            &mut active_handle,
-                                            &mut turn_rx,
-                                        );
-                                    }
-                                    other => {
-                                        start_background_action(
-                                            home,
-                                            &mut app,
-                                            state,
-                                            other,
-                                            &mut active_handle,
-                                            &mut turn_rx,
-                                        );
-                                    }
-                                }
-                                stop_batch = true;
-                            }
-                        }
-                        TermEvent::Mouse(mouse) if handle_mouse_event(&mut app, mouse) => {
-                            dirty = true;
-                        }
-                        TermEvent::Paste(pasted) if !app.is_busy() && app.modal.is_none() => {
-                            app.insert_pasted(&pasted);
-                            dirty = true;
-                        }
-                        TermEvent::Paste(pasted) => {
-                            if let Some(ActiveModal::Clarify { custom, .. }) = &mut app.modal {
-                                let inline = pasted
-                                    .replace("\r\n", " ")
-                                    .replace(['\r', '\n'], " ");
-                                custom.push_str(&inline);
-                                dirty = true;
-                            }
-                        }
-                        TermEvent::Resize(_, _) => {
-                            app.clear_selection();
-                            dirty = true;
-                        }
-                        _ => {}
-                    }
-                    processed += 1;
-                    if stop_batch
-                        || processed >= MAX_EVENTS_PER_FRAME
-                        || app.should_exit.is_some()
-                        || app.mouse_capture != applied_mouse_capture
-                        || app.modal.is_some() != modal_before
-                    {
-                        break;
-                    }
-                    ev_opt = match ev_rx.try_recv() {
-                        Ok(next) => Some(next),
-                        Err(mpsc::error::TryRecvError::Empty) => None,
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            app.should_exit = Some(UiOutcome::Exit);
-                            None
-                        }
-                    };
+        }
+
+        // Pull any additional already-queued terminal event batches before draining this frame.
+        while pending_events.len() < MAX_EVENTS_PER_FRAME {
+            match ev_rx.try_recv() {
+                Ok(batch) => pending_events.extend(batch),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    app.should_exit = Some(UiOutcome::Exit);
+                    break;
                 }
+            }
+        }
+
+        let mut processed = 0usize;
+        let modal_before = app.modal.is_some();
+        while let Some(ev) = pending_events.pop_front() {
+            let mut stop_batch = false;
+            match ev {
+                TermEvent::Key(key) if should_ignore_key_event(&app, key) => {}
+                TermEvent::Key(key) => {
+                    dirty = true;
+                    if let Some(action) = handle_key_event(
+                        &mut app,
+                        state,
+                        home,
+                        key,
+                        &mut active_handle,
+                        &mut turn_rx,
+                    )
+                    .await
+                    {
+                        match action {
+                            TuiAction::Turn(query) => {
+                                start_turn(
+                                    home,
+                                    &mut app,
+                                    state,
+                                    query,
+                                    &mut active_handle,
+                                    &mut turn_rx,
+                                );
+                            }
+                            other => {
+                                start_background_action(
+                                    home,
+                                    &mut app,
+                                    state,
+                                    other,
+                                    &mut active_handle,
+                                    &mut turn_rx,
+                                );
+                            }
+                        }
+                        stop_batch = true;
+                    }
+                }
+                TermEvent::Mouse(mouse) if handle_mouse_event(&mut app, mouse) => {
+                    dirty = true;
+                }
+                TermEvent::Paste(pasted) if !app.is_busy() && app.modal.is_none() => {
+                    app.insert_pasted(&pasted);
+                    dirty = true;
+                }
+                TermEvent::Paste(pasted) => {
+                    if let Some(ActiveModal::Clarify { custom, .. }) = &mut app.modal {
+                        let inline = pasted.replace("\r\n", " ").replace(['\r', '\n'], " ");
+                        custom.push_str(&inline);
+                        dirty = true;
+                    }
+                }
+                TermEvent::Resize(_, _) => {
+                    app.clear_selection();
+                    dirty = true;
+                }
+                _ => {}
+            }
+            processed += 1;
+            if stop_batch
+                || processed >= MAX_EVENTS_PER_FRAME
+                || app.should_exit.is_some()
+                || app.mouse_capture != applied_mouse_capture
+                || app.modal.is_some() != modal_before
+            {
+                break;
             }
         }
     };
@@ -1232,6 +1312,46 @@ pub(super) fn dismiss_stale_modal(app: &mut TuiApp, state: &mut ReplState, notif
     true
 }
 
+/// Fast pre-filter for key events that cannot change TUI state, avoiding spurious full redraws
+/// (for example on Windows/Kitty `KeyEventKind::Release`, standalone modifiers, or repeated
+/// Backspace/Delete at composer boundaries).
+pub(super) fn should_ignore_key_event(app: &TuiApp, key: KeyEvent) -> bool {
+    if matches!(key.kind, KeyEventKind::Release) || matches!(key.code, KeyCode::Modifier(_)) {
+        return true;
+    }
+    if app.modal.is_some() || app.is_busy() || app.selection.is_some() {
+        return false;
+    }
+    if app.input_selection().is_none() && app.last_esc_at.is_none() {
+        match key.code {
+            KeyCode::Backspace if app.cursor == 0 => return true,
+            KeyCode::Delete if app.cursor >= app.input.len() => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Transition any still-`Running` tool cards in `state.feed_entries` to `Failed` when a turn
+/// ends or is cancelled so they never remain stuck spinning or poison `FeedRenderCache`.
+pub(super) fn finalize_running_tools(state: &mut ReplState, fallback_summary: &str) {
+    for entry in &mut state.feed_entries {
+        if let FeedEntry::Tool {
+            status,
+            summary: slot_summary,
+            ..
+        } = entry
+        {
+            if *status == ToolStatus::Running {
+                *status = ToolStatus::Failed;
+                if slot_summary.is_none() {
+                    *slot_summary = Some(fallback_summary.to_owned());
+                }
+            }
+        }
+    }
+}
+
 pub(super) fn finish_turn(app: &mut TuiApp, state: &mut ReplState, result: Result<u8, String>) {
     dismiss_stale_modal(app, state, false);
     let elapsed = app
@@ -1241,6 +1361,7 @@ pub(super) fn finish_turn(app: &mut TuiApp, state: &mut ReplState, result: Resul
         .unwrap_or(0.0);
     app.active_tools.clear();
     app.active_tool_output.clear();
+    finalize_running_tools(state, "interrupted");
     app.streaming_reasoning_lines.clear();
     app.streaming_reasoning_partial.clear();
     app.preparing_tool = None;
@@ -1610,6 +1731,7 @@ async fn handle_key_event(
             app.turn_started = None;
             app.active_tools.clear();
             app.active_tool_output.clear();
+            finalize_running_tools(state, "cancelled");
             app.streaming_reasoning_lines.clear();
             app.streaming_reasoning_partial.clear();
             let partial = std::mem::take(&mut app.streaming_assistant);

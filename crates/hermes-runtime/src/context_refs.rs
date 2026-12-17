@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::redact::{is_secret_file_arg, redact_file_read};
@@ -660,9 +660,139 @@ fn trim_trailing_punctuation(token: &str) -> &str {
     token.trim_end_matches(['.', ',', ';', ')', ']', '}', '?', '!', '"', '\''])
 }
 
-/// Generate `@` autocomplete candidates (special refs + workspace files/folders) for `token`
-/// (which starts with `'@'`).
-pub fn complete_at_references(root: &Path, token: &str, limit: usize) -> Vec<AtCompletion> {
+struct WorkspaceEntry {
+    rel: String,
+    rel_lower: String,
+    is_dir: bool,
+    size: u64,
+}
+
+const WORKSPACE_ENTRIES_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct CachedWorkspaceEntries {
+    entries: Arc<Vec<WorkspaceEntry>>,
+    loaded_at: Option<Instant>,
+    refreshing: bool,
+}
+
+static WORKSPACE_ENTRIES_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedWorkspaceEntries>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static CANON_PATH_CACHE: LazyLock<Mutex<HashMap<PathBuf, PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn scan_workspace_entries(root: &Path) -> Vec<WorkspaceEntry> {
+    let mut raw = Vec::new();
+    collect_workspace_entries(root, root, 0, &mut raw);
+    raw.into_iter()
+        .map(|(rel, is_dir, size)| {
+            let rel_lower = rel.to_ascii_lowercase();
+            WorkspaceEntry {
+                rel,
+                rel_lower,
+                is_dir,
+                size,
+            }
+        })
+        .collect()
+}
+
+fn spawn_workspace_entries_refresh(key: PathBuf, root: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("hsr-workspace-scan".into())
+        .spawn(move || {
+            let scanned = Arc::new(scan_workspace_entries(&root));
+            let mut cache = WORKSPACE_ENTRIES_CACHE
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cache.insert(
+                key,
+                CachedWorkspaceEntries {
+                    entries: scanned,
+                    loaded_at: Some(Instant::now()),
+                    refreshing: false,
+                },
+            );
+        });
+}
+
+/// Warm the workspace file/folder cache on a background thread so `@` completion never blocks typing.
+pub fn prewarm_workspace_entries(root: &Path) {
+    let key = cache_key(root);
+    let mut cache = WORKSPACE_ENTRIES_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let should_spawn = match cache.get_mut(&key) {
+        Some(slot) => {
+            let fresh = slot
+                .loaded_at
+                .is_some_and(|t| t.elapsed() < WORKSPACE_ENTRIES_CACHE_TTL);
+            if fresh || slot.refreshing {
+                false
+            } else {
+                slot.refreshing = true;
+                true
+            }
+        }
+        None => {
+            cache.insert(
+                key.clone(),
+                CachedWorkspaceEntries {
+                    entries: Arc::new(Vec::new()),
+                    loaded_at: None,
+                    refreshing: true,
+                },
+            );
+            true
+        }
+    };
+    drop(cache);
+    if should_spawn {
+        spawn_workspace_entries_refresh(key, root.to_path_buf());
+    }
+}
+
+fn cached_workspace_entries_nonblocking(root: &Path) -> Arc<Vec<WorkspaceEntry>> {
+    let key = cache_key(root);
+    let mut cache = WORKSPACE_ENTRIES_CACHE
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let (entries, should_spawn) = match cache.get_mut(&key) {
+        Some(slot) => {
+            let fresh = slot
+                .loaded_at
+                .is_some_and(|t| t.elapsed() < WORKSPACE_ENTRIES_CACHE_TTL);
+            let spawn = !fresh && !slot.refreshing;
+            if spawn {
+                slot.refreshing = true;
+            }
+            (Arc::clone(&slot.entries), spawn)
+        }
+        None => {
+            let empty = Arc::new(Vec::new());
+            cache.insert(
+                key.clone(),
+                CachedWorkspaceEntries {
+                    entries: Arc::clone(&empty),
+                    loaded_at: None,
+                    refreshing: true,
+                },
+            );
+            (empty, true)
+        }
+    };
+    drop(cache);
+    if should_spawn {
+        spawn_workspace_entries_refresh(key, root.to_path_buf());
+    }
+    entries
+}
+
+fn filter_at_references(
+    token: &str,
+    workspace_items: &[WorkspaceEntry],
+    limit: usize,
+) -> Vec<AtCompletion> {
     let Some(query) = token.strip_prefix('@') else {
         return Vec::new();
     };
@@ -696,20 +826,17 @@ pub fn complete_at_references(root: &Path, token: &str, limit: usize) -> Vec<AtC
     };
     let folders_only = prefix_mode == "@folder:";
 
-    let mut workspace_items = Vec::new();
-    collect_workspace_entries(root, root, 0, &mut workspace_items);
-    for (rel, is_dir, size) in workspace_items {
-        if folders_only && !is_dir {
+    for entry in workspace_items {
+        if folders_only && !entry.is_dir {
             continue;
         }
-        let rel_lower = rel.to_ascii_lowercase();
-        if path_filter.is_empty() || rel_lower.contains(&path_filter) {
-            let prefix = if is_dir { "@folder:" } else { "@file:" };
-            let replacement = format!("{prefix}{rel}");
-            let detail = if is_dir {
+        if path_filter.is_empty() || entry.rel_lower.contains(&path_filter) {
+            let prefix = if entry.is_dir { "@folder:" } else { "@file:" };
+            let replacement = format!("{prefix}{}", entry.rel);
+            let detail = if entry.is_dir {
                 "folder".to_owned()
             } else {
-                format_human_size(size)
+                format_human_size(entry.size)
             };
             results.push(AtCompletion {
                 display: replacement.clone(),
@@ -724,6 +851,45 @@ pub fn complete_at_references(root: &Path, token: &str, limit: usize) -> Vec<AtC
 
     results.truncate(limit);
     results
+}
+
+/// Generate `@` autocomplete candidates (special refs + workspace files/folders) for `token`
+/// (which starts with `'@'`). Scans the workspace synchronously and refreshes the cache.
+pub fn complete_at_references(root: &Path, token: &str, limit: usize) -> Vec<AtCompletion> {
+    if !token.starts_with('@') {
+        return Vec::new();
+    }
+    let workspace_items = Arc::new(scan_workspace_entries(root));
+    let key = cache_key(root);
+    {
+        let mut cache = WORKSPACE_ENTRIES_CACHE
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        cache.insert(
+            key,
+            CachedWorkspaceEntries {
+                entries: Arc::clone(&workspace_items),
+                loaded_at: Some(Instant::now()),
+                refreshing: false,
+            },
+        );
+    }
+    filter_at_references(token, &workspace_items, limit)
+}
+
+/// Generate `@` autocomplete candidates immediately using the cached workspace file list without
+/// performing disk I/O on the caller's thread. If the cache is cold or stale, triggers a
+/// background refresh for subsequent completions.
+pub fn complete_at_references_nonblocking(
+    root: &Path,
+    token: &str,
+    limit: usize,
+) -> Vec<AtCompletion> {
+    if !token.starts_with('@') {
+        return Vec::new();
+    }
+    let workspace_items = cached_workspace_entries_nonblocking(root);
+    filter_at_references(token, &workspace_items, limit)
 }
 
 fn collect_workspace_entries(
@@ -791,7 +957,7 @@ fn format_human_size(bytes: u64) -> String {
 const SKILL_COMMANDS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 struct CachedSkillCommands {
-    entries: Vec<SkillCommandEntry>,
+    entries: Arc<Vec<SkillCommandEntry>>,
     loaded_at: Option<Instant>,
     refreshing: bool,
 }
@@ -799,8 +965,20 @@ struct CachedSkillCommands {
 static SKILL_COMMANDS_CACHE: LazyLock<Mutex<HashMap<PathBuf, CachedSkillCommands>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn cache_key(home: &Path) -> PathBuf {
-    home.canonical().unwrap_or_else(|_| home.to_path_buf())
+fn cache_key(path: &Path) -> PathBuf {
+    {
+        let guard = CANON_PATH_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cached) = guard.get(path) {
+            return cached.clone();
+        }
+    }
+    let resolved = path.canonical().unwrap_or_else(|_| path.to_path_buf());
+    let mut guard = CANON_PATH_CACHE.lock().unwrap_or_else(|p| p.into_inner());
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    guard.insert(path.to_path_buf(), resolved.clone());
+    resolved
 }
 
 fn scan_skill_commands(home: &Path) -> Vec<SkillCommandEntry> {
@@ -844,7 +1022,7 @@ fn spawn_skill_commands_refresh(key: PathBuf, home: PathBuf) {
     let _ = std::thread::Builder::new()
         .name("hsr-skill-scan".into())
         .spawn(move || {
-            let scanned = scan_skill_commands(&home);
+            let scanned = Arc::new(scan_skill_commands(&home));
             let mut cache = SKILL_COMMANDS_CACHE
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
@@ -884,7 +1062,7 @@ pub fn prewarm_skill_commands(home: Option<&Path>) {
             cache.insert(
                 key.clone(),
                 CachedSkillCommands {
-                    entries: Vec::new(),
+                    entries: Arc::new(Vec::new()),
                     loaded_at: None,
                     refreshing: true,
                 },
@@ -898,11 +1076,11 @@ pub fn prewarm_skill_commands(home: Option<&Path>) {
     }
 }
 
-/// Return cached installed skill commands immediately without performing disk I/O on the caller's
-/// thread. If the cache is cold or stale, triggers a background refresh for subsequent completions.
-pub fn cached_skill_commands_nonblocking(home: Option<&Path>) -> Vec<SkillCommandEntry> {
+/// Shared non-blocking handle to cached installed skill commands without cloning the list or
+/// performing disk I/O on the caller's thread.
+pub fn cached_skill_commands_arc(home: Option<&Path>) -> Arc<Vec<SkillCommandEntry>> {
     let Some(home) = home else {
-        return Vec::new();
+        return Arc::new(Vec::new());
     };
     let key = cache_key(home);
     let mut cache = SKILL_COMMANDS_CACHE
@@ -917,18 +1095,19 @@ pub fn cached_skill_commands_nonblocking(home: Option<&Path>) -> Vec<SkillComman
             if spawn {
                 slot.refreshing = true;
             }
-            (slot.entries.clone(), spawn)
+            (Arc::clone(&slot.entries), spawn)
         }
         None => {
+            let empty = Arc::new(Vec::new());
             cache.insert(
                 key.clone(),
                 CachedSkillCommands {
-                    entries: Vec::new(),
+                    entries: Arc::clone(&empty),
                     loaded_at: None,
                     refreshing: true,
                 },
             );
-            (Vec::new(), true)
+            (empty, true)
         }
     };
     drop(cache);
@@ -936,6 +1115,12 @@ pub fn cached_skill_commands_nonblocking(home: Option<&Path>) -> Vec<SkillComman
         spawn_skill_commands_refresh(key, home.to_path_buf());
     }
     entries
+}
+
+/// Return cached installed skill commands immediately without performing disk I/O on the caller's
+/// thread. If the cache is cold or stale, triggers a background refresh for subsequent completions.
+pub fn cached_skill_commands_nonblocking(home: Option<&Path>) -> Vec<SkillCommandEntry> {
+    (*cached_skill_commands_arc(home)).clone()
 }
 
 /// Discover installed skills under `<profile>/skills/` as `/<skill-name>` slash commands
@@ -952,7 +1137,7 @@ pub fn list_skill_commands(home: Option<&Path>) -> Vec<SkillCommandEntry> {
     cache.insert(
         key,
         CachedSkillCommands {
-            entries: entries.clone(),
+            entries: Arc::new(entries.clone()),
             loaded_at: Some(Instant::now()),
             refreshing: false,
         },
@@ -1133,5 +1318,39 @@ mod tests {
         assert_eq!(inv.name, "rust-check");
         assert!(inv.prompt.contains("audit crates"));
         assert!(inv.prompt.contains("Always run cargo clippy."));
+    }
+
+    #[test]
+    fn nonblocking_at_completion_uses_cached_workspace_entries_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/widget.rs"), "pub struct Widget;").unwrap();
+
+        // Warm the background workspace cache and wait briefly for the scan thread to finish.
+        prewarm_workspace_entries(root);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut found = false;
+        while Instant::now() < deadline {
+            let items = complete_at_references_nonblocking(root, "@wid", 8);
+            if items.iter().any(|c| c.replacement == "@file:src/widget.rs") {
+                found = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            found,
+            "expected prewarmed nonblocking @ completion to return workspace file"
+        );
+
+        // Editing the token (deleting chars in the middle/end) filters the cached entries in memory.
+        for token in ["@wi", "@w", "@file:src/wid", "@file:src/wi"] {
+            let items = complete_at_references_nonblocking(root, token, 8);
+            assert!(
+                items.iter().any(|c| c.replacement == "@file:src/widget.rs"),
+                "expected cached completion match for {token}"
+            );
+        }
     }
 }
