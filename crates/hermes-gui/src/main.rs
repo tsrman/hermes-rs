@@ -258,6 +258,7 @@ impl HermesAppView {
                     message,
                     is_error,
                 } => {
+                    hermes_runtime::context_refs::prewarm_skill_commands(Some(&profile));
                     if profile == self.state.active_profile {
                         self.setup.syncing_skills = false;
                         self.setup.installed_skills_count = count;
@@ -788,10 +789,97 @@ impl HermesAppView {
         cx.notify();
     }
 
+    pub(crate) fn pick_import_skills_zip(&mut self, cx: &mut Context<Self>) {
+        if self.setup.syncing_skills {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Select skills .zip archive".into()),
+        });
+        let profile = self.state.active_profile.clone();
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        let path = simplify(path);
+                        view.setup.syncing_skills = true;
+                        view.setup.notice = Some((
+                            false,
+                            format!("Importing skills from {}...", path.display()),
+                        ));
+                        view.client.import_skills_from_path(profile, path);
+                        cx.notify();
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    view.setup.notice = Some((true, format!("File picker unavailable ({err}).")));
+                    cx.notify();
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn pick_import_skills_dir(&mut self, cx: &mut Context<Self>) {
+        if self.setup.syncing_skills {
+            return;
+        }
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select skills folder (or a single skill directory)".into()),
+        });
+        let profile = self.state.active_profile.clone();
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update(cx, |view, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    if let Some(path) = paths.into_iter().next() {
+                        let path = simplify(path);
+                        view.setup.syncing_skills = true;
+                        view.setup.notice = Some((
+                            false,
+                            format!("Importing skills from {}...", path.display()),
+                        ));
+                        view.client.import_skills_from_path(profile, path);
+                        cx.notify();
+                    }
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(err)) => {
+                    view.setup.notice = Some((true, format!("Folder picker unavailable ({err}).")));
+                    cx.notify();
+                }
+                Err(_) => {}
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn save_setup(&mut self, cx: &mut Context<Self>) {
         match self.setup.save(&self.state.active_profile) {
             Ok(msg) => {
                 self.state.status_message = msg;
+                if self.setup.installed_skills_count == 0
+                    && self.setup.bundled_skills_label.is_some()
+                    && !self.setup.syncing_skills
+                    && !hermes_runtime::skills_sync::is_opted_out(&self.state.active_profile)
+                {
+                    self.setup.syncing_skills = true;
+                    self.setup.notice = Some((
+                        false,
+                        "Profile saved. Installing bundled offline skills...".into(),
+                    ));
+                    self.client
+                        .sync_bundled_skills(self.state.active_profile.clone());
+                }
                 self.client
                     .connect_and_sync(self.state.active_profile.clone());
             }
@@ -987,7 +1075,7 @@ impl HermesAppView {
                         })
                         .collect();
                     let body = if matched.is_empty() {
-                        "No installed skills found. Open ⚙ Setup to download bundled skills.".into()
+                        "No installed skills found. Open ⚙ Setup to install bundled skills or import a local .zip / folder.".into()
                     } else {
                         let mut lines = vec![format!(
                             "Installed skills ({}) — invoke with /<name> [prompt]:",

@@ -6,7 +6,8 @@ This crate is a member of the root Cargo workspace (sharing the root `Cargo.lock
 
 ## Architecture
 
-- `hsr-gui` is a standalone binary that embeds `hermes-cli` (`owner`, plus `__embedded-python` on Windows and Unix `--features embedded-python` builds; default Linux/macOS builds use system `python3`) and connects to the shared local session owner (`hermes-runtime::local_owner`) without requiring a separate `hsr` binary.
+- `hsr-gui` is a standalone binary that embeds `hermes-cli` (`owner`, `skills`, plus `__embedded-python` on Windows and Unix `--features embedded-python` builds; default Linux/macOS builds use system `python3`) and connects to the shared local session owner (`hermes-runtime::local_owner`) without requiring a separate `hsr` binary.
+- **Offline Windows installation:** Windows release archives (`hsr-gui-<ver>-x86_64-pc-windows-msvc.zip`) ship with `bundled-skills.zip`, `install-gui.cmd` / `install-gui.ps1`, and `uninstall-gui.ps1`. `hsr-gui` auto-detects `bundled-skills.zip`, `skills/`, `custom-skills/`, and `custom-skills.zip` next to the executable (or via `HERMES_SKILLS_BUNDLE` / `HERMES_CUSTOM_SKILLS`), and Setup provides offline `Install Offline Skills`, `Import .zip`, and `Import Folder` actions. See [docs/deployment.md](../../docs/deployment.md) for corporate overlay and repackaging instructions.
 - **Unix (Linux/macOS):** Unix domain socket `<profile>/rust-owner/owner.sock` with profile-scoped `owner.lock`.
 - **Windows:** Authenticated loopback TCP (`127.0.0.1:<port>` stored in `<profile>/rust-owner/owner.addr` with a 256-bit per-owner token).
 - Protocol v2 supports profile discovery, session list/search/delete, transcript loading, streaming turn execution with sequenced event replay (`SubscribeTurn { after_seq }`), cancellation, and interactive tool approval survival across UI reconnects.

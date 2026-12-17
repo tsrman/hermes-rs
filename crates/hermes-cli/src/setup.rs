@@ -76,12 +76,22 @@ pub struct SetupArgs {
 pub enum SkillsCommand {
     /// Download or copy bundled skills into `<profile>/skills/` without overwriting local edits.
     Sync {
-        /// Custom ZIP archive URL (defaults to official NousResearch/hermes-agent main archive).
+        /// Custom ZIP archive URL (or local path / file:// URL; defaults to bundled offline archive
+        /// if present, else official NousResearch/hermes-agent main archive).
         #[arg(long)]
         url: Option<String>,
         /// Copy skills from a local directory instead of downloading.
         #[arg(long)]
         from_dir: Option<PathBuf>,
+        /// Extract skills from a local `.zip` archive instead of downloading.
+        #[arg(long)]
+        from_zip: Option<PathBuf>,
+        /// Corporate/custom skills directory or `.zip` archive layered on top of official skills.
+        #[arg(long)]
+        custom_from: Option<PathBuf>,
+        /// Refuse any network access; fail if no local bundle or source is available.
+        #[arg(long)]
+        offline: bool,
         /// Reinstall deleted bundled skills and overwrite existing bundled skills.
         #[arg(long)]
         force: bool,
@@ -535,8 +545,7 @@ pub async fn run_setup(home: &Path, args: SetupArgs) -> Result<u8, String> {
                 home,
                 SkillsSyncOptions {
                     url: args.skills_url.clone(),
-                    from_dir: None,
-                    force: false,
+                    ..SkillsSyncOptions::default()
                 },
             )
             .await
@@ -564,9 +573,8 @@ pub async fn run_setup(home: &Path, args: SetupArgs) -> Result<u8, String> {
                 match skills_sync::sync_skills(
                     home,
                     SkillsSyncOptions {
-                        url: None,
                         from_dir: Some(src_dir),
-                        force: false,
+                        ..SkillsSyncOptions::default()
                     },
                 )
                 .await
@@ -679,6 +687,9 @@ pub async fn run_skills(home: &Path, command: Option<SkillsCommand>) -> Result<u
         SkillsCommand::Sync {
             url,
             from_dir,
+            from_zip,
+            custom_from,
+            offline,
             force,
         } => {
             let _ = ensure_profile_scaffold(home)?;
@@ -687,6 +698,10 @@ pub async fn run_skills(home: &Path, command: Option<SkillsCommand>) -> Result<u
                 SkillsSyncOptions {
                     url,
                     from_dir,
+                    from_zip,
+                    custom_from,
+                    offline,
+                    prefer_remote: false,
                     force,
                 },
             )
@@ -724,8 +739,7 @@ pub async fn run_skills(home: &Path, command: Option<SkillsCommand>) -> Result<u
                     home,
                     SkillsSyncOptions {
                         url,
-                        from_dir: None,
-                        force: false,
+                        ..SkillsSyncOptions::default()
                     },
                 )
                 .await?;
