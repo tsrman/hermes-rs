@@ -1562,3 +1562,238 @@ fn stale_approval_modal_auto_dismisses_when_receiver_drops_on_timeout() {
         } if text.contains("Approval prompt timed out")
     )));
 }
+
+#[tokio::test]
+async fn finish_turn_and_ctrl_c_finalize_running_tools_so_feed_cache_stays_warm() {
+    let mut state = sample_state();
+    state.feed_entries.clear();
+    state.feed_entries.push(FeedEntry::User("Run build".into()));
+    state.feed_entries.push(FeedEntry::Tool {
+        name: "terminal".into(),
+        detail: Some("cargo build".into()),
+        status: ToolStatus::Running,
+        summary: None,
+        elapsed_ms: None,
+    });
+    state.feed_entries.push(FeedEntry::Assistant(
+        "```rust\nfn main() { println!(\"hi\"); }\n```".into(),
+    ));
+
+    let mut app = TuiApp::new();
+    app.turn_started = Some(Instant::now());
+    app.active_tools.insert("terminal".into(), Instant::now());
+
+    // Finishing the turn must transition leftover Running tools to Failed so subsequent typing
+    // never re-parses Markdown after that tool card.
+    finish_turn(&mut app, &mut state, Err("network timeout".into()));
+    assert!(state.feed_entries.iter().all(|e| !matches!(
+        e,
+        FeedEntry::Tool {
+            status: ToolStatus::Running,
+            ..
+        }
+    )));
+
+    let mut terminal = Terminal::new(TestBackend::new(96, 26)).unwrap();
+    terminal.draw(|f| render_frame(f, &app, &state)).unwrap();
+    let renders_after_warm = app.feed_cache.borrow().entry_renders;
+
+    // Deleting characters in the middle of text must reuse 100% of cached feed entries.
+    app.input = "Удаляем символы прямо в середине длинного предложения".into();
+    app.cursor = "Удаляем символы прямо ".len();
+    for _ in 0..8 {
+        app.backspace();
+        terminal.draw(|f| render_frame(f, &app, &state)).unwrap();
+    }
+    assert_eq!(app.feed_cache.borrow().entry_renders, renders_after_warm);
+
+    // Ctrl+C cancellation during a running tool must also finalize Running tool cards.
+    state.feed_entries.push(FeedEntry::Tool {
+        name: "terminal".into(),
+        detail: Some("sleep 60".into()),
+        status: ToolStatus::Running,
+        summary: None,
+        elapsed_ms: None,
+    });
+    app.turn_started = Some(Instant::now());
+    app.active_tools.insert("terminal".into(), Instant::now());
+    let mut handle = Some(tokio::spawn(async {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+    }));
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let mut turn_rx = Some(rx);
+    handle_key_event(
+        &mut app,
+        &mut state,
+        None,
+        KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        &mut handle,
+        &mut turn_rx,
+    )
+    .await;
+    assert!(state.feed_entries.iter().all(|e| !matches!(
+        e,
+        FeedEntry::Tool {
+            status: ToolStatus::Running,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn should_ignore_key_event_skips_release_modifiers_and_boundary_deletes() {
+    let mut app = TuiApp::new();
+    app.input = "привет мир".into();
+    app.cursor = 0;
+
+    let mut release = KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE);
+    release.kind = KeyEventKind::Release;
+    assert!(should_ignore_key_event(&app, release));
+    assert!(should_ignore_key_event(
+        &app,
+        KeyEvent::new(
+            KeyCode::Modifier(crossterm::event::ModifierKeyCode::LeftShift),
+            KeyModifiers::SHIFT,
+        )
+    ));
+    // Boundary Backspace at cursor 0 is a no-op; Delete at 0 is NOT ignored.
+    assert!(should_ignore_key_event(
+        &app,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+    ));
+    assert!(!should_ignore_key_event(
+        &app,
+        KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)
+    ));
+
+    // At end of input, Delete is a no-op; Backspace is NOT ignored.
+    app.cursor = app.input.len();
+    assert!(should_ignore_key_event(
+        &app,
+        KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)
+    ));
+    assert!(!should_ignore_key_event(
+        &app,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+    ));
+
+    // In the middle of text, neither Backspace nor Delete is ignored.
+    app.cursor = "привет".len();
+    assert!(!should_ignore_key_event(
+        &app,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+    ));
+    assert!(!should_ignore_key_event(
+        &app,
+        KeyEvent::new(KeyCode::Delete, KeyModifiers::NONE)
+    ));
+
+    // With an active selection at cursor 0, Backspace must NOT be ignored.
+    app.input_anchor = Some(app.input.len());
+    app.cursor = 0;
+    assert!(!should_ignore_key_event(
+        &app,
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE)
+    ));
+}
+
+#[test]
+fn zero_copy_wrap_composer_lines_handles_cyrillic_mid_text_edits_and_selection() {
+    let text = "Привет, мир!\nВторая длинная строка";
+    let sel_start = "Привет, ".len();
+    let sel_end = "Привет, мир".len();
+    let layout = wrap_composer_lines(text, sel_start, Some(sel_start..sel_end), 10);
+    assert_eq!(layout.cursor_row, 0);
+    assert_eq!(layout.cursor_col, 8);
+    // Line 0 wraps at 10 chars: "Привет, ми" (8 raw + 2 selected), line 1: "р!" (1 selected + 1 raw).
+    assert_eq!(layout.lines.len(), 5);
+    let rendered: Vec<String> = layout
+        .lines
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+    assert_eq!(
+        rendered,
+        vec!["Привет, ми", "р!", "Вторая дли", "нная строк", "а"]
+    );
+    // Verify selection spans on wrapped boundary.
+    assert_eq!(layout.lines[0].spans.len(), 2);
+    assert_eq!(layout.lines[0].spans[0].content.as_ref(), "Привет, ");
+    assert_eq!(layout.lines[0].spans[1].content.as_ref(), "ми");
+    assert_eq!(layout.lines[1].spans.len(), 2);
+    assert_eq!(layout.lines[1].spans[0].content.as_ref(), "р");
+    assert_eq!(layout.lines[1].spans[1].content.as_ref(), "!");
+}
+
+#[test]
+fn synced_frame_writer_flushes_mid_text_delete_diff_in_one_atomic_write() {
+    #[derive(Default)]
+    struct SinkState {
+        writes: usize,
+        flushes: usize,
+        bytes: Vec<u8>,
+    }
+    #[derive(Clone)]
+    struct CountingSink(Arc<std::sync::Mutex<SinkState>>);
+    impl io::Write for CountingSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let mut g = self.0.lock().unwrap();
+            g.writes += 1;
+            g.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.0.lock().unwrap().flushes += 1;
+            Ok(())
+        }
+    }
+
+    let state = sample_state();
+    let mut app = TuiApp::new();
+    app.input = "Первая длинная строка на русском языке для проверки сдвига текста при удалении символов прямо в середине композитора и переноса строк.".into();
+    app.cursor = "Первая длинная строка ".len();
+
+    let sink_state = Arc::new(std::sync::Mutex::new(SinkState::default()));
+    let defer_flush = Arc::new(AtomicBool::new(false));
+    let backend = CrosstermBackend::new(SyncedFrameWriter::new(
+        CountingSink(Arc::clone(&sink_state)),
+        Arc::clone(&defer_flush),
+    ));
+    let mut terminal = Terminal::with_options(
+        backend,
+        ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, 60, 20)),
+        },
+    )
+    .unwrap();
+    draw_synced(&mut terminal, &defer_flush, &app, &state).unwrap();
+
+    // Verify initial draw produced synchronized output in a single write_all.
+    let (writes_before, bytes_before) = {
+        let g = sink_state.lock().unwrap();
+        assert_eq!(g.writes, 1);
+        assert_eq!(g.flushes, 1);
+        assert!(g.bytes.starts_with(b"\x1b[?2026h"));
+        assert!(g.bytes.ends_with(b"\x1b[?2026l"));
+        (g.writes, g.bytes.len())
+    };
+
+    // Perform a mid-text Backspace that shifts dozens of cells across wrapped lines.
+    app.backspace();
+    draw_synced(&mut terminal, &defer_flush, &app, &state).unwrap();
+
+    let g = sink_state.lock().unwrap();
+    assert_eq!(
+        g.writes - writes_before,
+        1,
+        "mid-text delete frame should flush in exactly one atomic write"
+    );
+    let frame_bytes = &g.bytes[bytes_before..];
+    assert!(frame_bytes.starts_with(b"\x1b[?2026h"));
+    assert!(frame_bytes.ends_with(b"\x1b[?2026l"));
+}

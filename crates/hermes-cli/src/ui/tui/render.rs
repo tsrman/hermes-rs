@@ -214,45 +214,55 @@ impl FeedRenderCache {
 
 // ── Pure Ratatui Frame Renderer (directly unit-testable with TestBackend) ───────────
 
-pub(super) struct ComposerLayout {
-    pub(super) lines: Vec<Line<'static>>,
+pub(super) struct ComposerLayout<'a> {
+    pub(super) lines: Vec<Line<'a>>,
     pub(super) cursor_row: usize,
     pub(super) cursor_col: usize,
 }
 
 /// Deterministically wrap composer input on explicit newlines and `inner_width` columns so
 /// box height, rendered rows, vertical scrolling, selection highlights, and visible cursor
-/// coordinates always agree.
-pub(super) fn wrap_composer_lines(
-    input: &str,
+/// coordinates always agree. Borrows directly from `input` with zero per-row `String` clones.
+pub(super) fn wrap_composer_lines<'a>(
+    input: &'a str,
     cursor: usize,
     selection: Option<std::ops::Range<usize>>,
     inner_width: usize,
-) -> ComposerLayout {
+) -> ComposerLayout<'a> {
     let width = inner_width.max(1);
     let clamped_cursor = cursor.min(input.len());
     let sel_style = Style::default().bg(Color::Blue).fg(Color::White);
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut row_spans: Vec<Span<'static>> = Vec::new();
-    let mut cur_buf = String::new();
+    let mut lines: Vec<Line<'a>> = Vec::new();
+    let mut row_spans: Vec<Span<'a>> = Vec::new();
+    let mut seg_start: Option<usize> = None;
     let mut cur_selected = false;
     let mut col: usize = 0;
     let mut cursor_row: usize = 0;
     let mut cursor_col: usize = 0;
     let mut cursor_found = false;
 
-    let flush_row = |lines: &mut Vec<Line<'static>>,
-                     row_spans: &mut Vec<Span<'static>>,
-                     cur_buf: &mut String,
+    let flush_seg = |row_spans: &mut Vec<Span<'a>>,
+                     seg_start: &mut Option<usize>,
+                     seg_end: usize,
                      cur_selected: bool| {
-        if !cur_buf.is_empty() {
-            let text = std::mem::take(cur_buf);
-            row_spans.push(if cur_selected {
-                Span::styled(text, sel_style)
-            } else {
-                Span::raw(text)
-            });
+        if let Some(start) = seg_start.take() {
+            if start < seg_end {
+                let text = &input[start..seg_end];
+                row_spans.push(if cur_selected {
+                    Span::styled(text, sel_style)
+                } else {
+                    Span::raw(text)
+                });
+            }
         }
+    };
+
+    let flush_row = |lines: &mut Vec<Line<'a>>,
+                     row_spans: &mut Vec<Span<'a>>,
+                     seg_start: &mut Option<usize>,
+                     seg_end: usize,
+                     cur_selected: bool| {
+        flush_seg(row_spans, seg_start, seg_end, cur_selected);
         lines.push(Line::from(std::mem::take(row_spans)));
     };
 
@@ -263,12 +273,24 @@ pub(super) fn wrap_composer_lines(
             cursor_found = true;
         }
         if ch == '\n' {
-            flush_row(&mut lines, &mut row_spans, &mut cur_buf, cur_selected);
+            flush_row(
+                &mut lines,
+                &mut row_spans,
+                &mut seg_start,
+                byte_idx,
+                cur_selected,
+            );
             col = 0;
             continue;
         }
         if col >= width {
-            flush_row(&mut lines, &mut row_spans, &mut cur_buf, cur_selected);
+            flush_row(
+                &mut lines,
+                &mut row_spans,
+                &mut seg_start,
+                byte_idx,
+                cur_selected,
+            );
             col = 0;
             if byte_idx == clamped_cursor {
                 cursor_row = lines.len();
@@ -278,28 +300,37 @@ pub(super) fn wrap_composer_lines(
         let is_sel = selection
             .as_ref()
             .is_some_and(|r| byte_idx >= r.start && byte_idx < r.end);
-        if is_sel != cur_selected && !cur_buf.is_empty() {
-            let text = std::mem::take(&mut cur_buf);
-            row_spans.push(if cur_selected {
-                Span::styled(text, sel_style)
-            } else {
-                Span::raw(text)
-            });
+        if is_sel != cur_selected && seg_start.is_some() {
+            flush_seg(&mut row_spans, &mut seg_start, byte_idx, cur_selected);
+        }
+        if seg_start.is_none() {
+            seg_start = Some(byte_idx);
         }
         cur_selected = is_sel;
-        cur_buf.push(ch);
         col += 1;
     }
 
     if !cursor_found {
         if col >= width {
-            flush_row(&mut lines, &mut row_spans, &mut cur_buf, cur_selected);
+            flush_row(
+                &mut lines,
+                &mut row_spans,
+                &mut seg_start,
+                input.len(),
+                cur_selected,
+            );
             col = 0;
         }
         cursor_row = lines.len();
         cursor_col = col;
     }
-    flush_row(&mut lines, &mut row_spans, &mut cur_buf, cur_selected);
+    flush_row(
+        &mut lines,
+        &mut row_spans,
+        &mut seg_start,
+        input.len(),
+        cur_selected,
+    );
 
     ComposerLayout {
         lines,
@@ -641,19 +672,25 @@ pub(super) fn render_feed(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, state
 
     // All completed entries before the first live Running tool card are incrementally cached per
     // entry so typing in the composer (and streaming ticks) never re-parses or re-wraps past turns.
-    let stable_prefix_len = state
-        .feed_entries
-        .iter()
-        .position(|e| {
-            matches!(
-                e,
-                FeedEntry::Tool {
-                    status: ToolStatus::Running,
-                    ..
-                }
-            )
-        })
-        .unwrap_or(state.feed_entries.len());
+    // When idle with no active tools, the entire feed stays cached even if a stale Running card
+    // somehow remained in history.
+    let stable_prefix_len = if app.is_busy() || !app.active_tools.is_empty() {
+        state
+            .feed_entries
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    FeedEntry::Tool {
+                        status: ToolStatus::Running,
+                        ..
+                    }
+                )
+            })
+            .unwrap_or(state.feed_entries.len())
+    } else {
+        state.feed_entries.len()
+    };
 
     let (static_lines, mut prev_ended_non_empty) = app.feed_cache.borrow_mut().sync_static(
         &state.feed_entries[..stable_prefix_len],
@@ -785,8 +822,18 @@ pub(super) fn render_feed(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, state
     };
 
     let visible_end = (scroll_y + inner_height).min(total_visual_lines);
-    let visible_lines: Vec<Line<'static>> = (scroll_y..visible_end)
-        .filter_map(|idx| wrapped.get(idx).map(|row| row.line.clone()))
+    let visible_lines: Vec<Line<'_>> = (scroll_y..visible_end)
+        .filter_map(|idx| {
+            wrapped.get(idx).map(|row| {
+                let spans: Vec<Span<'_>> = row
+                    .line
+                    .spans
+                    .iter()
+                    .map(|s| Span::styled(s.content.as_ref(), s.style))
+                    .collect();
+                Line::from(spans)
+            })
+        })
         .collect();
 
     let feed = Paragraph::new(visible_lines).block(
@@ -934,11 +981,11 @@ pub(super) fn wrap_styled_lines(lines: &[Line<'static>], width: usize) -> Vec<Wr
     out
 }
 
-pub(super) fn render_composer(
+pub(super) fn render_composer<'a>(
     frame: &mut Frame<'_>,
     area: Rect,
     app: &TuiApp,
-    layout: ComposerLayout,
+    layout: ComposerLayout<'a>,
 ) {
     let title = if let Some(started) = app.turn_started {
         let glyph = SPINNER_FRAMES[app.spinner_tick % SPINNER_FRAMES.len()];
@@ -974,7 +1021,13 @@ pub(super) fn render_composer(
             Style::default().fg(Color::DarkGray),
         )))
     } else {
-        Paragraph::new(layout.lines).scroll((scroll_y as u16, 0))
+        let visible_lines: Vec<Line<'a>> = layout
+            .lines
+            .into_iter()
+            .skip(scroll_y)
+            .take(visible_rows)
+            .collect();
+        Paragraph::new(visible_lines)
     }
     .block(
         Block::default()
