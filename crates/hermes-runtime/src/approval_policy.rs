@@ -372,6 +372,301 @@ fn is_plain(command: &str) -> bool {
     }) && !command.contains("--output")
 }
 
+/// Non-overridable hardline guard for Windows/PowerShell/CMD/Unix deletion commands targeting the
+/// user's home directory (`%USERPROFILE%`, `$env:USERPROFILE`, `~`, `$HOME`, or literal expanded
+/// home path), top-level Windows system directories (`C:\Users`, `C:\Windows`, `C:\Program Files`),
+/// or wildcard/current-directory deletions while `workdir` is itself a broad unsafe directory.
+/// Refuses even when approvals are off or `--yolo` is active.
+fn check_home_or_system_delete_guard(
+    command: &str,
+    env: &HomeEnv,
+    workdir: Option<&Path>,
+) -> Option<&'static str> {
+    let broad_workdir = workdir.is_some_and(crate::paths::is_broad_unsafe_workspace);
+    let mut home_literals: Vec<String> = Vec::new();
+    for raw in [&env.user_home, &env.home_var, &env.userprofile] {
+        let norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
+        let trimmed = norm.trim_end_matches('/');
+        if trimmed.len() >= 3 {
+            home_literals.push(trimmed.to_owned());
+        }
+    }
+
+    let mut queue: Vec<String> = split_command_segments(command);
+    let mut idx = 0;
+    while idx < queue.len() && idx < 64 {
+        let segment = queue[idx].clone();
+        idx += 1;
+        let tokens = tokenize_segment(&segment);
+        if tokens.is_empty() {
+            continue;
+        }
+        // Peel common wrappers (`cmd /c`, `powershell -Command`, `pwsh -c`, `sudo`, `env`, etc.).
+        let (cmd_tokens, unpacked_payload) = peel_delete_wrappers(&tokens);
+        if let Some(payload) = unpacked_payload {
+            for sub in split_command_segments(&payload) {
+                if queue.len() < 64 {
+                    queue.push(sub);
+                }
+            }
+            continue;
+        }
+        let Some(verb) = cmd_tokens.first() else {
+            continue;
+        };
+        let verb_stem = command_stem(verb);
+        let is_delete_verb = matches!(
+            verb_stem.as_str(),
+            "del" | "erase" | "rd" | "rmdir" | "remove-item" | "ri" | "rm"
+        );
+        if !is_delete_verb {
+            continue;
+        }
+
+        let operands = &cmd_tokens[1..];
+        // Also catch unquoted Windows system paths with spaces like `del /s /q C:\Program Files\*`.
+        let joined_operands = operands
+            .iter()
+            .map(|t| t.trim_matches(['"', '\'', '`', ',', ';']))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .replace('\\', "/")
+            .to_ascii_lowercase();
+        for sys_dir in ["program files", "program files (x86)"] {
+            for drive in b'a'..=b'z' {
+                let needle = format!("{}:/{sys_dir}", drive as char);
+                if let Some(pos) = joined_operands.find(&needle) {
+                    let after = &joined_operands[pos + needle.len()..];
+                    if after.is_empty()
+                        || after.starts_with(" ")
+                        || after == "/"
+                        || after == "/*"
+                        || after == "/*.*"
+                        || after.starts_with("/ ")
+                        || after.starts_with("/* ")
+                    {
+                        return Some("destructive delete of Windows system/root directory");
+                    }
+                }
+            }
+        }
+        let mut saw_wildcard_or_dot = false;
+        for tok in operands {
+            let unquoted = tok.trim_matches(['"', '\'', '`', ',', ';']);
+            if unquoted.is_empty() {
+                continue;
+            }
+            let lower = unquoted.replace('\\', "/").to_ascii_lowercase();
+            // Skip flags/switches (`-rf`, `/s`, `-Recurse`, etc.), except `-Path:...` / `-LiteralPath:...`
+            let candidate = if let Some(val) = lower
+                .strip_prefix("-path:")
+                .or_else(|| lower.strip_prefix("-literalpath:"))
+            {
+                val.trim_matches(['"', '\''])
+            } else if lower.starts_with('-')
+                || (lower.starts_with('/') && lower.len() <= 3 && !lower.contains('*'))
+            {
+                continue;
+            } else {
+                lower.as_str()
+            };
+
+            let trimmed = candidate.trim_end_matches('/');
+            let base = trimmed
+                .strip_suffix("/*.*")
+                .or_else(|| trimmed.strip_suffix("/*"))
+                .unwrap_or(trimmed);
+
+            if matches!(
+                base,
+                "%userprofile%"
+                    | "$env:userprofile"
+                    | "${env:userprofile}"
+                    | "%homedrive%%homepath%"
+                    | "~"
+                    | "$home"
+                    | "${home}"
+            ) {
+                return Some("destructive delete of home directory");
+            }
+
+            if home_literals.iter().any(|h| base == h.as_str()) {
+                return Some("destructive delete of home directory");
+            }
+
+            // Windows drive root (`c:`, `c:/`, `c:/*`) or top-level Windows system roots
+            if (base.len() == 2
+                && base.as_bytes()[0].is_ascii_alphabetic()
+                && base.as_bytes()[1] == b':')
+                || (base.len() >= 3
+                    && base.as_bytes()[0].is_ascii_alphabetic()
+                    && base.as_bytes()[1] == b':'
+                    && base.as_bytes()[2] == b'/'
+                    && matches!(
+                        &base[3..],
+                        "" | "users"
+                            | "windows"
+                            | "windows/system32"
+                            | "program files"
+                            | "program files (x86)"
+                            | "programdata"
+                    ))
+            {
+                return Some("destructive delete of Windows system/root directory");
+            }
+
+            if matches!(
+                candidate,
+                "." | "./" | "./*" | "./*.*" | "*" | "*.*" | ".." | "../*"
+            ) {
+                saw_wildcard_or_dot = true;
+            }
+        }
+
+        if broad_workdir && saw_wildcard_or_dot {
+            return Some("destructive wildcard delete in home/root working directory");
+        }
+    }
+    None
+}
+
+fn split_command_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                cur.push(c);
+            }
+            None => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    cur.push(c);
+                }
+                ';' | '|' | '&' | '\n' | '\r' => {
+                    if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
+                        chars.next();
+                    }
+                    if !cur.trim().is_empty() {
+                        segments.push(std::mem::take(&mut cur));
+                    } else {
+                        cur.clear();
+                    }
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    if !cur.trim().is_empty() {
+        segments.push(cur);
+    }
+    segments
+}
+
+fn tokenize_segment(segment: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for c in segment.chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                } else {
+                    cur.push(c);
+                }
+            }
+            None => match c {
+                '\'' | '"' => quote = Some(c),
+                c if c.is_whitespace() => {
+                    if !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                    }
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn command_stem(word: &str) -> String {
+    let clean = word.trim().replace('^', "");
+    let base = clean.rsplit(['\\', '/']).next().unwrap_or(&clean);
+    let lower = base.to_ascii_lowercase();
+    for suffix in [".exe", ".com", ".bat", ".cmd"] {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            if !stripped.is_empty() {
+                return stripped.to_owned();
+            }
+        }
+    }
+    lower
+}
+
+fn peel_delete_wrappers(tokens: &[String]) -> (Vec<String>, Option<String>) {
+    let mut slice = tokens;
+    for _ in 0..4 {
+        let Some(first) = slice.first() else {
+            break;
+        };
+        let stem = command_stem(first);
+        if matches!(stem.as_str(), "sudo" | "env" | "command" | "call" | "start") {
+            let mut i = 1;
+            while i < slice.len()
+                && (slice[i].starts_with('-')
+                    || slice[i].starts_with('/')
+                    || slice[i].contains('='))
+            {
+                i += 1;
+            }
+            slice = &slice[i..];
+            continue;
+        }
+        if matches!(stem.as_str(), "cmd" | "powershell" | "pwsh" | "sh" | "bash") {
+            let mut i = 1;
+            while i < slice.len() {
+                let low = slice[i].to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "/c" | "/k" | "-c" | "-lc" | "-command" | "-encodedcommand"
+                ) {
+                    i += 1;
+                    break;
+                }
+                if low.starts_with('-') || low.starts_with('/') {
+                    i += 1;
+                    continue;
+                }
+                break;
+            }
+            if i < slice.len() {
+                let rest = &slice[i..];
+                if rest.len() == 1
+                    && (rest[0].contains(' ')
+                        || rest[0].contains(';')
+                        || rest[0].contains('&')
+                        || rest[0].contains('|'))
+                {
+                    return (Vec::new(), Some(rest[0].clone()));
+                }
+                slice = rest;
+                continue;
+            }
+        }
+        break;
+    }
+    (slice.to_vec(), None)
+}
+
 /// Add `keys` to the profile's `command_allowlist`, keeping what is already on disk.
 fn persist_allowlist(dir: &Path, keys: &[String]) -> Result<(), String> {
     let on_disk = std::fs::read_to_string(dir.join("config.yaml"))
@@ -572,7 +867,7 @@ impl ApprovalPolicy {
         self.findings(request.content.trim(), env)
     }
 
-    fn decide_command(&self, command: &str, grants: &Grants) -> Verdict {
+    fn decide_command(&self, command: &str, grants: &Grants, workdir: Option<&Path>) -> Verdict {
         if self
             .settings
             .deny
@@ -583,7 +878,10 @@ impl ApprovalPolicy {
         }
         let env = HomeEnv::from_process();
         let hardline = self.hardline(command, &env);
-        if hardline.blocked || check_sudo_stdin_guard(command, &env).is_some() {
+        if hardline.blocked
+            || check_sudo_stdin_guard(command, &env).is_some()
+            || check_home_or_system_delete_guard(command, &env, workdir).is_some()
+        {
             return Verdict::Deny;
         }
         // Upstream #163453: unattended turns (cron, single-query headless) cannot merge PRs,
@@ -896,10 +1194,15 @@ impl ApprovalPolicy {
         out
     }
 
-    fn decide_argv_with_grants(&self, argv: &[String], grants: &Grants) -> Verdict {
+    fn decide_argv_with_grants(
+        &self,
+        argv: &[String],
+        grants: &Grants,
+        workdir: Option<&Path>,
+    ) -> Verdict {
         let mut verdict = Verdict::Allow;
         for candidate in Self::argv_policy_candidates(argv) {
-            match self.decide_command(candidate.trim(), grants) {
+            match self.decide_command(candidate.trim(), grants, workdir) {
                 Verdict::Deny => return Verdict::Deny,
                 Verdict::Ask => verdict = Verdict::Ask,
                 Verdict::Allow => {}
@@ -915,7 +1218,7 @@ impl ApprovalPolicy {
             .grants
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        self.decide_argv_with_grants(argv, &grants)
+        self.decide_argv_with_grants(argv, &grants, None)
     }
 
     pub fn decide(&self, request: &ApprovalRequest) -> Verdict {
@@ -940,10 +1243,14 @@ impl ApprovalPolicy {
                     Verdict::Ask
                 }
             }
-            ApprovalAction::RunCommand => match request.argv.as_deref() {
-                Some(argv) => self.decide_argv_with_grants(argv, &grants),
-                None => self.decide_command(request.content.trim(), &grants),
-            },
+            ApprovalAction::RunCommand => {
+                let workdir =
+                    (!request.target.trim().is_empty()).then(|| Path::new(request.target.as_str()));
+                match request.argv.as_deref() {
+                    Some(argv) => self.decide_argv_with_grants(argv, &grants, workdir),
+                    None => self.decide_command(request.content.trim(), &grants, workdir),
+                }
+            }
             ApprovalAction::CreateFile | ApprovalAction::ReplaceFile => {
                 if self.approves_all()
                     || self
@@ -1160,6 +1467,54 @@ mod tests {
         assert_eq!(run("rm -rf build"), Verdict::Allow);
         let manual = ApprovalPolicy::new(ApprovalSettings::default());
         assert_eq!(manual.decide(&command("shutdown -h now")), Verdict::Deny);
+    }
+
+    #[test]
+    fn windows_and_broad_workspace_home_deletion_hardline_blocks_even_in_yolo() {
+        let yolo = ApprovalPolicy::new(ApprovalSettings {
+            approve_all: true,
+            ..ApprovalSettings::default()
+        });
+        for blocked in [
+            r"del /s /q %USERPROFILE%\*",
+            r"rd /s /q %USERPROFILE%",
+            r#"cmd /c "echo hi & del /s /q %USERPROFILE%""#,
+            r#"powershell -Command "Remove-Item -Recurse -Force $env:USERPROFILE""#,
+            r#"powershell -Command "ls; Remove-Item -Recurse -Force ~""#,
+            r"rd /s /q C:\Windows",
+            r"Remove-Item -Recurse -Force C:\Users",
+            r#"del /s /q "C:\Program Files\*""#,
+            r"del /s /q C:\Program Files\*",
+        ] {
+            assert_eq!(
+                yolo.decide(&command(blocked)),
+                Verdict::Deny,
+                "hardline must refuse even in YOLO: {blocked}"
+            );
+        }
+
+        // Wildcard deletion in a broad/unsafe workdir (such as root or home) must be denied even in YOLO.
+        for broad_dir in ["/", r"C:\"] {
+            let req = ApprovalRequest {
+                target: broad_dir.into(),
+                content: "del /s /q *".into(),
+                action: ApprovalAction::RunCommand,
+                timeout_secs: 60,
+                argv: None,
+            };
+            assert_eq!(
+                yolo.decide(&req),
+                Verdict::Deny,
+                "wildcard delete in broad workdir {broad_dir} must be denied"
+            );
+        }
+
+        // Benign commit messages and normal workspace deletions must not false-positive.
+        assert_eq!(
+            yolo.decide(&command(r#"git commit -m "block del /s /q %USERPROFILE%""#)),
+            Verdict::Allow
+        );
+        assert_eq!(yolo.decide(&command("rm -rf build")), Verdict::Allow);
     }
 
     #[test]
