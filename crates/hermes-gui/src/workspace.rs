@@ -4,7 +4,9 @@
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use hermes_runtime::paths::{simplify, PathExt};
+use hermes_runtime::paths::{
+    default_safe_workspace_dir, is_broad_unsafe_workspace, simplify, PathExt,
+};
 use hermes_runtime::redact::is_secret_file_arg;
 use serde::{Deserialize, Serialize};
 
@@ -22,6 +24,19 @@ pub struct WorkspacePrefs {
 
 fn clean_saved_path(raw: String) -> String {
     simplify(PathBuf::from(raw)).display().to_string()
+}
+
+fn is_gui_install_dir(dir: &Path) -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(exe_dir) = exe.parent() else {
+        return false;
+    };
+    match (dir.canonical(), exe_dir.canonical()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => simplify(dir.to_path_buf()) == simplify(exe_dir.to_path_buf()),
+    }
 }
 
 impl WorkspacePrefs {
@@ -50,9 +65,18 @@ impl WorkspacePrefs {
                 return p;
             }
         }
-        std::env::current_dir()
+        let cwd = std::env::current_dir()
             .map(simplify)
-            .unwrap_or_else(|_| PathBuf::from("."))
+            .unwrap_or_else(|_| PathBuf::from("."));
+        if is_broad_unsafe_workspace(&cwd) || is_gui_install_dir(&cwd) {
+            if let Some(safe) = default_safe_workspace_dir() {
+                let _ = fs::create_dir_all(&safe);
+                if safe.is_dir() {
+                    return safe;
+                }
+            }
+        }
+        cwd
     }
 
     pub fn record_and_save(&mut self, profile: &Path, dir: &Path) {

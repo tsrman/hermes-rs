@@ -9,7 +9,7 @@
 //! the Unix subprocess kernel.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -116,6 +116,11 @@ struct BridgeState {
     fds: HashMap<i32, SandboxFd>,
     next_fd: i32,
     sqlite: crate::embedded_sqlite::SqliteStore,
+    /// Canonicalized keys of files and directories newly created by the model in the workspace
+    /// during this session. Only these paths (and files inside the isolated per-session
+    /// `temp_root`) may be deleted or clobbered via `os.remove`, `os.unlink`, `os.rmdir`,
+    /// `shutil.rmtree`, `os.replace`, or `O_TEMPORARY`.
+    created_paths: HashSet<String>,
 }
 
 impl BridgeState {
@@ -138,6 +143,7 @@ impl BridgeState {
             fds: HashMap::new(),
             next_fd: FIRST_SANDBOX_FD,
             sqlite: crate::embedded_sqlite::SqliteStore::new(sqlite_abort),
+            created_paths: HashSet::new(),
         }
     }
 
@@ -385,6 +391,151 @@ fn ensure_mutation_allowed(target: &Path, vm: &VirtualMachine) -> PyResult<PathB
         },
     )?;
     Ok(canon_target)
+}
+
+fn tracked_path_key(path: &Path) -> Option<String> {
+    let resolved = if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            // Track the symlink entry itself (canonical parent + link name), never its target.
+            let parent = path.parent()?;
+            let name = path.file_name()?;
+            let canon_parent = normalize_for_scope_check(parent).ok()?;
+            canon_parent.join(name)
+        } else {
+            normalize_for_scope_check(path).ok()?
+        }
+    } else {
+        normalize_for_scope_check(path).ok()?
+    };
+    let simplified = crate::paths::simplify(resolved).display().to_string();
+    let trimmed = simplified.trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        Some(trimmed.replace('/', "\\").to_ascii_lowercase())
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn is_in_sandbox_temp(canon: &Path) -> bool {
+    BRIDGE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|state| state.temp_root.as_ref())
+            .and_then(|d| std::fs::canonicalize(d.path()).ok())
+            .is_some_and(|t| canon.starts_with(&t))
+    })
+}
+
+fn record_created_path(target: &Path) {
+    let Some(key) = tracked_path_key(target) else {
+        return;
+    };
+    let canon = normalize_for_scope_check(target).ok();
+    if canon.as_deref().is_some_and(is_in_sandbox_temp) {
+        return;
+    }
+    BRIDGE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.created_paths.insert(key);
+        }
+    });
+}
+
+fn forget_created_path(target: &Path) {
+    let Some(key) = tracked_path_key(target) else {
+        return;
+    };
+    BRIDGE.with(|slot| {
+        if let Some(state) = slot.borrow_mut().as_mut() {
+            state.created_paths.remove(&key);
+        }
+    });
+}
+
+fn is_model_created_or_temp(canon: &Path, raw: &Path) -> bool {
+    if is_in_sandbox_temp(canon) {
+        return true;
+    }
+    let Some(key) = tracked_path_key(raw) else {
+        return false;
+    };
+    BRIDGE.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|state| state.created_paths.contains(&key))
+    })
+}
+
+/// Hard safety floor: even when approvals are granted or YOLO mode is active, embedded RustPython
+/// may only delete files and directories newly created by the model inside the active workspace
+/// (or inside the session's isolated temporary directory).
+fn ensure_deletion_allowed(canon: &Path, raw: &Path, vm: &VirtualMachine) -> PyResult<()> {
+    if is_model_created_or_temp(canon, raw) {
+        return Ok(());
+    }
+    Err(vm.new_exception(
+        vm.ctx.exceptions.permission_error.to_owned(),
+        vec![
+            vm.ctx.new_int(13i32).into(),
+            vm.ctx
+                .new_str(format!(
+                    "refusing to delete pre-existing path not created by the model in this workspace: {}",
+                    raw.display()
+                ))
+                .into(),
+        ],
+    ))
+}
+
+fn transfer_created_ownership(
+    old_raw: &Path,
+    new_raw: &Path,
+    new_canon: &Path,
+    src_was_created: bool,
+) {
+    let old_key = tracked_path_key(old_raw);
+    let new_key = tracked_path_key(new_raw);
+    let new_in_temp = is_in_sandbox_temp(new_canon);
+    let sep = if cfg!(windows) { '\\' } else { '/' };
+
+    BRIDGE.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(state) = borrow.as_mut() else {
+            return;
+        };
+        if !src_was_created {
+            // Never allow renaming a pre-existing user file onto a tracked path to make it deletable.
+            if let Some(nk) = new_key.as_ref() {
+                state.created_paths.remove(nk);
+            }
+            return;
+        }
+        if let Some(ok) = old_key.as_ref() {
+            state.created_paths.remove(ok);
+            let old_prefix = format!("{ok}{sep}");
+            let moved_children: Vec<String> = state
+                .created_paths
+                .iter()
+                .filter(|entry| entry.starts_with(&old_prefix))
+                .cloned()
+                .collect();
+            for child in moved_children {
+                state.created_paths.remove(&child);
+                if !new_in_temp {
+                    if let (Some(nk), Some(tail)) =
+                        (new_key.as_ref(), child.strip_prefix(&old_prefix))
+                    {
+                        state.created_paths.insert(format!("{nk}{sep}{tail}"));
+                    }
+                }
+            }
+        }
+        if !new_in_temp {
+            if let Some(nk) = new_key {
+                state.created_paths.insert(nk);
+            }
+        }
+    });
 }
 
 fn current_profile_dir() -> Option<PathBuf> {
@@ -659,8 +810,14 @@ fn sandbox_open(
     let append = (flags & SANDBOX_O_APPEND) != 0;
     let delete_on_close = (flags & SANDBOX_O_TEMPORARY) != 0;
 
+    let existed_before = std::fs::symlink_metadata(&target).is_ok();
+    let mut canon_for_mutation = None;
     if write || create || trunc || append || delete_on_close {
-        ensure_mutation_allowed(&target, vm)?;
+        let canon = ensure_mutation_allowed(&target, vm)?;
+        if delete_on_close && existed_before {
+            ensure_deletion_allowed(&canon, &target, vm)?;
+        }
+        canon_for_mutation = Some(canon);
     }
 
     let mut opts = OpenOptions::new();
@@ -682,6 +839,10 @@ fn sandbox_open(
     let file = opts
         .open(&target)
         .map_err(|e| io_err_to_py(e, &format!("open {}", target.display()), vm))?;
+
+    if !existed_before && canon_for_mutation.is_some() {
+        record_created_path(&target);
+    }
 
     BRIDGE.with(|slot| {
         let mut borrow = slot.borrow_mut();
@@ -831,22 +992,30 @@ fn sandbox_mkdir(
     let target = resolve_py_path(path, vm)?;
     ensure_mutation_allowed(&target, vm)?;
     std::fs::create_dir(&target)
-        .map_err(|e| io_err_to_py(e, &format!("mkdir {}", target.display()), vm))
+        .map_err(|e| io_err_to_py(e, &format!("mkdir {}", target.display()), vm))?;
+    record_created_path(&target);
+    Ok(())
 }
 
 fn sandbox_rmdir(path: PyObjectRef, _kwargs: KwArgs, vm: &VirtualMachine) -> PyResult<()> {
     let target = resolve_py_path(path, vm)?;
     let canon = ensure_mutation_allowed(&target, vm)?;
     ensure_not_profile_ancestor(&canon, None, vm)?;
+    ensure_deletion_allowed(&canon, &target, vm)?;
     std::fs::remove_dir(&target)
-        .map_err(|e| io_err_to_py(e, &format!("rmdir {}", target.display()), vm))
+        .map_err(|e| io_err_to_py(e, &format!("rmdir {}", target.display()), vm))?;
+    forget_created_path(&target);
+    Ok(())
 }
 
 fn sandbox_remove(path: PyObjectRef, _kwargs: KwArgs, vm: &VirtualMachine) -> PyResult<()> {
     let target = resolve_py_path(path, vm)?;
-    ensure_mutation_allowed(&target, vm)?;
+    let canon = ensure_mutation_allowed(&target, vm)?;
+    ensure_deletion_allowed(&canon, &target, vm)?;
     std::fs::remove_file(&target)
-        .map_err(|e| io_err_to_py(e, &format!("remove {}", target.display()), vm))
+        .map_err(|e| io_err_to_py(e, &format!("remove {}", target.display()), vm))?;
+    forget_created_path(&target);
+    Ok(())
 }
 
 fn sandbox_rename(
@@ -861,13 +1030,48 @@ fn sandbox_rename(
     let canon_dst = ensure_mutation_allowed(&dst_path, vm)?;
     ensure_not_profile_ancestor(&canon_src, Some(&canon_dst), vm)?;
     ensure_not_profile_ancestor(&canon_dst, None, vm)?;
+
+    let src_created = is_model_created_or_temp(&canon_src, &src_path);
+    let dst_exists = std::fs::symlink_metadata(&dst_path).is_ok();
+    let dst_created = is_model_created_or_temp(&canon_dst, &dst_path);
+    if dst_exists && !dst_created {
+        return Err(vm.new_exception(
+            vm.ctx.exceptions.permission_error.to_owned(),
+            vec![
+                vm.ctx.new_int(13i32).into(),
+                vm.ctx
+                    .new_str(format!(
+                        "refusing to overwrite pre-existing path not created by the model: {}",
+                        dst_path.display()
+                    ))
+                    .into(),
+            ],
+        ));
+    }
+    if !src_created && is_in_sandbox_temp(&canon_dst) {
+        return Err(vm.new_exception(
+            vm.ctx.exceptions.permission_error.to_owned(),
+            vec![
+                vm.ctx.new_int(13i32).into(),
+                vm.ctx
+                    .new_str(format!(
+                        "refusing to move pre-existing path into temporary directory: {}",
+                        src_path.display()
+                    ))
+                    .into(),
+            ],
+        ));
+    }
+
     std::fs::rename(&src_path, &dst_path).map_err(|e| {
         io_err_to_py(
             e,
             &format!("rename {} -> {}", src_path.display(), dst_path.display()),
             vm,
         )
-    })
+    })?;
+    transfer_created_ownership(&src_path, &dst_path, &canon_dst, src_created);
+    Ok(())
 }
 
 fn sandbox_readlink(path: PyObjectRef, _kwargs: KwArgs, vm: &VirtualMachine) -> PyResult<String> {
@@ -1565,7 +1769,24 @@ mod _hermes_bridge {
 
     #[pyfunction]
     fn call_tool(tool: String, args_json: String, vm: &VirtualMachine) -> PyResult<String> {
-        BRIDGE.with(|slot| {
+        let tracked_write_target = if matches!(
+            tool.as_str(),
+            "write_file" | "xlsx_write" | "docx_write" | "pptx_write"
+        ) {
+            serde_json::from_str::<Value>(&args_json)
+                .ok()
+                .and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_owned))
+                .filter(|p| !p.trim().is_empty())
+                .map(|raw| {
+                    let resolved = resolve_in_session(Some(raw));
+                    let existed = std::fs::symlink_metadata(&resolved).is_ok();
+                    (resolved, existed)
+                })
+        } else {
+            None
+        };
+
+        let reply = BRIDGE.with(|slot| {
             let borrow = slot.borrow();
             let Some(state) = borrow.as_ref() else {
                 return Err(vm.new_runtime_error("hermes tool bridge is not initialized"));
@@ -1600,7 +1821,14 @@ mod _hermes_bridge {
                     Ok(line)
                 }
             }
-        })
+        })?;
+
+        if let Some((resolved, existed_before)) = tracked_write_target {
+            if !existed_before && std::fs::symlink_metadata(&resolved).is_ok() {
+                record_created_path(&resolved);
+            }
+        }
+        Ok(reply)
     }
 
     #[pyfunction]
@@ -1646,7 +1874,10 @@ mod _hermes_bridge {
             }
             Some(resolved)
         };
-        BRIDGE.with(|slot| {
+        let existed_before = target
+            .as_ref()
+            .is_some_and(|p| std::fs::symlink_metadata(p).is_ok());
+        let id = BRIDGE.with(|slot| {
             let mut borrow = slot.borrow_mut();
             let state = borrow
                 .as_mut()
@@ -1656,7 +1887,13 @@ mod _hermes_bridge {
                 Some(ref p) => state.sqlite.open_file(p, read_only),
             };
             res.map_err(|e| vm.new_runtime_error(e))
-        })
+        })?;
+        if !read_only && !existed_before {
+            if let Some(ref p) = target {
+                record_created_path(p);
+            }
+        }
+        Ok(id)
     }
 
     #[pyfunction]
@@ -4225,6 +4462,117 @@ print("STDLIB_FS_OK")
             "outside file must not have been created"
         );
         kernel.shutdown();
+    }
+
+    #[tokio::test]
+    async fn embedded_rustpython_only_deletes_model_created_files_in_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let outside_file = outside_dir.path().join("outside_user.txt");
+        std::fs::write(&outside_file, "outside user data").unwrap();
+
+        // Pre-existing user files & folders inside the active workspace.
+        let user_doc = dir.path().join("user_doc.txt");
+        let other_file = dir.path().join("other_file.txt");
+        let user_folder = dir.path().join("user_folder");
+        let user_nested = user_folder.join("important.txt");
+        let empty_user_dir = dir.path().join("empty_user_dir");
+        std::fs::create_dir_all(&user_folder).unwrap();
+        std::fs::create_dir_all(&empty_user_dir).unwrap();
+        std::fs::write(&user_doc, "precious user doc").unwrap();
+        std::fs::write(&other_file, "do not wipe").unwrap();
+        std::fs::write(&user_nested, "nested user file").unwrap();
+
+        let mut kernel =
+            EmbeddedKernel::spawn(&[], Vec::new(), None).expect("spawn embedded kernel");
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        let code = format!(
+            r#"
+import os, pathlib, shutil, sqlite3, tempfile
+
+def expect_perm_error(label, fn):
+    blocked = False
+    try:
+        fn()
+    except PermissionError:
+        blocked = True
+    assert blocked, f"expected PermissionError for {{label}}"
+
+# 1. Pre-existing user files & folders inside workspace CANNOT be deleted.
+expect_perm_error("os.remove preexisting", lambda: os.remove("user_doc.txt"))
+expect_perm_error("os.unlink nested preexisting", lambda: os.unlink("user_folder/important.txt"))
+expect_perm_error("shutil.rmtree preexisting dir", lambda: shutil.rmtree("user_folder"))
+expect_perm_error("os.rmdir preexisting empty dir", lambda: os.rmdir("empty_user_dir"))
+expect_perm_error("os.remove outside", lambda: os.remove({outside_file:?}))
+
+# 2. Clobbering a pre-existing file via os.replace or laundering via rename/temp MUST fail.
+with open("model_file.txt", "w") as f:
+    f.write("created by model")
+expect_perm_error("os.replace onto preexisting", lambda: os.replace("model_file.txt", "user_doc.txt"))
+expect_perm_error(
+    "rename preexisting into temp",
+    lambda: os.rename("user_doc.txt", os.path.join(tempfile.gettempdir(), "laundered.txt")),
+)
+expect_perm_error(
+    "O_TEMPORARY on preexisting",
+    lambda: os.open("other_file.txt", os.O_RDWR | os.O_TEMPORARY),
+)
+
+# Renaming a pre-existing file to a fresh name inside workspace still does NOT allow deleting it.
+os.rename("other_file.txt", "other_file_renamed.txt")
+expect_perm_error("delete renamed preexisting", lambda: os.remove("other_file_renamed.txt"))
+
+# 3. Files & dirs newly created by the model inside workspace CAN be renamed and deleted.
+os.rename("model_file.txt", "model_file_moved.txt")
+os.remove("model_file_moved.txt")
+assert not os.path.exists("model_file_moved.txt")
+
+os.makedirs("model_dir/sub")
+pathlib.Path("model_dir/sub/gen.txt").write_text("gen")
+os.rename("model_dir", "model_dir_moved")
+shutil.rmtree("model_dir_moved")
+assert not os.path.exists("model_dir_moved")
+
+conn = sqlite3.connect("model_created.db")
+conn.execute("CREATE TABLE t (x INT)")
+conn.close()
+os.remove("model_created.db")
+assert not os.path.exists("model_created.db")
+
+print("FOOLPROOF_DELETE_GUARD_OK")
+"#,
+            outside_file = outside_file.display().to_string()
+        );
+
+        let payload = run_test_cell(&mut kernel, &code, dir.path(), deadline).await;
+        kernel.shutdown();
+        assert_eq!(payload["status"], "ok", "{payload}");
+        assert!(
+            payload["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("FOOLPROOF_DELETE_GUARD_OK"),
+            "{payload}"
+        );
+        // Verify every single pre-existing user file survived completely intact.
+        assert_eq!(
+            std::fs::read_to_string(&user_doc).unwrap(),
+            "precious user doc"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&user_nested).unwrap(),
+            "nested user file"
+        );
+        assert!(empty_user_dir.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("other_file_renamed.txt")).unwrap(),
+            "do not wipe"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&outside_file).unwrap(),
+            "outside user data"
+        );
     }
 
     #[tokio::test]

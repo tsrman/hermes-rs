@@ -189,16 +189,19 @@ function New-HermesShortcut {
 }
 
 if (-not $NoShortcuts) {
+    $defaultWorkDir = Join-Path $env:USERPROFILE 'HermesWorkspace'
+    New-Item -ItemType Directory -Force -Path $defaultWorkDir | Out-Null
+
     $startMenuDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
     $startShortcut = Join-Path $startMenuDir 'Hermes GUI.lnk'
-    New-HermesShortcut -ShortcutPath $startShortcut -TargetPath $destExe -WorkingDirectory $env:USERPROFILE
-    Write-Host "Created Start Menu shortcut -> $startShortcut"
+    New-HermesShortcut -ShortcutPath $startShortcut -TargetPath $destExe -WorkingDirectory $defaultWorkDir
+    Write-Host "Created Start Menu shortcut -> $startShortcut (workspace: $defaultWorkDir)"
 
     if ($DesktopShortcut) {
         $desktopDir = [Environment]::GetFolderPath('Desktop')
         if (-not [string]::IsNullOrWhiteSpace($desktopDir)) {
             $deskShortcut = Join-Path $desktopDir 'Hermes GUI.lnk'
-            New-HermesShortcut -ShortcutPath $deskShortcut -TargetPath $destExe -WorkingDirectory $env:USERPROFILE
+            New-HermesShortcut -ShortcutPath $deskShortcut -TargetPath $destExe -WorkingDirectory $defaultWorkDir
             Write-Host "Created Desktop shortcut -> $deskShortcut"
         }
     }

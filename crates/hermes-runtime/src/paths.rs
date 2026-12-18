@@ -31,6 +31,109 @@ pub fn home_dir() -> Option<PathBuf> {
     home.filter(|path| !path.as_os_str().is_empty())
 }
 
+/// Normalize a path for case-insensitive comparison on Windows and exact comparison on Unix.
+fn normalized_compare_key(path: &Path) -> String {
+    let resolved = canonical_lenient(path);
+    let raw = simplify(resolved).display().to_string();
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    if cfg!(windows) {
+        trimmed.replace('/', "\\").to_ascii_lowercase()
+    } else if trimmed.is_empty() && raw.starts_with('/') {
+        "/".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+/// True when `path` is too broad/dangerous to use as an automatic workspace root (filesystem root,
+/// Windows drive root, system directory, or the user's home directory / `Users` parent).
+pub fn is_broad_unsafe_workspace(path: &Path) -> bool {
+    let home = home_dir();
+    let userprofile = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty());
+    is_broad_unsafe_workspace_with_homes(path, home.as_deref(), userprofile.as_deref())
+}
+
+pub(crate) fn is_broad_unsafe_workspace_with_homes(
+    path: &Path,
+    home: Option<&Path>,
+    userprofile: Option<&Path>,
+) -> bool {
+    let resolved = simplify(canonical_lenient(path));
+    if resolved.parent().is_none() {
+        // `/` on Unix or `C:\` on Windows
+        return true;
+    }
+    let key = normalized_compare_key(&resolved);
+    if key == "/" || key.is_empty() {
+        return true;
+    }
+    let lower_slash = resolved
+        .display()
+        .to_string()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let lower_trimmed = lower_slash.trim_end_matches('/');
+    if (lower_trimmed.len() == 2
+        && lower_trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && lower_trimmed.as_bytes()[1] == b':')
+        || matches!(
+            lower_trimmed,
+            "/home"
+                | "/users"
+                | "/root"
+                | "/etc"
+                | "/usr"
+                | "/var"
+                | "/bin"
+                | "/sbin"
+                | "/opt"
+                | "/system"
+                | "/library"
+        )
+    {
+        return true;
+    }
+    if lower_trimmed.len() >= 3
+        && lower_trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && lower_trimmed.as_bytes()[1] == b':'
+        && lower_trimmed.as_bytes()[2] == b'/'
+    {
+        let tail = &lower_trimmed[3..];
+        if matches!(
+            tail,
+            "" | "users"
+                | "windows"
+                | "windows/system32"
+                | "program files"
+                | "program files (x86)"
+                | "programdata"
+        ) {
+            return true;
+        }
+    }
+    for candidate in [home, userprofile].into_iter().flatten() {
+        if key == normalized_compare_key(candidate) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Dedicated safe default working folder (`<HOME>/HermesWorkspace`) used when launching the GUI
+/// without a previously selected project folder and the process CWD is broad/unsafe (such as
+/// `%USERPROFILE%` or `C:\Windows\System32`).
+pub fn default_safe_workspace_dir() -> Option<PathBuf> {
+    home_dir()
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .filter(|p| !p.as_os_str().is_empty())
+        })
+        .map(|home| simplify(home.join("HermesWorkspace")))
+}
+
 /// `canonical` for a path that may not exist yet: the deepest existing ancestor is resolved and
 /// the missing tail is appended, so the result is comparable with resolved directories (Windows
 /// short `RUNNER~1` names and symlinked temp directories included). Relative paths are returned as is.
@@ -127,7 +230,8 @@ pub fn forward_slashes_after(text: &str, marker: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::simplify_verbatim as simple;
+    use super::{is_broad_unsafe_workspace_with_homes, simplify_verbatim as simple};
+    use std::path::Path;
 
     #[test]
     fn verbatim_prefixes_are_removed_when_safe() {
@@ -145,5 +249,45 @@ mod tests {
         assert_eq!(simple(r"\\?\C:\dir\NUL.txt"), None);
         assert_eq!(simple(r"\\?\C:\dir\trailing."), None);
         assert_eq!(simple(&format!(r"\\?\C:\{}", "a".repeat(300))), None);
+    }
+
+    #[test]
+    fn broad_unsafe_workspace_detects_roots_system_dirs_and_home() {
+        let unix_home = Path::new("/home/alice");
+        assert!(is_broad_unsafe_workspace_with_homes(
+            Path::new("/"),
+            Some(unix_home),
+            None
+        ));
+        assert!(is_broad_unsafe_workspace_with_homes(
+            unix_home,
+            Some(unix_home),
+            None
+        ));
+        assert!(is_broad_unsafe_workspace_with_homes(
+            Path::new(r"C:\"),
+            None,
+            Some(Path::new(r"C:\Users\alice"))
+        ));
+        assert!(is_broad_unsafe_workspace_with_homes(
+            Path::new(r"C:\Users"),
+            None,
+            Some(Path::new(r"C:\Users\alice"))
+        ));
+        assert!(is_broad_unsafe_workspace_with_homes(
+            Path::new(r"C:\Windows"),
+            None,
+            Some(Path::new(r"C:\Users\alice"))
+        ));
+        assert!(!is_broad_unsafe_workspace_with_homes(
+            Path::new("/home/alice/HermesWorkspace"),
+            Some(unix_home),
+            None
+        ));
+        assert!(!is_broad_unsafe_workspace_with_homes(
+            Path::new(r"C:\Users\alice\HermesWorkspace"),
+            None,
+            Some(Path::new(r"C:\Users\alice"))
+        ));
     }
 }
