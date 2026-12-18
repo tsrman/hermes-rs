@@ -847,7 +847,22 @@ fn copy_skill_tree(src_dir: &Path, dest_root: &Path, rel_prefix: &str) -> Result
 }
 
 fn write_skill_file(dest_root: &Path, rel: &str, data: &[u8]) -> Result<(), String> {
-    let target = dest_root.join(rel);
+    if !is_safe_rel_path(rel) {
+        return Err(format!("refusing unsafe skill relative path: {rel:?}"));
+    }
+    let rel_path = Path::new(rel);
+    if !rel_path
+        .components()
+        .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Err(format!("refusing non-normal skill relative path: {rel:?}"));
+    }
+    let target = dest_root.join(rel_path);
+    if !target.starts_with(dest_root) {
+        return Err(format!(
+            "refusing skill path escaping skills directory: {rel:?}"
+        ));
+    }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|error| {
             format!(
@@ -855,6 +870,14 @@ fn write_skill_file(dest_root: &Path, rel: &str, data: &[u8]) -> Result<(), Stri
                 parent.display()
             )
         })?;
+        if let (Ok(canon_root), Ok(canon_parent)) = (dest_root.canonical(), parent.canonical()) {
+            if !canon_parent.starts_with(&canon_root) {
+                return Err(format!(
+                    "refusing skill directory outside skills root: {}",
+                    parent.display()
+                ));
+            }
+        }
     }
     let parent = target.parent().unwrap_or(dest_root);
     let mut tmp = tempfile::NamedTempFile::new_in(parent)
@@ -885,13 +908,36 @@ fn strip_skills_prefix(entry_name: &str) -> Option<String> {
     None
 }
 
+fn is_windows_reserved_name(part: &str) -> bool {
+    let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let bytes = stem.as_bytes();
+    bytes.len() == 4
+        && (stem.starts_with("COM") || stem.starts_with("LPT"))
+        && matches!(bytes[3], b'1'..=b'9')
+}
+
 fn is_safe_rel_path(rel: &str) -> bool {
-    if rel.is_empty() || rel.starts_with('/') || rel.contains('\\') || rel.contains('\0') {
+    if rel.is_empty()
+        || rel.starts_with('/')
+        || rel.contains('\\')
+        || rel.contains('\0')
+        || rel.contains(':')
+    {
         return false;
     }
     let mut has_part = false;
     for part in rel.split('/') {
-        if part.is_empty() || part == "." || part == ".." || part.starts_with('.') {
+        if part.is_empty()
+            || part == "."
+            || part == ".."
+            || part.starts_with('.')
+            || part.ends_with('.')
+            || part.ends_with(' ')
+            || is_windows_reserved_name(part)
+        {
             return false;
         }
         has_part = true;
@@ -1203,5 +1249,32 @@ mod tests {
             err.contains("offline mode enabled"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn rejects_windows_drive_prefix_ads_and_reserved_names_in_zip() {
+        let dir = tempfile::tempdir().unwrap();
+        let zip = build_stored_zip(&[
+            ("skills/C:evil/SKILL.md", b"evil drive prefix"),
+            ("skills/dev/foo:stream/SKILL.md", b"evil ntfs ads"),
+            ("skills/CON/SKILL.md", b"reserved device"),
+            ("skills/dev/NUL.txt/SKILL.md", b"reserved stem"),
+            ("skills/dev/COM1/SKILL.md", b"reserved com1"),
+            ("skills/dev/trailing./SKILL.md", b"trailing dot"),
+            ("skills/dev/trailing /SKILL.md", b"trailing space"),
+            (
+                "skills/good/SKILL.md",
+                b"---\nname: good\ndescription: Good skill\n---\nOK",
+            ),
+        ]);
+
+        let report = sync_skills_from_zip_bytes(dir.path(), &zip, "audit-c2-zip", false).unwrap();
+        assert_eq!(report.installed, vec!["good"]);
+        assert_eq!(list_installed_skills(dir.path()), vec!["good"]);
+        assert!(!is_safe_rel_path("C:evil/SKILL.md"));
+        assert!(!is_safe_rel_path("dev/foo:bar/SKILL.md"));
+        assert!(!is_safe_rel_path("CON/SKILL.md"));
+        assert!(!is_safe_rel_path("LPT9.md"));
+        assert!(write_skill_file(&dir.path().join("skills"), "C:evil/SKILL.md", b"x").is_err());
     }
 }

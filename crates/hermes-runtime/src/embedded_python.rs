@@ -1861,6 +1861,28 @@ mod _hermes_bridge {
     }
 
     #[pyfunction]
+    fn check_overwrite_allowed(path: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
+        let target = resolve_py_path(path, vm)?;
+        let canon = ensure_mutation_allowed(&target, vm)?;
+        if std::fs::symlink_metadata(&target).is_ok() && !is_model_created_or_temp(&canon, &target)
+        {
+            return Err(vm.new_exception(
+                vm.ctx.exceptions.permission_error.to_owned(),
+                vec![
+                    vm.ctx.new_int(13i32).into(),
+                    vm.ctx
+                        .new_str(format!(
+                            "refusing to overwrite pre-existing path not created by the model: {}",
+                            target.display()
+                        ))
+                        .into(),
+                ],
+            ));
+        }
+        Ok(())
+    }
+
+    #[pyfunction]
     fn sqlite_open(path: String, read_only: bool, vm: &VirtualMachine) -> PyResult<i32> {
         let trimmed = path.trim();
         let is_memory = trimmed.is_empty() || trimmed == ":memory:";
@@ -2656,6 +2678,7 @@ for _priv_name in (
     "_install_http_shims",
     "_install_subprocess_shim",
     "_install_asyncio_shim",
+    "_install_shutil_guards",
 ):
     globals().pop(_priv_name, None)
 "#
@@ -3549,6 +3572,47 @@ def _install_asyncio_shim():
     sys.modules["asyncio"] = mod
 
 _install_asyncio_shim()
+
+# --- Guard shutil.move / copy / copy2 / copyfile against clobbering pre-existing user files ---
+def _install_shutil_guards(_check_overwrite):
+    try:
+        import shutil as _sh
+    except Exception:
+        return
+    _orig_copyfile = _sh.copyfile
+    _orig_copy = _sh.copy
+    _orig_copy2 = _sh.copy2
+    _orig_move = _sh.move
+
+    def _resolve_dst(src, dst):
+        dst_s = os.fspath(dst)
+        if os.path.isdir(dst_s):
+            src_s = os.fspath(src).rstrip("/\\")
+            return os.path.join(dst_s, os.path.basename(src_s))
+        return dst_s
+
+    def _guarded_copyfile(src, dst, *args, **kwargs):
+        _check_overwrite(os.fspath(dst))
+        return _orig_copyfile(src, dst, *args, **kwargs)
+
+    def _guarded_copy(src, dst, *args, **kwargs):
+        _check_overwrite(_resolve_dst(src, dst))
+        return _orig_copy(src, dst, *args, **kwargs)
+
+    def _guarded_copy2(src, dst, *args, **kwargs):
+        _check_overwrite(_resolve_dst(src, dst))
+        return _orig_copy2(src, dst, *args, **kwargs)
+
+    def _guarded_move(src, dst, *args, **kwargs):
+        _check_overwrite(_resolve_dst(src, dst))
+        return _orig_move(src, dst, *args, **kwargs)
+
+    _sh.copyfile = _guarded_copyfile
+    _sh.copy = _guarded_copy
+    _sh.copy2 = _guarded_copy2
+    _sh.move = _guarded_move
+
+_install_shutil_guards(_hermes_bridge.check_overwrite_allowed)
 "#;
 
 pub(crate) struct EmbeddedKernel {
@@ -4506,10 +4570,19 @@ expect_perm_error("shutil.rmtree preexisting dir", lambda: shutil.rmtree("user_f
 expect_perm_error("os.rmdir preexisting empty dir", lambda: os.rmdir("empty_user_dir"))
 expect_perm_error("os.remove outside", lambda: os.remove({outside_file:?}))
 
-# 2. Clobbering a pre-existing file via os.replace or laundering via rename/temp MUST fail.
+# 2. Clobbering a pre-existing file via os.replace, shutil.move/copy/copyfile, or laundering via rename/temp MUST fail.
 with open("model_file.txt", "w") as f:
     f.write("created by model")
 expect_perm_error("os.replace onto preexisting", lambda: os.replace("model_file.txt", "user_doc.txt"))
+expect_perm_error("shutil.move onto preexisting", lambda: shutil.move("model_file.txt", "user_doc.txt"))
+expect_perm_error("shutil.copy onto preexisting", lambda: shutil.copy("model_file.txt", "user_doc.txt"))
+expect_perm_error("shutil.copy2 onto preexisting", lambda: shutil.copy2("model_file.txt", "user_doc.txt"))
+expect_perm_error("shutil.copyfile onto preexisting", lambda: shutil.copyfile("model_file.txt", "user_doc.txt"))
+assert os.path.exists("model_file.txt")
+# Moving/copying onto another model-created file MUST still succeed.
+shutil.copy("model_file.txt", "model_file_2.txt")
+shutil.move("model_file_2.txt", "model_file.txt")
+assert os.path.exists("model_file.txt") and not os.path.exists("model_file_2.txt")
 expect_perm_error(
     "rename preexisting into temp",
     lambda: os.rename("user_doc.txt", os.path.join(tempfile.gettempdir(), "laundered.txt")),
