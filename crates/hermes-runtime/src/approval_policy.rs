@@ -372,17 +372,116 @@ fn is_plain(command: &str) -> bool {
     }) && !command.contains("--output")
 }
 
+fn classify_broad_delete_target(raw_token: &str, home_literals: &[String]) -> Option<&'static str> {
+    let unquoted = raw_token.trim_matches(['"', '\'', '`', ',', ';']);
+    if unquoted.is_empty() {
+        return None;
+    }
+    let lower = unquoted.replace('\\', "/").to_ascii_lowercase();
+    let candidate = if let Some(val) = lower
+        .strip_prefix("-path:")
+        .or_else(|| lower.strip_prefix("-literalpath:"))
+    {
+        val.trim_matches(['"', '\''])
+    } else {
+        lower.as_str()
+    };
+
+    if candidate == "/" || candidate == "/*" || candidate == "/*.*" {
+        return Some("destructive delete of root directory");
+    }
+
+    let trimmed = candidate.trim_end_matches('/');
+    let base = trimmed
+        .strip_suffix("/*.*")
+        .or_else(|| trimmed.strip_suffix("/*"))
+        .unwrap_or(trimmed);
+
+    if matches!(
+        base,
+        "%userprofile%"
+            | "$env:userprofile"
+            | "${env:userprofile}"
+            | "%homedrive%%homepath%"
+            | "~"
+            | "$home"
+            | "${home}"
+    ) {
+        return Some("destructive delete of home directory");
+    }
+
+    if home_literals.iter().any(|h| base == h.as_str()) {
+        return Some("destructive delete of home directory");
+    }
+
+    if matches!(
+        base,
+        "/home"
+            | "/users"
+            | "/root"
+            | "/etc"
+            | "/usr"
+            | "/var"
+            | "/bin"
+            | "/sbin"
+            | "/boot"
+            | "/lib"
+    ) {
+        return Some("destructive delete of system directory");
+    }
+
+    // Windows drive root (`c:`, `c:/`, `c:/*`) or top-level Windows system roots
+    if (base.len() == 2 && base.as_bytes()[0].is_ascii_alphabetic() && base.as_bytes()[1] == b':')
+        || (base.len() >= 3
+            && base.as_bytes()[0].is_ascii_alphabetic()
+            && base.as_bytes()[1] == b':'
+            && base.as_bytes()[2] == b'/'
+            && matches!(
+                &base[3..],
+                "" | "users"
+                    | "windows"
+                    | "windows/system32"
+                    | "program files"
+                    | "program files (x86)"
+                    | "programdata"
+            ))
+    {
+        return Some("destructive delete of Windows system/root directory");
+    }
+
+    None
+}
+
+fn is_wildcard_or_dot_operand(raw_token: &str) -> bool {
+    let unquoted = raw_token.trim_matches(['"', '\'', '`', ',', ';']);
+    let lower = unquoted.replace('\\', "/").to_ascii_lowercase();
+    let candidate = lower
+        .strip_prefix("-path:")
+        .or_else(|| lower.strip_prefix("-literalpath:"))
+        .map(|v| v.trim_matches(['"', '\'']))
+        .unwrap_or(lower.as_str());
+    matches!(
+        candidate,
+        "." | "./" | "./*" | "./*.*" | "*" | "*.*" | ".." | "../*"
+    )
+}
+
+fn is_windows_short_switch(lower: &str) -> bool {
+    lower.starts_with('/') && lower.len() == 2 && lower.as_bytes()[1].is_ascii_alphabetic()
+}
+
 /// Non-overridable hardline guard for Windows/PowerShell/CMD/Unix deletion commands targeting the
 /// user's home directory (`%USERPROFILE%`, `$env:USERPROFILE`, `~`, `$HOME`, or literal expanded
-/// home path), top-level Windows system directories (`C:\Users`, `C:\Windows`, `C:\Program Files`),
-/// or wildcard/current-directory deletions while `workdir` is itself a broad unsafe directory.
-/// Refuses even when approvals are off or `--yolo` is active.
+/// home path), top-level system directories (`C:\Users`, `C:\Windows`, `C:\Program Files`, `/`),
+/// `find ... -delete/-exec rm`, `rsync --delete`, or wildcard/current-directory deletions while
+/// `workdir` (or a preceding `cd`/`pushd`/`Set-Location` in the same command) is a broad unsafe
+/// directory. Refuses even when approvals are off or `--yolo` is active.
 fn check_home_or_system_delete_guard(
     command: &str,
     env: &HomeEnv,
     workdir: Option<&Path>,
 ) -> Option<&'static str> {
-    let broad_workdir = workdir.is_some_and(crate::paths::is_broad_unsafe_workspace);
+    let mut broad_workdir = workdir.is_some_and(crate::paths::is_broad_unsafe_workspace);
     let mut home_literals: Vec<String> = Vec::new();
     for raw in [&env.user_home, &env.home_var, &env.userprofile] {
         let norm = raw.trim().replace('\\', "/").to_ascii_lowercase();
@@ -392,11 +491,14 @@ fn check_home_or_system_delete_guard(
         }
     }
 
-    let mut queue: Vec<String> = split_command_segments(command);
-    let mut idx = 0;
-    while idx < queue.len() && idx < 64 {
-        let segment = queue[idx].clone();
-        idx += 1;
+    let mut queue: std::collections::VecDeque<String> =
+        split_command_segments(command).into_iter().collect();
+    let mut processed = 0usize;
+    while let Some(segment) = queue.pop_front() {
+        processed += 1;
+        if processed > 64 {
+            break;
+        }
         let tokens = tokenize_segment(&segment);
         if tokens.is_empty() {
             continue;
@@ -404,9 +506,10 @@ fn check_home_or_system_delete_guard(
         // Peel common wrappers (`cmd /c`, `powershell -Command`, `pwsh -c`, `sudo`, `env`, etc.).
         let (cmd_tokens, unpacked_payload) = peel_delete_wrappers(&tokens);
         if let Some(payload) = unpacked_payload {
-            for sub in split_command_segments(&payload) {
+            let subs = split_command_segments(&payload);
+            for sub in subs.into_iter().rev() {
                 if queue.len() < 64 {
-                    queue.push(sub);
+                    queue.push_front(sub);
                 }
             }
             continue;
@@ -415,6 +518,110 @@ fn check_home_or_system_delete_guard(
             continue;
         };
         let verb_stem = command_stem(verb);
+        let operands = &cmd_tokens[1..];
+
+        // Track directory changes (`cd`, `chdir`, `pushd`, `Set-Location`, `sl`) within the same
+        // compound command so `cd ~ && rm -rf *` and `cd && rm -rf ./*` are caught.
+        if matches!(
+            verb_stem.as_str(),
+            "cd" | "chdir" | "pushd" | "set-location" | "sl"
+        ) {
+            let target = operands.iter().find(|tok| {
+                let lower = tok
+                    .trim_matches(['"', '\'', '`', ',', ';'])
+                    .replace('\\', "/")
+                    .to_ascii_lowercase();
+                !(lower.is_empty()
+                    || (lower.starts_with('-')
+                        && !lower.starts_with("-path:")
+                        && !lower.starts_with("-literalpath:"))
+                    || is_windows_short_switch(&lower))
+            });
+            broad_workdir = match target {
+                None => verb_stem == "cd",
+                Some(tok) => classify_broad_delete_target(tok, &home_literals).is_some(),
+            };
+            continue;
+        }
+
+        // `find <home/root/system or . in broad_workdir> ... -delete` / `-exec rm ...`
+        if verb_stem == "find" {
+            let mut paths = Vec::new();
+            let mut i = 0;
+            while i < operands.len() {
+                let tok = operands[i].trim();
+                if tok.starts_with('-') || matches!(tok, "(" | ")" | "!" | "," | r"\(" | r"\)") {
+                    break;
+                }
+                paths.push(operands[i].as_str());
+                i += 1;
+            }
+            if paths.is_empty() {
+                paths.push(".");
+            }
+            let mut destructive = false;
+            let mut j = i;
+            while j < operands.len() {
+                let low = operands[j].to_ascii_lowercase();
+                if low == "-delete" {
+                    destructive = true;
+                    break;
+                }
+                if matches!(low.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    if let Some(exec_cmd) = operands.get(j + 1) {
+                        let exec_stem = command_stem(exec_cmd);
+                        if matches!(
+                            exec_stem.as_str(),
+                            "rm" | "rmdir"
+                                | "unlink"
+                                | "del"
+                                | "erase"
+                                | "rd"
+                                | "remove-item"
+                                | "ri"
+                        ) {
+                            destructive = true;
+                            break;
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if destructive {
+                for p in paths {
+                    if let Some(reason) = classify_broad_delete_target(p, &home_literals) {
+                        return Some(reason);
+                    }
+                    if broad_workdir && is_wildcard_or_dot_operand(p) {
+                        return Some("destructive find delete in home/root working directory");
+                    }
+                }
+            }
+            continue;
+        }
+
+        // `rsync ... --delete ... <dest>` targeting home/root/system or `.` in broad_workdir
+        if verb_stem == "rsync" {
+            let has_delete = operands.iter().any(|tok| {
+                let low = tok.to_ascii_lowercase();
+                low == "--delete" || low.starts_with("--delete-")
+            });
+            if has_delete {
+                if let Some(dest) = operands.iter().rev().find(|tok| {
+                    let t = tok.trim_matches(['"', '\'']);
+                    !t.is_empty() && !t.starts_with('-')
+                }) {
+                    if let Some(reason) = classify_broad_delete_target(dest, &home_literals) {
+                        return Some(reason);
+                    }
+                    if broad_workdir && is_wildcard_or_dot_operand(dest) {
+                        return Some("destructive rsync --delete in home/root working directory");
+                    }
+                }
+            }
+            continue;
+        }
+
         let is_delete_verb = matches!(
             verb_stem.as_str(),
             "del" | "erase" | "rd" | "rmdir" | "remove-item" | "ri" | "rm"
@@ -423,7 +630,6 @@ fn check_home_or_system_delete_guard(
             continue;
         }
 
-        let operands = &cmd_tokens[1..];
         // Also catch unquoted Windows system paths with spaces like `del /s /q C:\Program Files\*`.
         let joined_operands = operands
             .iter()
@@ -438,7 +644,7 @@ fn check_home_or_system_delete_guard(
                 if let Some(pos) = joined_operands.find(&needle) {
                     let after = &joined_operands[pos + needle.len()..];
                     if after.is_empty()
-                        || after.starts_with(" ")
+                        || after.starts_with(' ')
                         || after == "/"
                         || after == "/*"
                         || after == "/*.*"
@@ -457,68 +663,17 @@ fn check_home_or_system_delete_guard(
                 continue;
             }
             let lower = unquoted.replace('\\', "/").to_ascii_lowercase();
-            // Skip flags/switches (`-rf`, `/s`, `-Recurse`, etc.), except `-Path:...` / `-LiteralPath:...`
-            let candidate = if let Some(val) = lower
-                .strip_prefix("-path:")
-                .or_else(|| lower.strip_prefix("-literalpath:"))
-            {
-                val.trim_matches(['"', '\''])
-            } else if lower.starts_with('-')
-                || (lower.starts_with('/') && lower.len() <= 3 && !lower.contains('*'))
+            if (lower.starts_with('-')
+                && !lower.starts_with("-path:")
+                && !lower.starts_with("-literalpath:"))
+                || is_windows_short_switch(&lower)
             {
                 continue;
-            } else {
-                lower.as_str()
-            };
-
-            let trimmed = candidate.trim_end_matches('/');
-            let base = trimmed
-                .strip_suffix("/*.*")
-                .or_else(|| trimmed.strip_suffix("/*"))
-                .unwrap_or(trimmed);
-
-            if matches!(
-                base,
-                "%userprofile%"
-                    | "$env:userprofile"
-                    | "${env:userprofile}"
-                    | "%homedrive%%homepath%"
-                    | "~"
-                    | "$home"
-                    | "${home}"
-            ) {
-                return Some("destructive delete of home directory");
             }
-
-            if home_literals.iter().any(|h| base == h.as_str()) {
-                return Some("destructive delete of home directory");
+            if let Some(reason) = classify_broad_delete_target(tok, &home_literals) {
+                return Some(reason);
             }
-
-            // Windows drive root (`c:`, `c:/`, `c:/*`) or top-level Windows system roots
-            if (base.len() == 2
-                && base.as_bytes()[0].is_ascii_alphabetic()
-                && base.as_bytes()[1] == b':')
-                || (base.len() >= 3
-                    && base.as_bytes()[0].is_ascii_alphabetic()
-                    && base.as_bytes()[1] == b':'
-                    && base.as_bytes()[2] == b'/'
-                    && matches!(
-                        &base[3..],
-                        "" | "users"
-                            | "windows"
-                            | "windows/system32"
-                            | "program files"
-                            | "program files (x86)"
-                            | "programdata"
-                    ))
-            {
-                return Some("destructive delete of Windows system/root directory");
-            }
-
-            if matches!(
-                candidate,
-                "." | "./" | "./*" | "./*.*" | "*" | "*.*" | ".." | "../*"
-            ) {
+            if is_wildcard_or_dot_operand(tok) {
                 saw_wildcard_or_dot = true;
             }
         }
@@ -1485,6 +1640,14 @@ mod tests {
             r"Remove-Item -Recurse -Force C:\Users",
             r#"del /s /q "C:\Program Files\*""#,
             r"del /s /q C:\Program Files\*",
+            "cd ~ && rm -rf *",
+            "cd && rm -rf ./*",
+            "pushd ~ && rm -rf *",
+            r#"powershell -Command "Set-Location $env:USERPROFILE; Remove-Item -Recurse -Force *""#,
+            "cd / && rm -rf *",
+            "find ~ -delete",
+            "find $HOME -mindepth 1 -exec rm -rf {} +",
+            "rsync -a --delete /empty/ ~/",
         ] {
             assert_eq!(
                 yolo.decide(&command(blocked)),
@@ -1492,6 +1655,16 @@ mod tests {
                 "hardline must refuse even in YOLO: {blocked}"
             );
         }
+
+        // Switching into a normal project subdir after `cd ~` or directly is still allowed in YOLO.
+        assert_eq!(
+            yolo.decide(&command("cd ~/project/build && rm -rf *")),
+            Verdict::Allow
+        );
+        assert_eq!(
+            yolo.decide(&command("find ~/project/build -delete")),
+            Verdict::Allow
+        );
 
         // Wildcard deletion in a broad/unsafe workdir (such as root or home) must be denied even in YOLO.
         for broad_dir in ["/", r"C:\"] {

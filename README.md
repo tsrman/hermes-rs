@@ -22,6 +22,7 @@ A fast, standalone Rust implementation of [Hermes Agent](https://github.com/Nous
   - Full MCP client (`stdio`, Streamable HTTP, and legacy `sse`) with cancellation (`notifications/cancelled`), session recovery, resources, prompts, media caching, disk spillover, and OAuth bearer tokens.
 - **Security & approvals**:
   - Dangerous-command detector, allow/deny policies, hardline safety floor, secret redaction before persistence, SSRF protection (`url_safety`), and configurable `security.website_blocklist`.
+  - Note: command hardline checks are heuristic guards rather than an OS sandbox; `--yolo` (or `approvals.mode: off`) grants the model the permissions of the current OS user. In embedded RustPython (`execute_code`), file deletions and `shutil.move`/`copy` overwrites are restricted to model-created files inside the active workspace (this prevents deleting pre-existing user files, though normal file editing via `open("w")` inside the workspace remains available).
 
 ## Installation
 
