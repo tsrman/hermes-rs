@@ -10,6 +10,7 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use hermes_runtime::local_owner::{
     self, discover_profiles, list_profile_sessions, load_profile_transcript, read_frame,
@@ -562,6 +563,13 @@ async fn handle_v2(
             };
             write_frame(&mut stream, &reply).await
         }
+        GuiCommand::SetYolo { turn_id, enabled } => {
+            let reply = match hub.set_yolo(&turn_id, enabled) {
+                Ok(()) => GuiReply::Ack,
+                Err(message) => GuiReply::Error { message },
+            };
+            write_frame(&mut stream, &reply).await
+        }
         GuiCommand::RespondApproval {
             turn_id,
             approval_id,
@@ -668,14 +676,33 @@ async fn run_managed_turn(
         async move { waiter.wait().await }
     };
 
+    let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut cancelled = false;
-    let outcome = tokio::select! {
-        biased;
-        _ = cancel_rx => {
-            cancelled = true;
-            Ok(130)
+    let outcome = {
+        let mut exec = std::pin::pin!(chat::execute_with_cancel(
+            Some(&home),
+            request,
+            None,
+            Some(&mcp_pool),
+            Some(cancel_flag.as_ref()),
+            &emit_event,
+            approve,
+        ));
+        tokio::select! {
+            biased;
+            _ = cancel_rx => {
+                cancelled = true;
+                cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                // Give cooperative cancellation time to flush the interrupted turn (user prompt,
+                // attached files, completed tool calls, and partial reply) to `state.db` and emit
+                // `SessionAssigned` so subsequent messages continue the same session.
+                match tokio::time::timeout(Duration::from_secs(5), &mut exec).await {
+                    Ok(res) => res,
+                    Err(_) => Ok(130),
+                }
+            }
+            res = &mut exec => res,
         }
-        res = chat::execute_with_context(Some(&home), request, None, Some(&mcp_pool), &emit_event, approve) => res,
     };
 
     if cancelled {
@@ -741,5 +768,119 @@ mod tests {
             assert!(matches!(reply, GuiReply::TurnEvent(ev) if ev.seq == seq));
         }
         task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_gui_turn_persists_session_history_and_attachments() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut req_buf).await;
+            let body = "data: {\"id\":\"cmpl-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Partial answer\"},\"finish_reason\":null}]}\n\n";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+            // Hold stream open so the GUI cancel button triggers mid-stream.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let base = std::env::temp_dir().join(format!("hsr-owner-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("profile");
+        let work = base.join("work");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(
+            home.join("config.yaml"),
+            format!(
+                "model:\n  provider: custom\n  default: test-model\n  base_url: http://{addr}/v1\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(home.join(".env"), "OPENAI_API_KEY=synthetic-test-key\n").unwrap();
+
+        let query =
+            "Analyze the attached file\n\nAttached files:\n- .hermes-attachments/report.pdf"
+                .to_owned();
+        let request = chat::prepare_gui_turn(
+            &home,
+            None,
+            query.clone(),
+            None,
+            Some(work.display().to_string()),
+            false,
+        )
+        .unwrap();
+
+        let hub = TurnHub::new();
+        let handle = hub.create_turn(None, query.clone());
+        let turn_id = handle.turn_id();
+        let (_missed, mut rx, _finished) = hub.subscribe(&turn_id, 0).unwrap();
+        let mcp_pool = Arc::new(hermes_runtime::mcp::McpPool::new());
+        let runner = tokio::spawn(run_managed_turn(
+            Arc::from(home.as_path()),
+            request,
+            handle,
+            mcp_pool,
+        ));
+
+        let mut assigned_session: Option<String> = None;
+        let mut saw_cancelled_done = false;
+        let mut sent_cancel = false;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            match ev.event {
+                TurnStreamEvent::TextDelta { ref text }
+                    if text.contains("Partial") && !sent_cancel =>
+                {
+                    sent_cancel = true;
+                    hub.cancel(&turn_id).unwrap();
+                }
+                TurnStreamEvent::SessionAssigned { session_id } => {
+                    assigned_session = Some(session_id);
+                }
+                TurnStreamEvent::Done { cancelled, .. } => {
+                    saw_cancelled_done = cancelled;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        runner.await.unwrap();
+        server.abort();
+
+        assert!(sent_cancel, "expected partial stream delta before cancel");
+        assert!(saw_cancelled_done, "expected Done {{ cancelled: true }}");
+        let session_id =
+            assigned_session.expect("cancelled turn must persist and assign session_id");
+        let (_meta, messages) = load_profile_transcript(&home, &session_id).unwrap();
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.role == "user" && m.content.contains(".hermes-attachments/report.pdf")),
+            "saved transcript must keep user prompt and attachment reference: {messages:?}"
+        );
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.role == "assistant" && m.content.contains("Partial answer")),
+            "saved transcript must keep partial assistant response: {messages:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

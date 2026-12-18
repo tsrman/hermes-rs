@@ -2651,6 +2651,19 @@ def _hermes_run_cell(code, cwd, _emit=_BRIDGE_EMIT_OUTPUT):
             exec(compile(code, "<cell>", "exec"), GLOBALS)
     except SystemExit as _exit:
         _status, _trace = "exit", "SystemExit: " + repr(_exit.code)
+    except ModuleNotFoundError as _mnf:
+        _mod = (getattr(_mnf, "name", None) or "").split(".")[0].lower()
+        if _mod in ("openpyxl", "pandas", "xlrd", "xlsxwriter", "xlwt", "pyexcel"):
+            _hint = "Hint: Embedded RustPython cannot pip install third-party packages. Use `from hermes_tools import xlsx_read, xlsx_write` or stdlib `csv` instead — do NOT run `pip install`."
+        elif _mod in ("docx", "python_docx"):
+            _hint = "Hint: Embedded RustPython cannot pip install third-party packages. Use `from hermes_tools import docx_read, docx_write` instead — do NOT run `pip install`."
+        elif _mod in ("pptx", "python_pptx"):
+            _hint = "Hint: Embedded RustPython cannot pip install third-party packages. Use `from hermes_tools import pptx_read, pptx_write` instead — do NOT run `pip install`."
+        elif _mod in ("fitz", "pymupdf", "pypdf", "pypdf2", "pdfplumber", "pdf2image", "pytesseract", "pdfminer", "easyocr"):
+            _hint = "Hint: Embedded RustPython cannot pip install third-party packages. Use `from hermes_tools import pdf_read, pdf_extract_images, vision_analyze` instead — do NOT run `pip install`."
+        else:
+            _hint = "Hint: Embedded RustPython has frozen stdlib only and cannot import pip-installed packages. Do NOT run `pip install` — use Python stdlib or built-in `hermes_tools` helpers instead."
+        _status, _trace = "error", traceback.format_exc() + "\n" + _hint
     except BaseException:
         _status, _trace = "error", traceback.format_exc()
     _out.flush_preview()
@@ -3422,6 +3435,90 @@ def _install_subprocess_shim():
             return list2cmdline(parts)
         return " ".join(shlex.quote(p) for p in parts)
 
+    def _is_package_install_tokens(tokens):
+        if not tokens:
+            return False
+        def _stem(tok):
+            base = str(tok).strip().strip("\"'").replace("\\", "/").rsplit("/", 1)[-1].lower()
+            for suf in (".exe", ".cmd", ".bat", ".com"):
+                if base.endswith(suf) and len(base) > len(suf):
+                    base = base[:-len(suf)]
+            return base
+        # Peel shell wrappers (`cmd /c`, `powershell -c`, `sh -c`, `bash -c`)
+        i = 0
+        while i < len(tokens):
+            st = _stem(tokens[i])
+            if st in ("cmd", "powershell", "pwsh", "sh", "bash"):
+                j = i + 1
+                while j < len(tokens):
+                    low = str(tokens[j]).strip().lower()
+                    if low in ("/c", "/k", "-c", "-lc", "-command"):
+                        j += 1
+                        break
+                    if low.startswith("-") or low.startswith("/"):
+                        j += 1
+                        continue
+                    break
+                if j < len(tokens):
+                    if j == len(tokens) - 1 and any(c in str(tokens[j]) for c in (" ", ";", "&", "|")):
+                        return _is_package_install_cmdline(str(tokens[j]))
+                    i = j
+                    continue
+            break
+        rest = tokens[i:]
+        if not rest:
+            return False
+        st0 = _stem(rest[0])
+        if st0 in ("pip", "pip3", "easy_install") or (st0.startswith("pip3.") and st0[5:].isdigit()):
+            return True
+        if st0 in ("python", "python3", "py") or (st0.startswith("python3.") and st0[8:].isdigit()):
+            for k in range(1, len(rest) - 1):
+                if str(rest[k]).strip() == "-m" and _stem(rest[k + 1]) in ("pip", "ensurepip"):
+                    return True
+        if st0 == "uv" and len(rest) >= 2 and str(rest[1]).strip().lower() in ("pip", "add"):
+            return True
+        if st0 in ("conda", "mamba", "pipenv") and len(rest) >= 2 and str(rest[1]).strip().lower() == "install":
+            return True
+        if st0 == "poetry" and len(rest) >= 2 and str(rest[1]).strip().lower() == "add":
+            return True
+        return False
+
+    def _is_package_install_cmdline(cmdline):
+        import re as _re
+        for seg in _re.split(r"(?:&&|\|\||[;\r\n|&])", cmdline):
+            seg = seg.strip()
+            if not seg:
+                continue
+            try:
+                toks = _split_windows_cmdline(seg) if os.name == "nt" else shlex.split(seg)
+            except Exception:
+                toks = seg.split()
+            if _is_package_install_tokens(toks):
+                return True
+        return False
+
+    def _reject_if_package_install(args, shell):
+        blocked = False
+        if isinstance(args, (str, bytes)):
+            raw = args.decode("utf-8", errors="replace") if isinstance(args, bytes) else args
+            blocked = _is_package_install_cmdline(raw)
+        elif hasattr(args, "__fspath__"):
+            blocked = _is_package_install_tokens([os.fspath(args)])
+        else:
+            parts = [os.fspath(a) for a in args]
+            if shell and len(parts) == 1:
+                blocked = _is_package_install_cmdline(parts[0])
+            else:
+                blocked = _is_package_install_tokens(parts)
+        if blocked:
+            raise PermissionError(
+                "Package installation (pip/uv/conda) is disabled inside embedded RustPython: "
+                "third-party PyPI packages cannot be imported into this RustPython kernel. "
+                "Do NOT run pip install — use Python stdlib or built-in hermes_tools helpers "
+                "(xlsx_read/xlsx_write, docx_read/docx_write, pptx_read/pptx_write, pdf_read, "
+                "pdf_extract_images, vision_analyze, http_request) instead."
+            )
+
     def run(args, *, stdin=None, input=None, stdout=None, stderr=None, capture_output=False,
             shell=False, cwd=None, timeout=None, check=False, encoding=None, errors=None,
             text=None, env=None, universal_newlines=None):
@@ -3429,6 +3526,7 @@ def _install_subprocess_shim():
             raise PermissionError("subprocess is disabled because the terminal tool is not enabled in this session")
         if input is not None or stdin is not None or env is not None:
             raise NotImplementedError("sandbox subprocess does not support input, stdin, or env overrides")
+        _reject_if_package_install(args, shell)
         if isinstance(args, (list, tuple)) and (not args or not str(os.fspath(args[0])).strip()):
             raise FileNotFoundError(
                 "Empty executable in subprocess command (if you used sys.executable, no system Python "
@@ -4646,6 +4744,79 @@ print("FOOLPROOF_DELETE_GUARD_OK")
             std::fs::read_to_string(&outside_file).unwrap(),
             "outside user data"
         );
+    }
+
+    #[tokio::test]
+    async fn embedded_rustpython_blocks_pip_install_and_guides_missing_module_imports() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut kernel =
+            EmbeddedKernel::spawn(&["terminal"], Vec::new(), None).expect("spawn embedded kernel");
+        let deadline = Instant::now() + Duration::from_secs(30);
+
+        let pip_code = r#"
+import subprocess
+
+for label, args, use_shell in [
+    ("pip list", ["pip", "install", "pandas"], False),
+    ("pip3 shell", "pip3 install openpyxl", True),
+    ("python -m pip", ["python", "-m", "pip", "install", "pypdf"], False),
+    ("cmd wrapper pip", ["cmd", "/c", "echo hi && pip install requests"], False),
+    ("uv pip", ["uv", "pip", "install", "numpy"], False),
+]:
+    blocked = False
+    try:
+        subprocess.run(args, shell=use_shell)
+    except PermissionError as e:
+        blocked = "pip" in str(e).lower() and "hermes_tools" in str(e)
+    assert blocked, f"expected PermissionError blocking {label}"
+
+print("PIP_BLOCKED_OK")
+"#;
+        let mut terminal_calls = 0usize;
+        assert!(kernel.start_cell(pip_code, dir.path()));
+        let payload = loop {
+            match kernel.next_event(deadline).await {
+                EmbeddedEvent::Done(p) => break p,
+                EmbeddedEvent::Output(_) => {}
+                EmbeddedEvent::ToolCall { tool, .. } => {
+                    if tool == "terminal" || tool == "terminal_argv" {
+                        terminal_calls += 1;
+                    }
+                    assert!(kernel.send_tool_reply(json!({"output": "", "exit_code": 0})));
+                }
+                other => panic!("unexpected event: {:?}", std::mem::discriminant(&other)),
+            }
+        };
+        assert_eq!(payload["status"], "ok", "{payload}");
+        assert!(
+            payload["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("PIP_BLOCKED_OK"),
+            "{payload}"
+        );
+        assert_eq!(
+            terminal_calls, 0,
+            "pip install attempts must be blocked before calling terminal"
+        );
+
+        let xlsx_err = run_test_cell(&mut kernel, "import openpyxl", dir.path(), deadline).await;
+        assert_eq!(xlsx_err["status"], "error", "{xlsx_err}");
+        let xlsx_tb = xlsx_err["traceback"].as_str().unwrap_or("");
+        assert!(
+            xlsx_tb.contains("xlsx_read") && xlsx_tb.contains("pip install"),
+            "expected openpyxl hint in traceback: {xlsx_tb}"
+        );
+
+        let pdf_err = run_test_cell(&mut kernel, "import fitz", dir.path(), deadline).await;
+        assert_eq!(pdf_err["status"], "error", "{pdf_err}");
+        let pdf_tb = pdf_err["traceback"].as_str().unwrap_or("");
+        assert!(
+            pdf_tb.contains("pdf_extract_images") && pdf_tb.contains("vision_analyze"),
+            "expected fitz/PDF hint in traceback: {pdf_tb}"
+        );
+
+        kernel.shutdown();
     }
 
     #[tokio::test]

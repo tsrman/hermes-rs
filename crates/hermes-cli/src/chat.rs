@@ -1459,6 +1459,22 @@ pub async fn execute_with_context<A, F>(
     request: ChatRequest,
     guard: Option<&std::sync::Mutex<CompactionGuard>>,
     mcp_pool: Option<&McpPool>,
+    emit: impl FnMut(Event) -> bool,
+    approve: A,
+) -> Result<u8, String>
+where
+    A: FnMut(ApprovalRequest) -> F + Send,
+    F: Future<Output = ApprovalDecision> + Send + 'static,
+{
+    execute_with_cancel(home, request, guard, mcp_pool, None, emit, approve).await
+}
+
+pub async fn execute_with_cancel<A, F>(
+    home: Option<&Path>,
+    request: ChatRequest,
+    guard: Option<&std::sync::Mutex<CompactionGuard>>,
+    mcp_pool: Option<&McpPool>,
+    cancel_flag: Option<&std::sync::atomic::AtomicBool>,
     mut emit: impl FnMut(Event) -> bool,
     approve: A,
 ) -> Result<u8, String>
@@ -1518,22 +1534,33 @@ where
         }
     }
     let (mcp, warnings, shared_mcp) = if let Some(pool) = mcp_pool {
-        let (clients, warnings) = pool
-            .acquire(
+        match hermes_runtime::turn::until_cancelled(
+            cancel_flag,
+            pool.acquire(
                 &request.mcp_servers,
                 home.map(Path::to_path_buf),
                 request.mcp_result_size_chars,
-            )
-            .await;
-        (clients, warnings, true)
-    } else {
-        let (clients, warnings) = McpClients::start_with_options(
-            &request.mcp_servers,
-            home.map(Path::to_path_buf),
-            request.mcp_result_size_chars,
+            ),
         )
-        .await;
-        (std::sync::Arc::new(clients), warnings, false)
+        .await
+        {
+            Some((clients, warnings)) => (Some(clients), warnings, true),
+            None => (None, Vec::new(), true),
+        }
+    } else {
+        match hermes_runtime::turn::until_cancelled(
+            cancel_flag,
+            McpClients::start_with_options(
+                &request.mcp_servers,
+                home.map(Path::to_path_buf),
+                request.mcp_result_size_chars,
+            ),
+        )
+        .await
+        {
+            Some((clients, warnings)) => (Some(std::sync::Arc::new(clients)), warnings, false),
+            None => (None, Vec::new(), false),
+        }
     };
     for warning in warnings {
         if json_mode {
@@ -1571,13 +1598,13 @@ where
         ephemeral_system_prompt: request.prompt.ephemeral_system_prompt.as_deref(),
         child: None,
         delegate_depth: 0,
-        cancel_flag: None,
+        cancel_flag,
         steer_queue: None,
         prefill: (!request.prefill.is_empty()).then_some(request.prefill.as_slice()),
         state_scope: request.state_scope.as_deref(),
         approval_policy: request.approval_policy.as_deref(),
         image_input_mode_text: request.image_input_mode_text,
-        mcp: Some(mcp.as_ref()),
+        mcp: mcp.as_deref(),
         web: Some(&request.web),
         browser: Some(&request.browser),
         memory: Some(&request.memory),
@@ -1613,34 +1640,43 @@ where
                 .ok()
         })
         .collect::<Vec<_>>();
-    let expanded = hermes_runtime::context_refs::expand_context_references(
-        &request.query,
-        root,
-        request.compression.context_window().map(|n| n as usize),
-        Some(&request.web.website_policy),
+    let effective_query = match hermes_runtime::turn::until_cancelled(
+        cancel_flag,
+        hermes_runtime::context_refs::expand_context_references(
+            &request.query,
+            root,
+            request.compression.context_window().map(|n| n as usize),
+            Some(&request.web.website_policy),
+        ),
     )
-    .await;
-    for warning in &expanded.warnings {
-        if json_mode {
-            emit(Event::Stdout(json_warning(warning)));
-        } else {
-            emit(Event::Stderr(format!("Warning: {warning}")));
+    .await
+    {
+        Some(expanded) => {
+            for warning in &expanded.warnings {
+                if json_mode {
+                    emit(Event::Stdout(json_warning(warning)));
+                } else {
+                    emit(Event::Stderr(format!("Warning: {warning}")));
+                }
+            }
+            if !expanded.expanded.is_empty() && !json_mode {
+                emit(Event::Stderr(format!(
+                    "Attached context: {}",
+                    expanded.expanded.join(", ")
+                )));
+            }
+            expanded.text
         }
-    }
-    if !expanded.expanded.is_empty() && !json_mode {
-        emit(Event::Stderr(format!(
-            "Attached context: {}",
-            expanded.expanded.join(", ")
-        )));
-    }
-    let effective_query = expanded.text;
+        None => request.query.clone(),
+    };
 
     let mut receiving = true;
     let outcome = {
         let turn = async {
             let mut approve = approve;
-            let mut compaction = history
-                .compact(
+            let mut compaction = hermes_runtime::turn::until_cancelled(
+                cancel_flag,
+                history.compact(
                     home,
                     root,
                     &request.prompt,
@@ -1651,8 +1687,10 @@ where
                         query: &effective_query,
                     },
                     guard,
-                )
-                .await;
+                ),
+            )
+            .await
+            .unwrap_or(CompactionOutcome::Unchanged);
             let mut retried = false;
             loop {
                 if let CompactionOutcome::Skipped = compaction {
@@ -1759,7 +1797,9 @@ where
     };
     if !receiving || (!json_mode && !emit(Event::Stdout("\n".into()))) {
         if !shared_mcp {
-            mcp.shutdown().await;
+            if let Some(mcp) = mcp {
+                mcp.shutdown().await;
+            }
         }
         return Err("chat output was interrupted".into());
     }
@@ -1792,16 +1832,53 @@ where
                 }
             }
             if !shared_mcp {
-                mcp.shutdown().await;
+                if let Some(mcp) = mcp {
+                    mcp.shutdown().await;
+                }
             }
             if json_mode {
                 emit(Event::Stdout(json_done(0, "completed")));
             }
             Ok(0)
         }
-        TurnOutcome::Interrupted(_) => {
+        TurnOutcome::Interrupted(turn) => {
+            if cancel_flag.is_some() {
+                let saved_id = if let Some(mut writer) = writer {
+                    match block_in_place(|| writer.save(&turn, root)) {
+                        Ok(id) => Some(id),
+                        Err(error) => {
+                            emit(Event::Stderr(format!(
+                                "Could not save the session: {error}"
+                            )));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let (input, output) = turn.usage();
+                if json_mode {
+                    let mut fields = serde_json::Map::new();
+                    fields.insert("input_tokens".into(), serde_json::json!(input));
+                    fields.insert("output_tokens".into(), serde_json::json!(output));
+                    emit(Event::Stdout(json_event("usage", fields)));
+                } else if request.state_scope.is_some() {
+                    emit(Event::Stderr(format!("Usage: {input} {output}")));
+                }
+                if let Some(id) = saved_id {
+                    if json_mode {
+                        let mut fields = serde_json::Map::new();
+                        fields.insert("id".into(), serde_json::json!(id));
+                        emit(Event::Stdout(json_event("session", fields)));
+                    } else {
+                        emit(Event::Stderr(format!("Session: {id}")));
+                    }
+                }
+            }
             if !shared_mcp {
-                mcp.shutdown().await;
+                if let Some(mcp) = mcp {
+                    mcp.shutdown().await;
+                }
             }
             if json_mode {
                 emit(Event::Stdout(json_done(130, "interrupted")));
@@ -1842,7 +1919,9 @@ where
                 }
             }
             if !shared_mcp {
-                mcp.shutdown().await;
+                if let Some(mcp) = mcp {
+                    mcp.shutdown().await;
+                }
             }
             if json_mode {
                 emit(Event::Stdout(json_done(1, "iteration_limit")));

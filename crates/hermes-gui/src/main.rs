@@ -1,3 +1,4 @@
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 //! `hsr-gui`: standalone GPUI desktop application for Hermes Agent backed by the shared
 //! cross-platform local session owner (`hsr owner`, protocol v2).
 
@@ -1020,13 +1021,7 @@ impl HermesAppView {
                     return;
                 }
                 "yolo" => {
-                    self.state.yolo = !self.state.yolo;
-                    self.state.status_message = if self.state.yolo {
-                        "YOLO enabled".into()
-                    } else {
-                        "YOLO disabled".into()
-                    };
-                    cx.notify();
+                    self.toggle_yolo(cx);
                     return;
                 }
                 "undo" => {
@@ -1153,6 +1148,20 @@ impl HermesAppView {
             self.workspace_root.clone(),
             self.state.yolo,
         );
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_yolo(&mut self, cx: &mut Context<Self>) {
+        self.state.yolo = !self.state.yolo;
+        self.state.status_message = if self.state.yolo {
+            "YOLO enabled".into()
+        } else {
+            "YOLO disabled".into()
+        };
+        if let Some(tid) = self.state.active_turn_id.clone() {
+            self.client
+                .set_yolo(self.state.active_profile.clone(), tid, self.state.yolo);
+        }
         cx.notify();
     }
 
@@ -2451,8 +2460,7 @@ impl Render for HermesAppView {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|view, _, _, cx| {
-                                                    view.state.yolo = !view.state.yolo;
-                                                    cx.notify();
+                                                    view.toggle_yolo(cx);
                                                 }),
                                             ),
                                     )
@@ -2765,7 +2773,27 @@ where
     })
 }
 
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_cli() {
+    let Some(first) = std::env::args_os().nth(1) else {
+        return;
+    };
+    if first == "owner" || first == "__embedded-python" {
+        return;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
 fn main() -> std::process::ExitCode {
+    #[cfg(target_os = "windows")]
+    attach_parent_console_if_cli();
     if let Some(code) = hermes_cli::try_run_embedded_subcommand() {
         return code;
     }
