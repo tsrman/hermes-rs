@@ -163,9 +163,11 @@ if (-not $SkipSkills) {
             $syncArgs += '--force'
         }
         Write-Host "Syncing skills offline..." -ForegroundColor Cyan
-        & $destExe @syncArgs
-        if ($LASTEXITCODE -ne 0) {
-            throw "Offline skills sync failed with exit code $LASTEXITCODE."
+        # hsr-gui.exe uses the Windows GUI subsystem (no console window), so Start-Process -Wait
+        # ensures PowerShell waits synchronously and returns the real exit code.
+        $syncProc = Start-Process -FilePath $destExe -ArgumentList $syncArgs -Wait -NoNewWindow -PassThru
+        if ($syncProc.ExitCode -ne 0) {
+            throw "Offline skills sync failed with exit code $($syncProc.ExitCode)."
         }
     } else {
         Write-Warning "No bundled or custom skills found next to install-gui.ps1; skipped skills sync."

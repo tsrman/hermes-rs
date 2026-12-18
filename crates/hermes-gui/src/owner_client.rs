@@ -363,6 +363,17 @@ impl OwnerClient {
         });
     }
 
+    pub fn set_yolo(&self, profile: PathBuf, turn_id: String, enabled: bool) {
+        let tx = self.sender(Request::Conversation(self.revisions.view));
+        self.runtime().spawn(async move {
+            if let Err(err) =
+                send_v2_command(&profile, GuiCommand::SetYolo { turn_id, enabled }).await
+            {
+                let _ = tx.send(BackendUpdate::Error(err));
+            }
+        });
+    }
+
     pub fn respond_approval(
         &self,
         profile: PathBuf,

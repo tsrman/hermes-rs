@@ -686,6 +686,10 @@ pub enum GuiCommand {
     CancelTurn {
         turn_id: String,
     },
+    SetYolo {
+        turn_id: String,
+        enabled: bool,
+    },
     RespondApproval {
         turn_id: String,
         approval_id: u64,
@@ -1218,6 +1222,37 @@ impl TurnHub {
         if let Some(tx) = st.cancel_tx.take() {
             let _ = tx.send(());
         }
+        if let Some((approval_id, _, tx)) = st.pending_approval.take() {
+            let _ = tx.send(ApprovalDecision::Denied);
+            st.publish(TurnStreamEvent::ApprovalResolved { approval_id });
+        }
+        Ok(())
+    }
+
+    pub fn set_yolo(&self, turn_id: &str, enabled: bool) -> Result<(), String> {
+        let turn = self
+            .registry()
+            .turns
+            .get(turn_id)
+            .cloned()
+            .ok_or_else(|| format!("Unknown turn_id '{turn_id}'"))?;
+        let mut st = lock_unpoisoned(&turn);
+        if let Some(policy) = st.policy.as_ref() {
+            policy.set_approve_all(enabled);
+            if enabled {
+                let should_auto_approve =
+                    st.pending_approval.as_ref().is_some_and(|(_, req, _)| {
+                        req.action != crate::file_tools::ApprovalAction::Clarify
+                            && policy.decide(req) == crate::approval_policy::Verdict::Allow
+                    });
+                if should_auto_approve {
+                    if let Some((approval_id, _, tx)) = st.pending_approval.take() {
+                        let _ = tx.send(ApprovalDecision::Approved);
+                        st.publish(TurnStreamEvent::ApprovalResolved { approval_id });
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1700,5 +1735,48 @@ mod tests {
             ev.event,
             TurnStreamEvent::ApprovalResolved { approval_id: 1 }
         )));
+    }
+
+    #[tokio::test]
+    async fn toggling_yolo_mid_turn_updates_policy_and_auto_approves_pending_request() {
+        let policy = Arc::new(crate::approval_policy::ApprovalPolicy::new(
+            crate::approval_policy::ApprovalSettings::default(),
+        ));
+        assert!(!policy.approves_all());
+        let hub = TurnHub::new();
+        let handle =
+            hub.create_turn_with_policy(None, "run tool".into(), Some(Arc::clone(&policy)));
+        let turn_id = handle.turn_id();
+        let (emitter, _cancel) = handle.split();
+
+        let waiter = emitter.request_approval_guarded(ApprovalRequest {
+            target: "/tmp/proj".into(),
+            content: "rm -rf build".into(),
+            action: ApprovalAction::RunCommand,
+            timeout_secs: 60,
+            argv: None,
+        });
+        hub.set_yolo(&turn_id, true).unwrap();
+        assert!(policy.approves_all());
+        assert_eq!(waiter.wait().await, ApprovalDecision::Approved);
+
+        // Hardline-denied requests must NOT be auto-approved by set_yolo(true).
+        let hardline_waiter = emitter.request_approval_guarded(ApprovalRequest {
+            target: "/tmp/proj".into(),
+            content: "rm -rf /".into(),
+            action: ApprovalAction::RunCommand,
+            timeout_secs: 60,
+            argv: None,
+        });
+        hub.set_yolo(&turn_id, true).unwrap();
+        assert!(hub
+            .active_turns()
+            .iter()
+            .any(|t| t.turn_id == turn_id && t.has_pending_approval));
+        drop(hardline_waiter);
+
+        // Toggling YOLO off mid-turn disables approve_all immediately.
+        hub.set_yolo(&turn_id, false).unwrap();
+        assert!(!policy.approves_all());
     }
 }

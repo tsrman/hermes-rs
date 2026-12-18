@@ -315,7 +315,7 @@ impl ApprovalPolicy {
     }
 
     pub fn approves_all(&self) -> bool {
-        self.settings.approve_all || self.approve_all.load(std::sync::atomic::Ordering::Relaxed)
+        self.approve_all.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -838,6 +838,7 @@ fn persist_allowlist(dir: &Path, keys: &[String]) -> Result<(), String> {
 impl ApprovalPolicy {
     pub fn new(settings: ApprovalSettings) -> Self {
         let permanent = settings.command_allowlist.iter().cloned().collect();
+        let approve_all = settings.approve_all;
         let approve_code_always = settings.code_mode == CodeApprovalMode::Off;
         let approve_edits_always = settings.approve_edits;
         let approve_skills_always = !settings.skills_ask;
@@ -845,7 +846,7 @@ impl ApprovalPolicy {
             settings,
             grants: Mutex::new(Grants::default()),
             permanent: Mutex::new(permanent),
-            approve_all: std::sync::atomic::AtomicBool::new(false),
+            approve_all: std::sync::atomic::AtomicBool::new(approve_all),
             approve_code_always: std::sync::atomic::AtomicBool::new(approve_code_always),
             approve_edits_always: std::sync::atomic::AtomicBool::new(approve_edits_always),
             approve_skills_always: std::sync::atomic::AtomicBool::new(approve_skills_always),
