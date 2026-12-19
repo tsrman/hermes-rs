@@ -3797,6 +3797,10 @@ mod tests {
             media[0]
         );
         assert!(media[0].is_file());
-        assert!(rendered.contains(&format!("MEDIA:{}", media[0].display())));
+        let parsed: Value = serde_json::from_str(&rendered).expect("valid JSON");
+        assert!(parsed["result"]
+            .as_str()
+            .expect("result string")
+            .contains(&format!("MEDIA:{}", media[0].display())));
     }
 }
