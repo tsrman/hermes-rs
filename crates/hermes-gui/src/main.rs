@@ -917,6 +917,11 @@ impl HermesAppView {
         {
             return;
         }
+        if !text.is_empty() {
+            self.state.record_prompt(&text);
+        } else {
+            self.state.reset_history_nav();
+        }
         self.state.composer_input.clear();
         self.state.palette_index = 0;
         self.state.palette_dismissed = false;
@@ -1288,7 +1293,9 @@ impl HermesAppView {
                     if let Some(buf) = self.active_buffer_mut() {
                         buf.insert_str(&text);
                     }
-                    if self.input_target == InputTarget::Search {
+                    if self.input_target == InputTarget::Composer {
+                        self.state.reset_history_nav();
+                    } else if self.input_target == InputTarget::Search {
                         self.client.list_sessions(
                             self.state.active_profile.clone(),
                             self.state.search_input.as_str().to_owned(),
@@ -1325,7 +1332,9 @@ impl HermesAppView {
             if let Some(buf) = self.active_buffer_mut() {
                 buf.clear();
             }
-            if self.input_target == InputTarget::Search {
+            if self.input_target == InputTarget::Composer {
+                self.state.reset_history_nav();
+            } else if self.input_target == InputTarget::Search {
                 self.client
                     .list_sessions(self.state.active_profile.clone(), String::new());
             }
@@ -1384,7 +1393,9 @@ impl HermesAppView {
                 if let Some(buf) = self.active_buffer_mut() {
                     buf.delete_selection();
                 }
-                if self.input_target == InputTarget::Search {
+                if self.input_target == InputTarget::Composer {
+                    self.state.reset_history_nav();
+                } else if self.input_target == InputTarget::Search {
                     self.client.list_sessions(
                         self.state.active_profile.clone(),
                         self.state.search_input.as_str().to_owned(),
@@ -1451,6 +1462,17 @@ impl HermesAppView {
         }
 
         match key {
+            "up" => {
+                if self.input_target == InputTarget::Composer && self.state.history_up(mods.shift) {
+                    cx.notify();
+                }
+            }
+            "down" => {
+                if self.input_target == InputTarget::Composer && self.state.history_down(mods.shift)
+                {
+                    cx.notify();
+                }
+            }
             "left" => {
                 if let Some(buf) = self.active_buffer_mut() {
                     buf.move_left(mods.shift);
@@ -1481,6 +1503,7 @@ impl HermesAppView {
                         if self.input_target == InputTarget::Composer {
                             self.state.palette_dismissed = false;
                             self.state.palette_index = 0;
+                            self.state.reset_history_nav();
                         } else if self.input_target == InputTarget::Search {
                             self.client.list_sessions(
                                 self.state.active_profile.clone(),
@@ -1497,6 +1520,7 @@ impl HermesAppView {
                         if self.input_target == InputTarget::Composer {
                             self.state.palette_dismissed = false;
                             self.state.palette_index = 0;
+                            self.state.reset_history_nav();
                         } else if self.input_target == InputTarget::Search {
                             self.client.list_sessions(
                                 self.state.active_profile.clone(),
@@ -1511,6 +1535,7 @@ impl HermesAppView {
                 InputTarget::Composer => {
                     if mods.shift {
                         self.state.composer_input.insert_char('\n');
+                        self.state.reset_history_nav();
                         cx.notify();
                     } else {
                         self.send_composer(cx);
@@ -1562,6 +1587,7 @@ impl HermesAppView {
                     if self.input_target == InputTarget::Composer {
                         self.state.palette_dismissed = false;
                         self.state.palette_index = 0;
+                        self.state.reset_history_nav();
                     } else if self.input_target == InputTarget::Search {
                         self.client.list_sessions(
                             self.state.active_profile.clone(),

@@ -141,6 +141,59 @@ impl TextBuffer {
         self.anchor = None;
     }
 
+    pub fn set_text(&mut self, s: &str) {
+        self.text.clear();
+        self.text.push_str(s);
+        self.cursor = self.text.len();
+        self.anchor = None;
+    }
+
+    pub fn has_line_above(&self) -> bool {
+        self.text[..self.cursor.min(self.text.len())].contains('\n')
+    }
+
+    pub fn has_line_below(&self) -> bool {
+        self.text[self.cursor.min(self.text.len())..].contains('\n')
+    }
+
+    pub fn move_line_up(&mut self, extend: bool) -> bool {
+        let cur = self.cursor.min(self.text.len());
+        let Some(cur_line_start_nl) = self.text[..cur].rfind('\n') else {
+            return false;
+        };
+        let col_chars = self.text[cur_line_start_nl + 1..cur].chars().count();
+        let prev_line_start = self.text[..cur_line_start_nl]
+            .rfind('\n')
+            .map_or(0, |idx| idx + 1);
+        let prev_line = &self.text[prev_line_start..cur_line_start_nl];
+        let offset = prev_line
+            .char_indices()
+            .nth(col_chars)
+            .map_or(prev_line.len(), |(idx, _)| idx);
+        self.set_cursor(prev_line_start + offset, extend);
+        true
+    }
+
+    pub fn move_line_down(&mut self, extend: bool) -> bool {
+        let cur = self.cursor.min(self.text.len());
+        let Some(rel_nl) = self.text[cur..].find('\n') else {
+            return false;
+        };
+        let cur_line_start = self.text[..cur].rfind('\n').map_or(0, |idx| idx + 1);
+        let col_chars = self.text[cur_line_start..cur].chars().count();
+        let next_line_start = cur + rel_nl + 1;
+        let next_line_end = self.text[next_line_start..]
+            .find('\n')
+            .map_or(self.text.len(), |idx| next_line_start + idx);
+        let next_line = &self.text[next_line_start..next_line_end];
+        let offset = next_line
+            .char_indices()
+            .nth(col_chars)
+            .map_or(next_line.len(), |(idx, _)| idx);
+        self.set_cursor(next_line_start + offset, extend);
+        true
+    }
+
     pub fn replace_range_to_cursor(&mut self, start: usize, replacement: &str) {
         let clamped = start.min(self.cursor);
         if self.text.is_char_boundary(clamped) && self.text.is_char_boundary(self.cursor) {
@@ -328,5 +381,44 @@ mod tests {
         assert_eq!(buf.selected_text(), Some("hello  done"));
         assert!(buf.delete());
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn moves_cursor_across_multiline_utf8_lines() {
+        let mut buf = TextBuffer::new();
+        buf.set_text("первая строка\nвторая\nтретья длинная");
+        assert!(buf.has_line_above());
+        assert!(!buf.has_line_below());
+
+        // From end of line 3 (col 14) up to line 2 clamps to end of "вторая".
+        assert!(buf.move_line_up(false));
+        assert_eq!(
+            buf.split_at_cursor(),
+            ("первая строка\nвторая", "\nтретья длинная")
+        );
+        assert!(buf.has_line_above());
+        assert!(buf.has_line_below());
+
+        // Up again to line 1 at char col 6 ("первая").
+        assert!(buf.move_line_up(false));
+        assert_eq!(
+            buf.split_at_cursor(),
+            ("первая", " строка\nвторая\nтретья длинная")
+        );
+        assert!(!buf.has_line_above());
+        assert!(!buf.move_line_up(false));
+
+        // Down to line 2 then line 3 preserving col 6.
+        assert!(buf.move_line_down(false));
+        assert_eq!(
+            buf.split_at_cursor(),
+            ("первая строка\nвторая", "\nтретья длинная")
+        );
+        assert!(buf.move_line_down(false));
+        assert_eq!(
+            buf.split_at_cursor(),
+            ("первая строка\nвторая\nтретья", " длинная")
+        );
+        assert!(!buf.move_line_down(false));
     }
 }
