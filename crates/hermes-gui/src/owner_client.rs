@@ -69,6 +69,11 @@ pub enum BackendUpdate {
         message: String,
         connected: bool,
     },
+    McpResult {
+        profile: PathBuf,
+        is_error: bool,
+        message: String,
+    },
     ConversationError(String),
     Error(String),
 }
@@ -447,6 +452,50 @@ impl OwnerClient {
                         is_error: true,
                         message: err,
                         connected: false,
+                    });
+                }
+                _ => {}
+            }
+        });
+    }
+
+    pub fn mcp_command(&self, profile: PathBuf, argument: String) {
+        let tx = self.sender(Request::Profile);
+        self.runtime().spawn(async move {
+            if let Err(err) = ensure_owner_running(&profile).await {
+                let _ = tx.send(BackendUpdate::McpResult {
+                    profile,
+                    is_error: true,
+                    message: err,
+                });
+                return;
+            }
+            match send_v2_command_with_timeout(
+                &profile,
+                GuiCommand::Mcp { argument },
+                Duration::from_secs(30),
+            )
+            .await
+            {
+                Ok(GuiReply::McpResult { is_error, message }) => {
+                    let _ = tx.send(BackendUpdate::McpResult {
+                        profile,
+                        is_error,
+                        message,
+                    });
+                }
+                Ok(GuiReply::Error { message }) => {
+                    let _ = tx.send(BackendUpdate::McpResult {
+                        profile,
+                        is_error: true,
+                        message,
+                    });
+                }
+                Err(err) => {
+                    let _ = tx.send(BackendUpdate::McpResult {
+                        profile,
+                        is_error: true,
+                        message: err,
                     });
                 }
                 _ => {}

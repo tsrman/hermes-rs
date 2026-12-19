@@ -23,10 +23,10 @@ use std::time::Duration;
 #[cfg(target_os = "windows")]
 use gpui::WindowControlArea;
 use gpui::{
-    div, prelude::*, px, rgb, size, App, Application, Bounds, ClipboardEntry, ClipboardItem,
+    div, img, prelude::*, px, rgb, size, App, Application, Bounds, ClipboardEntry, ClipboardItem,
     Context, ExternalPaths, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, PathPromptOptions, Pixels, Point, ScrollHandle, ScrollWheelEvent, SharedString,
-    TitlebarOptions, Window, WindowBounds, WindowOptions,
+    MouseMoveEvent, ObjectFit, PathPromptOptions, Pixels, Point, ScrollHandle, ScrollWheelEvent,
+    SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions,
 };
 use hermes_runtime::config::profile_home;
 use hermes_runtime::local_owner::ApprovalScope;
@@ -301,6 +301,23 @@ impl HermesAppView {
                             "Browser command failed".into()
                         } else {
                             "Browser status updated".into()
+                        };
+                    }
+                }
+                BackendUpdate::McpResult {
+                    profile,
+                    is_error,
+                    message,
+                } => {
+                    if profile == self.state.active_profile {
+                        self.state.feed.push(FeedRow::Notice {
+                            is_error,
+                            text: message,
+                        });
+                        self.state.status_message = if is_error {
+                            "MCP command failed".into()
+                        } else {
+                            "MCP status updated".into()
                         };
                     }
                 }
@@ -949,7 +966,7 @@ impl HermesAppView {
                 "help" => {
                     self.state.feed.push(FeedRow::Notice {
                         is_error: false,
-                        text: "Commands: /cd [dir], /attach [file], /browser [connect [url|port|--launch|--headless|--save] | status | disconnect], /setup, /new (/reset), /clear, /undo, /skills [search], /yolo, /<skill-name> [args]\nShortcuts: @file:path[:a-b], @folder:dir, @diff, @staged, @git:N, @url:https://..., !<shell cmd>, Ctrl+P palette, drag & drop files/folders".into(),
+                        text: "Commands: /cd [dir], /attach [file], /browser [connect [url|port|--launch|--headless|--save] | status | disconnect], /mcp [list | reload | enable <name> | disable <name>], /setup, /new (/reset), /clear, /undo, /skills [search], /yolo, /<skill-name> [args]\nShortcuts: @file:path[:a-b], @folder:dir, @diff, @staged, @git:N, @url:https://..., !<shell cmd>, Ctrl+P palette, drag & drop files/folders".into(),
                     });
                     cx.notify();
                     return;
@@ -1006,6 +1023,20 @@ impl HermesAppView {
                     self.state.status_message = "Running /browser…".into();
                     self.client
                         .browser_command(self.state.active_profile.clone(), arg.to_owned());
+                    cx.notify();
+                    return;
+                }
+                "mcp" => {
+                    self.state.status_message = "Running /mcp…".into();
+                    self.client
+                        .mcp_command(self.state.active_profile.clone(), arg.to_owned());
+                    cx.notify();
+                    return;
+                }
+                "reload" if arg.eq_ignore_ascii_case("mcp") => {
+                    self.state.status_message = "Reloading MCP…".into();
+                    self.client
+                        .mcp_command(self.state.active_profile.clone(), "reload".into());
                     cx.notify();
                     return;
                 }
@@ -1801,6 +1832,73 @@ impl Render for HermesAppView {
                         active_feed_sel,
                         cx,
                     );
+                    let assistant_media: Vec<_> = crate::state::extract_media_image_paths(text)
+                        .into_iter()
+                        .filter(|p| p.is_file())
+                        .map(|path| {
+                            let label = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("image")
+                                .to_owned();
+                            let copy_path = path.display().to_string();
+                            div()
+                                .mt_1()
+                                .p_2()
+                                .rounded_md()
+                                .bg(rgb(0x10141c))
+                                .border_1()
+                                .border_color(border)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(text_dim)
+                                                .child(SharedString::from(label)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .bg(rgb(0x1d2432))
+                                                .text_xs()
+                                                .text_color(accent)
+                                                .child("Copy path")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |view, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                copy_path.clone(),
+                                                            ),
+                                                        );
+                                                        view.state.status_message =
+                                                            "Copied image path to clipboard".into();
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    img(path)
+                                        .max_w(px(640.0))
+                                        .max_h(px(420.0))
+                                        .rounded_sm()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                                .into_any_element()
+                        })
+                        .collect();
                     div()
                         .w_full()
                         .flex_shrink_0()
@@ -1886,7 +1984,8 @@ impl Render for HermesAppView {
                                                 ),
                                         ),
                                 )
-                                .children(blocks),
+                                .children(blocks)
+                                .children(assistant_media),
                         )
                         .into_any_element()
                 }
@@ -1895,6 +1994,7 @@ impl Render for HermesAppView {
                     detail,
                     summary,
                     live_output,
+                    media_paths,
                     state,
                 } => {
                     let (icon, col) = match state {
@@ -1954,6 +2054,73 @@ impl Render for HermesAppView {
                     } else {
                         Vec::new()
                     };
+                    let media_children: Vec<_> = media_paths
+                        .iter()
+                        .filter(|p| p.is_file())
+                        .map(|path| {
+                            let label = path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("preview")
+                                .to_owned();
+                            let copy_path = path.display().to_string();
+                            div()
+                                .mt_1()
+                                .p_2()
+                                .rounded_md()
+                                .bg(rgb(0x10141c))
+                                .border_1()
+                                .border_color(border)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_row()
+                                        .justify_between()
+                                        .items_center()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(text_dim)
+                                                .child(SharedString::from(label)),
+                                        )
+                                        .child(
+                                            div()
+                                                .px_2()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .bg(rgb(0x1d2432))
+                                                .text_xs()
+                                                .text_color(accent)
+                                                .child("Copy path")
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |view, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                copy_path.clone(),
+                                                            ),
+                                                        );
+                                                        view.state.status_message =
+                                                            "Copied image path to clipboard".into();
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    img(path.clone())
+                                        .max_w(px(640.0))
+                                        .max_h(px(420.0))
+                                        .rounded_sm()
+                                        .object_fit(ObjectFit::Contain),
+                                )
+                                .into_any_element()
+                        })
+                        .collect();
                     div()
                         .w_full()
                         .min_w(px(0.0))
@@ -1988,7 +2155,8 @@ impl Render for HermesAppView {
                                         .text_color(col)
                                         .child(SharedString::from(line)),
                                 )
-                                .children(preview_children),
+                                .children(preview_children)
+                                .children(media_children),
                         )
                         .into_any_element()
                 }

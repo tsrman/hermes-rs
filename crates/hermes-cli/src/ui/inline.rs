@@ -924,6 +924,7 @@ pub async fn run(
                                     }
                                     true
                                 }
+                                ParsedStderr::ToolMedia { .. } => true,
                                 ParsedStderr::Reasoning(text) => {
                                     if styled && !has_printed_text {
                                         if let Some(last) = text

@@ -1722,6 +1722,7 @@ where
                                 | TurnEvent::Reasoning(_)
                                 | TurnEvent::ToolCallProgress { .. }
                                 | TurnEvent::ToolOutput { .. }
+                                | TurnEvent::ToolMedia { .. }
                         ) && (json_mode || !detailed)
                         {
                             return;
@@ -1940,7 +1941,8 @@ fn format_json_event(event: TurnEvent<'_>) -> Event {
         }
         TurnEvent::Reasoning(_)
         | TurnEvent::ToolCallProgress { .. }
-        | TurnEvent::ToolOutput { .. } => String::new(),
+        | TurnEvent::ToolOutput { .. }
+        | TurnEvent::ToolMedia { .. } => String::new(),
         TurnEvent::Fallback { model, reason } => {
             fields.insert("model".into(), serde_json::json!(model));
             if !reason.is_empty() {
@@ -2000,6 +2002,10 @@ fn format_event(event: TurnEvent<'_>, detailed: bool) -> Event {
         TurnEvent::ToolOutput { name, text } => Event::Stderr(format!(
             "Tool output: {name:?}\t{}",
             serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into())
+        )),
+        TurnEvent::ToolMedia { name, path } => Event::Stderr(format!(
+            "Tool media: {name:?}\t{}",
+            serde_json::to_string(path).unwrap_or_else(|_| "\"\"".into())
         )),
         TurnEvent::ToolFinished {
             name,

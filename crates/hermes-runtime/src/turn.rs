@@ -735,12 +735,60 @@ fn summarize_tool_result(
     }
 }
 
+const MAX_MCP_MULTIMODAL_IMAGES: usize = 4;
+const MAX_MCP_MULTIMODAL_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+
 fn apply_ephemeral_prompt(base: &str, ephemeral: Option<&str>) -> String {
     match ephemeral.map(str::trim).filter(|s| !s.is_empty()) {
         Some(extra) if base.is_empty() => extra.to_owned(),
         Some(extra) => format!("{base}\n\n{extra}"),
         None => base.to_owned(),
     }
+}
+
+fn apply_mcp_instructions(base: &str, instructions: &[(String, String)]) -> String {
+    if instructions.is_empty() {
+        return base.to_owned();
+    }
+    let mut section = String::from(
+        "## MCP Server Instructions\nFollow these instructions from connected MCP servers when using their tools:",
+    );
+    let mut added = false;
+    for (server, text) in instructions {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        added = true;
+        section.push_str("\n\n### ");
+        section.push_str(server);
+        section.push('\n');
+        section.push_str(trimmed);
+    }
+    if !added {
+        return base.to_owned();
+    }
+    if base.is_empty() {
+        section
+    } else {
+        format!("{base}\n\n{section}")
+    }
+}
+
+fn build_mcp_multimodal_image(tool_name: &str, path: &Path) -> Option<Value> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MCP_MULTIMODAL_IMAGE_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let mime = crate::file_tools::detect_image_mime(&bytes)?;
+    let b64 = crate::providers::oauth::base64_encode(&bytes);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+    Some(json!({
+        "data_url": format!("data:{mime};base64,{b64}"),
+        "media_type": mime,
+        "label": format!("Image from {tool_name} ({file_name})"),
+    }))
 }
 
 /// Execute a bounded `sampling/createMessage` request from an opt-in MCP server using the
@@ -1024,6 +1072,11 @@ pub enum TurnEvent<'a> {
         name: &'a str,
         text: &'a str,
     },
+    /// Verified local image/media artifact produced by a tool call (e.g. MCP `image` block).
+    ToolMedia {
+        name: &'a str,
+        path: &'a str,
+    },
     ToolFinished {
         name: &'a str,
         call_id: &'a str,
@@ -1265,9 +1318,16 @@ where
         Some(prompt) => prompt.to_owned(),
         None => primary.system_prompt(saved_prompt),
     };
+    let mcp_instructions = options
+        .mcp
+        .map(McpClients::server_instructions)
+        .unwrap_or_default();
     let wire_prompt = |base: &str| match options.system_prompt_override {
         Some(_) => base.to_owned(),
-        None => apply_ephemeral_prompt(base, options.ephemeral_system_prompt),
+        None => {
+            let prompt = apply_ephemeral_prompt(base, options.ephemeral_system_prompt);
+            apply_mcp_instructions(&prompt, &mcp_instructions)
+        }
     };
     let (mut messages, original) = match &history.compaction {
         Some(compaction) => (compaction.replay(&history.messages), Some(history.messages)),
@@ -1676,6 +1736,7 @@ where
                 Some(mcp) if name.starts_with("mcp__") => mcp.owns(&name).then_some(()),
                 _ => None,
             };
+            let mut tool_media_paths: Vec<std::path::PathBuf> = Vec::new();
             let running = async {
                 if let Some(answer) = bridged {
                     answer
@@ -1771,8 +1832,10 @@ where
                                     Some(elicit_tx),
                                 );
                                 let mut call_fut = std::pin::pin!(mcp
-                                    .call_with_callbacks(&name, &arguments, &call.id, callbacks,));
-                                let out = loop {
+                                    .call_with_callbacks_and_media(
+                                        &name, &arguments, &call.id, callbacks,
+                                    ));
+                                let (out, media_paths) = loop {
                                     tokio::select! {
                                         biased;
                                         Some(chunk) = out_rx.recv() => {
@@ -1807,6 +1870,7 @@ where
                                         });
                                     }
                                 }
+                                tool_media_paths = media_paths;
                                 out
                             }
                         }
@@ -1868,6 +1932,13 @@ where
                     "status": "cancelled",
                 }),
             };
+            if !options.image_input_mode_text && !tool_media_paths.is_empty() {
+                for path in tool_media_paths.iter().take(MAX_MCP_MULTIMODAL_IMAGES) {
+                    if let Some(img) = build_mcp_multimodal_image(&name, path) {
+                        attached_images.push(img);
+                    }
+                }
+            }
             // Strip internal multimodal image envelopes before persisting or feeding tool JSON,
             // and attach the images natively as a follow-up multimodal user turn on `sent` unless
             // `agent.image_input_mode == "text"` suppresses inline multimodal tool attachments.
@@ -1930,6 +2001,15 @@ where
             let tool_message = json!({"role": "tool", "tool_call_id": call.id, "content": content});
             sent.push(tool_message.clone());
             messages.push(tool_message);
+            for media_path in &tool_media_paths {
+                let path_str = media_path.to_string_lossy();
+                if !path_str.is_empty() {
+                    on_event(TurnEvent::ToolMedia {
+                        name: &name,
+                        path: &path_str,
+                    });
+                }
+            }
             let finish_summary =
                 summarize_tool_result(&name, &structured, succeeded, options.keep_phone_numbers);
             on_event(TurnEvent::ToolFinished {
@@ -2340,5 +2420,44 @@ mod tests {
         });
         let summary = super::summarize_tool_result("execute_code", &payload, false, false).unwrap();
         assert_eq!(summary, "exit 1 · KeyError: 'Лист1'");
+    }
+
+    #[test]
+    fn apply_mcp_instructions_appends_connected_server_guidance() {
+        assert_eq!(
+            super::apply_mcp_instructions("Base prompt", &[]),
+            "Base prompt"
+        );
+        let combined = super::apply_mcp_instructions(
+            "Base prompt",
+            &[("a3_ds".into(), "Call ds_overview first.".into())],
+        );
+        assert!(combined.starts_with("Base prompt\n\n## MCP Server Instructions"));
+        assert!(combined.contains("### a3_ds\nCall ds_overview first."));
+    }
+
+    #[test]
+    fn build_mcp_multimodal_image_encodes_verified_png_as_data_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview.png");
+        let png = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+        ];
+        std::fs::write(&path, png).unwrap();
+        let img =
+            super::build_mcp_multimodal_image("mcp__a3_ds__ds_preview", &path).expect("valid png");
+        assert_eq!(img["media_type"], "image/png");
+        assert!(img["data_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(
+            img["label"],
+            "Image from mcp__a3_ds__ds_preview (preview.png)"
+        );
+
+        let not_img = dir.path().join("notes.txt");
+        std::fs::write(&not_img, b"plain text").unwrap();
+        assert!(super::build_mcp_multimodal_image("mcp__a3_ds__ds_preview", &not_img).is_none());
     }
 }

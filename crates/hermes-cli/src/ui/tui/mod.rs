@@ -1209,6 +1209,7 @@ pub(super) fn handle_turn_event(app: &mut TuiApp, state: &mut ReplState, ev: Cha
                     .or_insert_with(|| (Vec::new(), String::new()));
                 crate::ui::append_preview_lines(&mut entry.0, &mut entry.1, &text, 3);
             }
+            ParsedStderr::ToolMedia { .. } => {}
             ParsedStderr::ToolFinished {
                 name,
                 succeeded,
