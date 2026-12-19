@@ -620,6 +620,125 @@ async fn handle_v2(
             )
             .await
         }
+        GuiCommand::Mcp { argument } => {
+            let (is_error, message) = execute_gui_mcp_command(&home, &mcp_pool, &argument).await;
+            write_frame(&mut stream, &GuiReply::McpResult { is_error, message }).await
+        }
+    }
+}
+
+async fn execute_gui_mcp_command(
+    home: &Path,
+    mcp_pool: &hermes_runtime::mcp::McpPool,
+    argument: &str,
+) -> (bool, String) {
+    let trimmed = argument.trim();
+    let (sub, rest) = trimmed
+        .split_once(char::is_whitespace)
+        .map_or((trimmed, ""), |(s, r)| (s, r.trim()));
+    match sub.to_ascii_lowercase().as_str() {
+        "" | "list" | "status" => {
+            let active = mcp_pool.active_server_names().await;
+            match hermes_runtime::config::list_configured_mcp_servers(Some(home)) {
+                Ok(servers) if !servers.is_empty() => {
+                    let mut lines = vec![format!(
+                        "MCP servers ({} configured, {} warm in pool):",
+                        servers.len(),
+                        active.len()
+                    )];
+                    for s in servers {
+                        let state = if s.enabled { "enabled" } else { "disabled" };
+                        let warm = if active.iter().any(|a| a == &s.name) {
+                            ", connected"
+                        } else {
+                            ""
+                        };
+                        let defer = if s.defer { ", defer" } else { "" };
+                        lines.push(format!(
+                            "  {:<18} {:<8} {:<6} ({}{}{})  {}",
+                            s.name, state, s.transport, s.trust, defer, warm, s.target
+                        ));
+                    }
+                    lines.push(
+                        "Commands: /mcp reload | /mcp enable <name> | /mcp disable <name>".into(),
+                    );
+                    (false, lines.join("\n"))
+                }
+                Ok(_) => (
+                    false,
+                    "No MCP servers configured. Add entries under `mcp_servers:` in config.yaml, then run `/mcp reload`.".into(),
+                ),
+                Err(err) => (true, format!("Failed to read MCP configuration: {err}")),
+            }
+        }
+        "reload" => {
+            mcp_pool.shutdown().await;
+            match hermes_runtime::config::load_chat_settings(Some(home)) {
+                Ok(settings) => {
+                    let names: Vec<&str> = settings
+                        .mcp_servers
+                        .iter()
+                        .map(|s| s.name.as_str())
+                        .collect();
+                    let detail = if names.is_empty() {
+                        String::new()
+                    } else {
+                        format!(": {}", names.join(", "))
+                    };
+                    (
+                        false,
+                        format!(
+                            "Reloaded MCP configuration ({} enabled server(s){detail}); connections will re-establish on the next turn.",
+                            names.len()
+                        ),
+                    )
+                }
+                Err(err) => (true, format!("Failed to reload MCP configuration: {err}")),
+            }
+        }
+        "enable" | "disable" => {
+            let enable = sub.eq_ignore_ascii_case("enable");
+            if rest.is_empty() || rest.contains('.') || rest.contains(char::is_whitespace) {
+                return (
+                    true,
+                    format!(
+                        "Usage: /mcp {} <server-name>",
+                        if enable { "enable" } else { "disable" }
+                    ),
+                );
+            }
+            match hermes_runtime::config::list_configured_mcp_servers(Some(home)) {
+                Ok(servers) if servers.iter().any(|s| s.name == rest) => {
+                    let key = format!("mcp_servers.{rest}.enabled");
+                    match hermes_runtime::config::set_config_value(
+                        home,
+                        &key,
+                        if enable { "true" } else { "false" },
+                    ) {
+                        Ok(()) => {
+                            mcp_pool.shutdown().await;
+                            (
+                                false,
+                                format!(
+                                    "MCP server '{rest}' {}. Pool reset; changes take effect on the next turn.",
+                                    if enable { "enabled" } else { "disabled" }
+                                ),
+                            )
+                        }
+                        Err(err) => (true, format!("Failed to update config.yaml: {err}")),
+                    }
+                }
+                Ok(_) => (
+                    true,
+                    format!("MCP server '{rest}' is not defined under mcp_servers in config.yaml."),
+                ),
+                Err(err) => (true, format!("Failed to read MCP configuration: {err}")),
+            }
+        }
+        _ => (
+            true,
+            "Usage: /mcp [list | reload | enable <name> | disable <name>]".into(),
+        ),
     }
 }
 
@@ -642,6 +761,9 @@ async fn run_managed_turn(
                 }
                 ParsedStderr::ToolOutput { name, text } => {
                     emitter.emit(TurnStreamEvent::ToolOutput { name, text })
+                }
+                ParsedStderr::ToolMedia { name, path } => {
+                    emitter.emit(TurnStreamEvent::ToolMedia { name, path })
                 }
                 ParsedStderr::ToolFinished {
                     name,
@@ -881,6 +1003,47 @@ mod tests {
                 .any(|m| m.role == "assistant" && m.content.contains("Partial answer")),
             "saved transcript must keep partial assistant response: {messages:?}"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn execute_gui_mcp_command_lists_toggles_and_reloads_servers() {
+        let base = std::env::temp_dir().join(format!(
+            "hermes-owner-mcp-cmd-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(
+            base.join("config.yaml"),
+            "mcp_servers:\n  a3_ds:\n    command: node\n    args: ['server.mjs']\n",
+        )
+        .unwrap();
+        let pool = hermes_runtime::mcp::McpPool::new();
+
+        let (err, msg) = execute_gui_mcp_command(&base, &pool, "").await;
+        assert!(!err, "{msg}");
+        assert!(msg.contains("a3_ds") && msg.contains("enabled"), "{msg}");
+
+        let (err, msg) = execute_gui_mcp_command(&base, &pool, "disable a3_ds").await;
+        assert!(!err, "{msg}");
+        assert!(msg.contains("disabled"), "{msg}");
+
+        let (err, msg) = execute_gui_mcp_command(&base, &pool, "reload").await;
+        assert!(!err, "{msg}");
+        assert!(msg.contains("0 enabled server(s)"), "{msg}");
+
+        let (err, msg) = execute_gui_mcp_command(&base, &pool, "enable a3_ds").await;
+        assert!(!err, "{msg}");
+        assert!(msg.contains("enabled"), "{msg}");
+
+        let (err, msg) = execute_gui_mcp_command(&base, &pool, "enable missing").await;
+        assert!(err, "{msg}");
+        assert!(msg.contains("not defined"), "{msg}");
+
         let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -492,6 +492,10 @@ pub enum ParsedStderr {
         name: String,
         text: String,
     },
+    ToolMedia {
+        name: String,
+        path: String,
+    },
     ToolFinished {
         name: String,
         succeeded: bool,
@@ -629,6 +633,14 @@ pub fn parse_stderr_event(text: &str) -> ParsedStderr {
             let chunk =
                 serde_json::from_str::<String>(chunk_raw).unwrap_or_else(|_| chunk_raw.to_owned());
             return ParsedStderr::ToolOutput { name, text: chunk };
+        }
+    }
+    if let Some(raw) = text.strip_prefix("Tool media: ") {
+        if let Some((name_raw, path_raw)) = raw.split_once('\t') {
+            let name = unquote_debug_str(name_raw);
+            let path =
+                serde_json::from_str::<String>(path_raw).unwrap_or_else(|_| path_raw.to_owned());
+            return ParsedStderr::ToolMedia { name, path };
         }
     }
     if let Some(raw) = text.strip_prefix("Reasoning: ") {
@@ -1679,6 +1691,13 @@ mod tests {
             ParsedStderr::ToolOutput {
                 name: "terminal".into(),
                 text: "step 1\nstep 2\n".into(),
+            }
+        );
+        assert_eq!(
+            parse_stderr_event("Tool media: \"mcp__a3_ds__ds_preview\"\t\"/tmp/img_123.png\""),
+            ParsedStderr::ToolMedia {
+                name: "mcp__a3_ds__ds_preview".into(),
+                path: "/tmp/img_123.png".into(),
             }
         );
 

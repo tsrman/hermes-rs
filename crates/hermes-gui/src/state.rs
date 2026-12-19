@@ -32,6 +32,7 @@ pub enum FeedRow {
         detail: Option<String>,
         summary: Option<String>,
         live_output: Vec<String>,
+        media_paths: Vec<PathBuf>,
         state: ToolCardState,
     },
     Notice {
@@ -176,6 +177,10 @@ const GUI_SLASH_COMMANDS: &[(&str, &str)] = &[
     (
         "/browser",
         "connect or manage local CDP browser (connect [--launch] | status | disconnect)",
+    ),
+    (
+        "/mcp",
+        "list, reload, enable, or disable MCP servers (list | reload | enable <name> | disable <name>)",
     ),
     ("/setup", "open profile setup & provider settings"),
     ("/new", "start a new conversation"),
@@ -344,8 +349,10 @@ impl GuiState {
         } else {
             self.composer_input.clear();
             let mut text = item.replacement.clone();
-            if matches!(text.as_str(), "/skills" | "/cd" | "/attach" | "/browser")
-                || item.detail.starts_with("[skill]")
+            if matches!(
+                text.as_str(),
+                "/skills" | "/cd" | "/attach" | "/browser" | "/mcp"
+            ) || item.detail.starts_with("[skill]")
             {
                 text.push(' ');
             }
@@ -423,11 +430,13 @@ impl GuiState {
                 }
                 "tool" => {
                     let (state, summary) = summarize_tool_payload(&item.content);
+                    let media_paths = extract_tool_media_image_paths(&item.content);
                     self.feed.push(FeedRow::Tool {
                         name: item.tool_name.unwrap_or_else(|| "tool".into()),
                         detail: None,
                         summary: Some(summary),
                         live_output: Vec::new(),
+                        media_paths,
                         state,
                     });
                 }
@@ -539,8 +548,30 @@ impl GuiState {
                     detail,
                     summary: None,
                     live_output: Vec::new(),
+                    media_paths: Vec::new(),
                     state: ToolCardState::Running,
                 });
+            }
+            TurnStreamEvent::ToolMedia { name, path } => {
+                let candidate = PathBuf::from(path);
+                if is_renderable_image_path(&candidate) {
+                    if let Some(FeedRow::Tool { media_paths, .. }) =
+                        self.feed.iter_mut().rev().find(|row| {
+                            matches!(
+                                row,
+                                FeedRow::Tool {
+                                    name: n,
+                                    state: ToolCardState::Running,
+                                    ..
+                                } if n == &name
+                            )
+                        })
+                    {
+                        if media_paths.len() < 4 && !media_paths.contains(&candidate) {
+                            media_paths.push(candidate);
+                        }
+                    }
+                }
             }
             TurnStreamEvent::ToolOutput { name, text } => {
                 if let Some(FeedRow::Tool { live_output, .. }) =
@@ -601,6 +632,7 @@ impl GuiState {
                         detail: None,
                         summary,
                         live_output: Vec::new(),
+                        media_paths: Vec::new(),
                         state: target_state,
                     });
                 }
@@ -698,6 +730,71 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
         s.push('…');
         s
     }
+}
+
+fn is_renderable_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+            )
+        })
+}
+
+/// Extract local image file paths referenced by `MEDIA:<path>` lines in tool outputs or assistant replies.
+pub fn extract_media_image_paths(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim().trim_matches(['`', '"', '\'', '*', '_']);
+        if let Some(raw_path) = trimmed.strip_prefix("MEDIA:") {
+            let clean = raw_path
+                .trim()
+                .trim_end_matches(['`', '"', '\'', ',', ';', ')']);
+            if !clean.is_empty() {
+                let path = PathBuf::from(clean);
+                if is_renderable_image_path(&path) && !out.contains(&path) {
+                    out.push(path);
+                    if out.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_tool_media_image_paths(content: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut push_from_text = |text: &str| {
+        for path in extract_media_image_paths(text) {
+            if out.len() < 4 && !out.contains(&path) {
+                out.push(path);
+            }
+        }
+    };
+    if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(content) {
+        for key in ["result", "media", "output", "stdout"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                push_from_text(s);
+            }
+        }
+        if let Some(shots) = obj.get("screenshots").and_then(Value::as_array) {
+            for item in shots {
+                if let Some(s) = item.as_str() {
+                    let path = PathBuf::from(s.trim());
+                    if is_renderable_image_path(&path) && out.len() < 4 && !out.contains(&path) {
+                        out.push(path);
+                    }
+                }
+            }
+        }
+    } else {
+        push_from_text(content);
+    }
+    out
 }
 
 fn summarize_tool_payload(content: &str) -> (ToolCardState, String) {
@@ -995,6 +1092,7 @@ mod tests {
                 detail: Some("Cargo.toml".into()),
                 summary: Some("ok".into()),
                 live_output: Vec::new(),
+                media_paths: Vec::new(),
                 state: ToolCardState::Succeeded,
             }]
         );
@@ -1153,6 +1251,7 @@ mod tests {
                             .into()
                     ),
                     live_output: Vec::new(),
+                    media_paths: Vec::new(),
                     state: ToolCardState::Failed,
                 },
                 FeedRow::Tool {
@@ -1160,6 +1259,7 @@ mod tests {
                     detail: None,
                     summary: Some("hello world".into()),
                     live_output: Vec::new(),
+                    media_paths: Vec::new(),
                     state: ToolCardState::Succeeded,
                 },
                 FeedRow::Tool {
@@ -1167,6 +1267,7 @@ mod tests {
                     detail: None,
                     summary: Some("3 matching tool(s)".into()),
                     live_output: Vec::new(),
+                    media_paths: Vec::new(),
                     state: ToolCardState::Succeeded,
                 },
             ]
@@ -1236,5 +1337,63 @@ mod tests {
             },
         );
         assert_eq!(st.feed.len(), 1);
+    }
+
+    #[test]
+    fn tool_media_events_and_persisted_media_lines_populate_tool_card_previews() {
+        let mut st = GuiState::new(PathBuf::from("/tmp/profile-a"));
+        st.active_turn_id = Some("t-media".into());
+        st.apply_turn_event(
+            "t-media",
+            SequencedTurnEvent {
+                seq: 1,
+                event: TurnStreamEvent::ToolStarted {
+                    name: "mcp__a3_ds__ds_preview".into(),
+                    detail: None,
+                },
+            },
+        );
+        st.apply_turn_event(
+            "t-media",
+            SequencedTurnEvent {
+                seq: 2,
+                event: TurnStreamEvent::ToolMedia {
+                    name: "mcp__a3_ds__ds_preview".into(),
+                    path: "/tmp/profile-a/cache/images/img_abcdef012345.png".into(),
+                },
+            },
+        );
+        st.apply_turn_event(
+            "t-media",
+            SequencedTurnEvent {
+                seq: 3,
+                event: TurnStreamEvent::ToolFinished {
+                    name: "mcp__a3_ds__ds_preview".into(),
+                    succeeded: true,
+                    summary: None,
+                },
+            },
+        );
+        assert_eq!(
+            st.feed,
+            vec![FeedRow::Tool {
+                name: "mcp__a3_ds__ds_preview".into(),
+                detail: None,
+                summary: None,
+                live_output: Vec::new(),
+                media_paths: vec![PathBuf::from(
+                    "/tmp/profile-a/cache/images/img_abcdef012345.png"
+                )],
+                state: ToolCardState::Succeeded,
+            }]
+        );
+
+        let extracted = extract_media_image_paths(
+            "Страница: /tmp/preview.html\nMEDIA:/tmp/profile-a/cache/images/img_1.png\nMEDIA:/tmp/audio.ogg",
+        );
+        assert_eq!(
+            extracted,
+            vec![PathBuf::from("/tmp/profile-a/cache/images/img_1.png")]
+        );
     }
 }

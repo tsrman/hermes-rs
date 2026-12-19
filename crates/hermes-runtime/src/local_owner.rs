@@ -700,6 +700,9 @@ pub enum GuiCommand {
     Browser {
         argument: String,
     },
+    Mcp {
+        argument: String,
+    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -770,6 +773,10 @@ pub enum TurnStreamEvent {
         name: String,
         text: String,
     },
+    ToolMedia {
+        name: String,
+        path: String,
+    },
     ToolFinished {
         name: String,
         succeeded: bool,
@@ -819,6 +826,10 @@ pub enum GuiReply {
         is_error: bool,
         message: String,
         connected: bool,
+    },
+    McpResult {
+        is_error: bool,
+        message: String,
     },
     Ack,
     Error {
