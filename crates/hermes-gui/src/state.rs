@@ -214,6 +214,9 @@ pub struct GuiState {
     pub pending_approval: Option<PendingApproval>,
     pub pending_clarify: Option<PendingClarify>,
     pub composer_input: TextBuffer,
+    pub prompt_history: Vec<String>,
+    pub history_pos: Option<usize>,
+    pub draft_before_history: String,
     pub attachments: Vec<AttachedFile>,
     pub palette_index: usize,
     pub palette_dismissed: bool,
@@ -224,6 +227,7 @@ pub struct GuiState {
 
 impl GuiState {
     pub fn new(active_profile: PathBuf) -> Self {
+        let prompt_history = hermes_cli::load_prompt_history(Some(&active_profile));
         Self {
             active_profile,
             profiles: Vec::new(),
@@ -246,6 +250,9 @@ impl GuiState {
             pending_approval: None,
             pending_clarify: None,
             composer_input: TextBuffer::new(),
+            prompt_history,
+            history_pos: None,
+            draft_before_history: String::new(),
             attachments: Vec::new(),
             palette_index: 0,
             palette_dismissed: false,
@@ -253,6 +260,74 @@ impl GuiState {
             owner_connected: false,
             status_message: "Connecting to local session owner...".into(),
         }
+    }
+
+    pub fn record_prompt(&mut self, entry: &str) {
+        hermes_cli::record_prompt_history(
+            Some(&self.active_profile),
+            &mut self.prompt_history,
+            entry,
+        );
+        self.reset_history_nav();
+    }
+
+    pub fn reset_history_nav(&mut self) {
+        self.history_pos = None;
+        self.draft_before_history.clear();
+    }
+
+    /// Handle `Up` in the composer: move across multiline text when not browsing history,
+    /// otherwise cycle backwards through saved prompt history (preserving the current draft).
+    pub fn history_up(&mut self, extend_selection: bool) -> bool {
+        if extend_selection {
+            return self.composer_input.move_line_up(true);
+        }
+        if self.history_pos.is_none() && self.composer_input.has_line_above() {
+            return self.composer_input.move_line_up(false);
+        }
+        if self.prompt_history.is_empty() {
+            return false;
+        }
+        let next_idx = match self.history_pos {
+            None => {
+                self.draft_before_history = self.composer_input.as_str().to_owned();
+                self.prompt_history.len() - 1
+            }
+            Some(i) => i.saturating_sub(1),
+        };
+        self.history_pos = Some(next_idx);
+        let entry = self.prompt_history[next_idx].clone();
+        self.composer_input.set_text(&entry);
+        self.palette_dismissed = true;
+        self.palette_index = 0;
+        true
+    }
+
+    /// Handle `Down` in the composer: cycle forward through prompt history (restoring the saved
+    /// draft past the newest entry), or move down a line in multiline input.
+    pub fn history_down(&mut self, extend_selection: bool) -> bool {
+        if extend_selection {
+            return self.composer_input.move_line_down(true);
+        }
+        if let Some(i) = self.history_pos {
+            if i + 1 < self.prompt_history.len() {
+                self.history_pos = Some(i + 1);
+                let entry = self.prompt_history[i + 1].clone();
+                self.composer_input.set_text(&entry);
+                self.palette_dismissed = true;
+            } else {
+                self.history_pos = None;
+                let draft = std::mem::take(&mut self.draft_before_history);
+                self.composer_input.set_text(&draft);
+                self.palette_dismissed = false;
+            }
+            self.palette_index = 0;
+            return true;
+        }
+        if self.composer_input.has_line_below() {
+            return self.composer_input.move_line_down(false);
+        }
+        false
     }
 
     pub fn set_workspace_path_text(&mut self, path: &Path) {
@@ -360,9 +435,12 @@ impl GuiState {
         }
         self.palette_index = 0;
         self.palette_dismissed = false;
+        self.reset_history_nav();
     }
 
     pub fn reset_for_profile(&mut self, profile: PathBuf) {
+        self.prompt_history = hermes_cli::load_prompt_history(Some(&profile));
+        self.reset_history_nav();
         self.active_profile = profile;
         self.sessions.clear();
         self.start_new_chat();
@@ -1395,5 +1473,57 @@ mod tests {
             extracted,
             vec![PathBuf::from("/tmp/profile-a/cache/images/img_1.png")]
         );
+    }
+
+    #[test]
+    fn composer_history_cycles_up_down_preserves_draft_and_persists_per_profile() {
+        let dir = std::env::temp_dir().join(format!(
+            "hermes-gui-history-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut st = GuiState::new(dir.clone());
+        assert!(!st.history_up(false));
+        st.record_prompt("first question");
+        st.record_prompt("/mcp list");
+
+        // Typing a draft and pressing Up saves the draft and recalls previous prompts.
+        st.composer_input.set_text("my draft");
+        assert!(st.history_up(false));
+        assert_eq!(st.composer_input.as_str(), "/mcp list");
+        // Palette is dismissed while browsing history so a slash command doesn't hijack Up/Down.
+        assert!(st.palette_dismissed);
+
+        assert!(st.history_up(false));
+        assert_eq!(st.composer_input.as_str(), "first question");
+
+        // Pressing Down walks forward and restores the draft past the newest entry.
+        assert!(st.history_down(false));
+        assert_eq!(st.composer_input.as_str(), "/mcp list");
+        assert!(st.history_down(false));
+        assert_eq!(st.composer_input.as_str(), "my draft");
+        assert_eq!(st.history_pos, None);
+
+        // Multiline draft moves cursor up first before recalling history.
+        st.composer_input.set_text("line1\nline2");
+        assert!(st.history_up(false));
+        assert_eq!(st.composer_input.as_str(), "line1\nline2");
+        assert_eq!(st.history_pos, None);
+        assert!(st.history_up(false));
+        assert_eq!(st.composer_input.as_str(), "/mcp list");
+
+        // New GuiState on the same profile loads the persisted `.hsr_history`.
+        let mut reloaded = GuiState::new(dir.clone());
+        assert!(reloaded.history_up(false));
+        assert_eq!(reloaded.composer_input.as_str(), "/mcp list");
+        assert!(reloaded.history_up(false));
+        assert_eq!(reloaded.composer_input.as_str(), "first question");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

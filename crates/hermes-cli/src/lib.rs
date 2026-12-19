@@ -25,6 +25,8 @@ mod sessions;
 mod setup;
 mod ui;
 
+pub use ui::{load_prompt_history, record_prompt_history};
+
 #[derive(Parser)]
 #[command(name = "hsr", version)]
 struct Cli {
