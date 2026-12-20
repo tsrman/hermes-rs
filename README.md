@@ -32,8 +32,8 @@ Download the archive and `.sha256` checksum for your platform from [Releases](ht
 
 | Platform | Target |
 | --- | --- |
-| Linux x86_64 | `x86_64-unknown-linux-gnu` (glibc), `x86_64-unknown-linux-musl` (Alpine / static) |
-| Linux arm64 | `aarch64-unknown-linux-gnu` (glibc), `aarch64-unknown-linux-musl` (Alpine / static) |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` (glibc), `x86_64-unknown-linux-musl` (Alpine / static), `x86_64-unknown-linux-musl-embedded` (static + embedded RustPython, no system `python3` required) |
+| Linux arm64 | `aarch64-unknown-linux-gnu` (glibc), `aarch64-unknown-linux-musl` (Alpine / static), `aarch64-unknown-linux-musl-embedded` (static + embedded RustPython, no system `python3` required) |
 | macOS Apple Silicon | `aarch64-apple-darwin` |
 | macOS Intel | `x86_64-apple-darwin` |
 | Windows x64 | `x86_64-pc-windows-msvc` |
@@ -156,18 +156,19 @@ An entry applies only when its `base_url` equals the active base URL (a trailing
 
 | Command | Description |
 | --- | --- |
-| `hsr setup [--portal] [--non-interactive]` | Interactive setup wizard: initializes profile directories, starter files, `config.yaml`, `.env`, `state.db`, provider, and skills. |
+| `hsr setup [OPTIONS]` | Interactive setup wizard (`--portal`, `--non-interactive`): initializes profile directories, starter files, `config.yaml`, `.env`, `state.db`, provider, and skills. |
 | `hsr model` | Show or switch the default LLM provider and model. |
 | `hsr doctor [--json] [--fix]` | Diagnose profile directories, `config.yaml`, credentials, database, local owner, and `extra_body` matching. |
 | `hsr skills [sync\|list]` | Download, sync, or inspect bundled Markdown skills in the selected profile. |
-| `hsr auth <login\|status\|refresh\|logout>` | Authenticate with OAuth providers (PKCE / device code) and inspect stored credentials. |
-| `hsr browser <connect\|status\|disconnect>` | Connect to, inspect, or disconnect a live local CDP browser session. |
+| `hsr mcp [list\|enable\|disable]` | List, enable, or disable MCP servers configured in `config.yaml`. |
+| `hsr auth <subcommand>` | Authenticate with OAuth providers (`login`, `status`, `refresh`, `logout`) via PKCE / device code and inspect stored credentials. |
+| `hsr browser <subcommand>` | Connect to, inspect, or disconnect a live local CDP browser session (`connect`, `status`, `disconnect`). |
 | `hsr chat [OPTIONS]` | Interactive REPL/TUI or single-turn `-q` chat (`--ui`, `--model`, `--provider`, `--base-url`, `--save-session`, `--resume`, `--continue`, `--yolo`, `--oneshot`, `--events-json`, `--max-turns`). |
-| `hsr sessions <list\|show\|search\|migrate>` | Inspect, full-text search, or migrate SQLite `state.db` sessions (`v1..v32 → v33`). |
+| `hsr sessions <subcommand>` | Inspect, full-text search, or migrate SQLite `state.db` sessions (`list`, `show`, `search`, `migrate`; `v1..v32 → v33`). |
 | `hsr profile <check\|migrate>` | Inspect a profile directory and prepare a verified migration copy (Linux). |
-| `hsr cron <list\|add\|edit\|pause\|resume\|run\|cancel\|remove\|status\|runs\|incidents\|notepad\|doctor\|tick\|preview>` | Manage and execute local scheduled jobs in the shared `cron/jobs.json` / `executions.db` / `notepad.db` format. |
+| `hsr cron <subcommand>` | Manage and execute local scheduled jobs (`list`, `add`, `edit`, `pause`, `resume`, `run`, `cancel`, `remove`, `status`, `runs`, `incidents`, `notepad`, `doctor`, `tick`, `preview`) in the shared `cron/jobs.json` / `executions.db` / `notepad.db` format. |
 | `hsr config set <key> <value>` | Update nested keys in the selected profile's `config.yaml`. |
-| `hsr gateway run [--host] [--port] [--key] [--only api\|telegram\|discord\|slack]` | Run the unified gateway: HTTP/SSE Runs API, OpenAI-compatible `/v1/{models,chat/completions,responses}`, built-in Web Dashboard (`/` / `/dashboard`, scoped to gateway/platform sessions), and Telegram/Discord/Slack bots with STT voice support. |
+| `hsr gateway run [OPTIONS]` | Run the unified gateway (`--host`, `--port`, `--key`, `--only api\|telegram\|discord\|slack`): HTTP/SSE Runs API, OpenAI-compatible `/v1/{models,chat/completions,responses}`, built-in Web Dashboard (`/` / `/dashboard`), and Telegram/Discord/Slack bots with STT voice support. |
 | `hsr acp [--cwd] [--yolo]` | Run the JSON-RPC 2.0 stdio Agent Client Protocol (ACP) server for editors (Zed, JetBrains, VS Code, Neovim). |
 | `hsr owner` | Run the local session authority daemon for the selected profile (Unix socket / Windows loopback TCP). |
 

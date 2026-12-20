@@ -294,6 +294,34 @@ class Handler(BaseHTTPRequestHandler):
                 for m in messages
             )
             final_text = "Final after nudge" if (nudged and first_user != "stay stalled") else "Let me now check the file."
+        elif scenario == "embedded_python_smoke":
+            tool_msgs = [m for m in messages if m.get("role") == "tool"]
+            wants_tool = not tool_msgs
+            call_id = "embedded-python-smoke-call"
+            function = {
+                "name": "execute_code",
+                "arguments": json.dumps({
+                    "code": (
+                        "import sys, hermes_tools\n"
+                        "print('IMPL=' + sys.implementation.name)\n"
+                        "print('TOOLS=' + str(callable(getattr(hermes_tools, 'read_file', None))))\n"
+                    )
+                }),
+            }
+            if tool_msgs:
+                raw_result = tool_msgs[-1].get("content", "")
+                try:
+                    parsed_result = json.loads(raw_result)
+                except ValueError:
+                    parsed_result = {}
+                out = str(parsed_result.get("output", ""))
+                ok = (
+                    parsed_result.get("status") == "success"
+                    and parsed_result.get("exit_code") == 0
+                    and "IMPL=rustpython" in out
+                    and "TOOLS=True" in out
+                )
+                final_text = "EMBEDDED_PYTHON_OK" if ok else f"EMBEDDED_PYTHON_FAIL: {raw_result}"
         elif scenario == "stall_degenerate_final":
             if raw_tools == 0:
                 wants_tool = True
@@ -391,7 +419,7 @@ def main():
         "text", "tool", "partial_tool", "stall", "tool_retry", "tool_rate_limit",
         "fallback_after_tool", "fallback_auth", "partial_text", "disconnect_once",
         "iteration_limit", "iteration_summary_tool", "partial_after_tool", "stall_on_resume", "burst", "skill",
-        "compact", "compact_failure", "local_tools", "overflow", "overflow_tools", "overflow_midturn", "pressure_midturn", "mcp", "mcp_resources", "mcp_media_and_spillover", "mcp_sse_prompts", "mcp_old_name", "mcp_slow", "web", "web_extract", "memory", "cron_failure", "todo", "delegate", "code", "reply_secrets", "pressure_long", "pressure_summary_fail", "pressure_summary_grow", "pressure_summary_answer", "stall_identical_calls", "stall_continue_intent", "stall_degenerate_final",
+        "compact", "compact_failure", "local_tools", "overflow", "overflow_tools", "overflow_midturn", "pressure_midturn", "mcp", "mcp_resources", "mcp_media_and_spillover", "mcp_sse_prompts", "mcp_old_name", "mcp_slow", "web", "web_extract", "memory", "cron_failure", "todo", "delegate", "code", "embedded_python_smoke", "reply_secrets", "pressure_long", "pressure_summary_fail", "pressure_summary_grow", "pressure_summary_answer", "stall_identical_calls", "stall_continue_intent", "stall_degenerate_final",
     ), default="text")
     args = parser.parse_args()
     if bool(args.tls_cert) != bool(args.tls_key):

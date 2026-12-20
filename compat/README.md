@@ -180,8 +180,8 @@ fallback_providers:
 
 | Система | Цель |
 | --- | --- |
-| Linux x86_64 | `x86_64-unknown-linux-gnu` для glibc, `x86_64-unknown-linux-musl` для Alpine |
-| Linux arm64 | `aarch64-unknown-linux-gnu` для glibc, `aarch64-unknown-linux-musl` для Alpine |
+| Linux x86_64 | `x86_64-unknown-linux-gnu` для glibc, `x86_64-unknown-linux-musl` для Alpine, `x86_64-unknown-linux-musl-embedded` (static + встроенный RustPython без системного `python3`) |
+| Linux arm64 | `aarch64-unknown-linux-gnu` для glibc, `aarch64-unknown-linux-musl` для Alpine, `aarch64-unknown-linux-musl-embedded` (static + встроенный RustPython без системного `python3`) |
 | macOS Apple Silicon | `aarch64-apple-darwin` |
 | macOS Intel | `x86_64-apple-darwin` |
 | Windows x64 | `x86_64-pc-windows-msvc` |
@@ -244,8 +244,10 @@ Workflow [Release CLI](../.github/workflows/release-cli.yml) проверяет 
 output="$(mktemp -d)"
 bash compat/package_cli_release.sh x86_64-unknown-linux-gnu "$output"
 bash compat/package_cli_release.sh x86_64-unknown-linux-musl "$output"
+bash compat/package_cli_release.sh x86_64-unknown-linux-musl "$output" --embedded-python
 python3 -m compat.smoke_cli_release "$output/hsr-0.7.48-x86_64-unknown-linux-gnu.tar.gz" debian:trixie-slim
 python3 -m compat.smoke_cli_release "$output/hsr-0.7.48-x86_64-unknown-linux-musl.tar.gz" alpine:3.24.2
+python3 -m compat.smoke_cli_release "$output/hsr-0.7.48-x86_64-unknown-linux-musl-embedded.tar.gz" alpine:3.24.2
 ```
 
 Проверка запускает распакованный бинарник в контейнере без Python. Она проверяет отклонение недоверенного сертификата и успешный запрос к локальному HTTPS-имитатору после подключения тестового корня как системного хранилища. Затем проверяет сохранение сессии, `--resume` и поиск по истории.

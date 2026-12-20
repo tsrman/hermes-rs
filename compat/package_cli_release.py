@@ -56,7 +56,9 @@ def archive_binary(binary, archive):
                     package.addfile(entry, text)
 
 
-def package(target, output):
+def package(target, output, embedded_python=False):
+    if embedded_python and "-linux-" not in target:
+        raise SystemExit("--embedded-python is only supported for Linux release targets")
     metadata = json.loads(subprocess.check_output(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
         encoding="utf-8",
@@ -76,8 +78,10 @@ def package(target, output):
         build_env.setdefault(linker, "musl-gcc")
     if windows:
         build_env.setdefault("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS", "-C target-feature=+crt-static")
-    subprocess.run(["cargo", "build", "--release", "--locked", "-p", "hermes-cli", "--target", target],
-                   env=build_env, check=True)
+    build_cmd = ["cargo", "build", "--release", "--locked", "-p", "hermes-cli", "--target", target]
+    if embedded_python:
+        build_cmd += ["--features", "embedded-python"]
+    subprocess.run(build_cmd, env=build_env, check=True)
     executable = "hsr.exe" if windows else "hsr"
     binary = Path(metadata["target_directory"]) / target / "release" / executable
     if windows and os.environ.get("WINDOWS_CERT_PFX_B64"):
@@ -89,7 +93,8 @@ def package(target, output):
         )
     output.mkdir(parents=True, exist_ok=True)
     extension = "zip" if windows else "tar.gz"
-    archive = output / f"hsr-{version}-{target}.{extension}"
+    suffix = "-embedded" if embedded_python else ""
+    archive = output / f"hsr-{version}-{target}{suffix}.{extension}"
     archive_binary(binary, archive)
     archive.with_name(archive.name + ".sha256").write_text(checksum(archive), encoding="ascii", newline="\n")
     print(archive)
@@ -99,8 +104,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("target", choices=TARGETS)
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--embedded-python",
+        action="store_true",
+        help="Build Linux archive with --features embedded-python (-embedded.tar.gz)",
+    )
     args = parser.parse_args()
-    package(args.target, args.output)
+    package(args.target, args.output, embedded_python=args.embedded_python)
 
 
 if __name__ == "__main__":
