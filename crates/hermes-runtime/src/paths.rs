@@ -32,17 +32,75 @@ pub fn home_dir() -> Option<PathBuf> {
 }
 
 /// Normalize a path for case-insensitive comparison on Windows and exact comparison on Unix.
-fn normalized_compare_key(path: &Path) -> String {
+pub(crate) fn normalized_compare_key(path: &Path) -> String {
     let resolved = canonical_lenient(path);
     let raw = simplify(resolved).display().to_string();
-    let trimmed = raw.trim_end_matches(['/', '\\']);
     if cfg!(windows) {
-        trimmed.replace('/', "\\").to_ascii_lowercase()
-    } else if trimmed.is_empty() && raw.starts_with('/') {
-        "/".to_owned()
+        raw.trim_end_matches(['/', '\\'])
+            .replace('/', "\\")
+            .to_ascii_lowercase()
     } else {
-        trimmed.to_owned()
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() && raw.starts_with('/') {
+            "/".to_owned()
+        } else {
+            trimmed.to_owned()
+        }
     }
+}
+
+/// Canonicalize and simplify a project working directory so saved session `cwd` values and
+/// per-project lookups agree across symlinks, relative components, and Windows verbatim prefixes.
+pub fn normalize_project_dir(path: &Path) -> PathBuf {
+    simplify(canonical_lenient(path))
+}
+
+/// True when two paths identify the same project directory (accounting for symlinks, trailing
+/// separators, Windows verbatim prefixes, and Windows case-insensitivity).
+pub fn same_project_dir(a: &Path, b: &Path) -> bool {
+    let ka = normalized_compare_key(a);
+    let kb = normalized_compare_key(b);
+    !ka.is_empty() && ka == kb
+}
+
+/// Stable, filesystem-safe key identifying a project directory under `<profile>/projects/<key>/`.
+/// Uses a short sanitized folder basename plus a 16-hex SHA-256 prefix of the normalized path so
+/// keys stay short on Windows while remaining collision-free across directories with the same name.
+pub fn project_dir_key(path: &Path) -> String {
+    let key = normalized_compare_key(path);
+    let hash = crate::sha256_hex(key.as_bytes());
+    let slug: String = Path::new(&key)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .chars()
+        .take(32)
+        .collect();
+    if slug.is_empty() {
+        format!("dir-{}", &hash[..16])
+    } else {
+        format!("{slug}-{}", &hash[..16])
+    }
+}
+
+/// Compact display label for a project directory (its final component, or the full path for roots).
+pub fn short_project_label(path: &Path) -> String {
+    let norm = normalize_project_dir(path);
+    norm.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| norm.display().to_string())
 }
 
 /// True when `path` is too broad/dangerous to use as an automatic workspace root (filesystem root,
@@ -289,5 +347,39 @@ mod tests {
             None,
             Some(Path::new(r"C:\Users\alice"))
         ));
+    }
+
+    #[test]
+    fn project_dir_key_and_equality_are_stable_and_distinct_across_directories() {
+        use super::{project_dir_key, same_project_dir, short_project_label};
+        let a = Path::new("/tmp/workspace/app-a");
+        let a_slash = Path::new("/tmp/workspace/app-a/");
+        let b = Path::new("/tmp/workspace/app-b");
+        let same_name_other_parent = Path::new("/tmp/other/app-a");
+
+        assert!(same_project_dir(a, a_slash));
+        assert!(!same_project_dir(a, b));
+        assert!(!same_project_dir(a, same_name_other_parent));
+
+        assert_eq!(project_dir_key(a), project_dir_key(a_slash));
+        assert_ne!(project_dir_key(a), project_dir_key(b));
+        assert_ne!(project_dir_key(a), project_dir_key(same_name_other_parent));
+        assert!(project_dir_key(a).starts_with("app-a-"));
+        assert_eq!(short_project_label(a), "app-a");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_trailing_backslash_directory_names_stay_distinct() {
+        use super::{project_dir_key, same_project_dir};
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("app");
+        let app_bs = dir.path().join("app\\");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::create_dir_all(&app_bs).unwrap();
+
+        assert!(!same_project_dir(&app, &app_bs));
+        assert_ne!(project_dir_key(&app), project_dir_key(&app_bs));
+        assert!(same_project_dir(Path::new("/"), Path::new("///")));
     }
 }

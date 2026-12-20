@@ -237,8 +237,14 @@ impl Drop for TempDirGuard {
 #[tokio::test]
 async fn up_arrow_recalls_persisted_and_submitted_history_without_palette_hijack() {
     let dir = TempDirGuard::new("history");
+    let proj_a = dir.path().join("proj-a");
+    let proj_b = dir.path().join("proj-b");
+    std::fs::create_dir_all(&proj_a).unwrap();
+    std::fs::create_dir_all(&proj_b).unwrap();
+    let hist_a = crate::ui::project_history_path(Some(dir.path()), Some(&proj_a)).unwrap();
+    std::fs::create_dir_all(hist_a.parent().unwrap()).unwrap();
     std::fs::write(
-        dir.path().join(".hsr_history"),
+        &hist_a,
         "#V2\nfirst saved prompt\n/model\nsecond saved prompt\n",
     )
     .unwrap();
@@ -248,7 +254,7 @@ async fn up_arrow_recalls_persisted_and_submitted_history_without_palette_hijack
         chat::ChatArgs::for_test("http://127.0.0.1:9/v1", "gpt-5.4", "k"),
     )
     .unwrap();
-    let mut state = ReplState::new(Some(dir.path()), req, true);
+    let mut state = ReplState::new_in_dir(Some(dir.path()), req, true, proj_a.clone());
     let mut app = TuiApp::new();
     let mut handle = None;
     let mut rx = None;
@@ -341,8 +347,20 @@ async fn up_arrow_recalls_persisted_and_submitted_history_without_palette_hijack
         state.prompt_history.last().map(String::as_str),
         Some("draft text")
     );
-    let saved = std::fs::read_to_string(dir.path().join(".hsr_history")).unwrap();
+    let saved = std::fs::read_to_string(&hist_a).unwrap();
     assert!(saved.contains("draft text"));
+    // Another project directory under the same profile must not see proj_a's prompt history.
+    let req_b = chat::prepare(
+        Some(dir.path()),
+        chat::ChatArgs::for_test("http://127.0.0.1:9/v1", "gpt-5.4", "k"),
+    )
+    .unwrap();
+    let state_b = ReplState::new_in_dir(Some(dir.path()), req_b, true, proj_b);
+    assert!(
+        state_b.prompt_history.is_empty(),
+        "proj_b should start with empty prompt history: {:?}",
+        state_b.prompt_history
+    );
 }
 
 #[tokio::test]
@@ -356,6 +374,7 @@ async fn sessions_modal_renders_and_navigates_with_keys() {
                 source: "cli".into(),
                 model: Some("gpt-5.4".into()),
                 title: Some("Deploy checklist".into()),
+                cwd: Some("/tmp/proj-a".into()),
                 started_at: 200.0,
                 last_activity_at: Some(210.0),
                 message_count: 6,
@@ -366,6 +385,7 @@ async fn sessions_modal_renders_and_navigates_with_keys() {
                 source: "cli".into(),
                 model: Some("gpt-5.4".into()),
                 title: None,
+                cwd: Some("/tmp/proj-a".into()),
                 started_at: 100.0,
                 last_activity_at: Some(110.0),
                 message_count: 2,
@@ -374,6 +394,8 @@ async fn sessions_modal_renders_and_navigates_with_keys() {
         ],
         cursor: 0,
         scroll: 0,
+        show_all: false,
+        project_label: "proj-a".into(),
     });
 
     let backend = TestBackend::new(90, 28);
@@ -470,6 +492,7 @@ fn mouse_wheel_scrolls_conversation_feed_with_clamping_and_modals() {
                 source: "cli".into(),
                 model: None,
                 title: Some("One".into()),
+                cwd: None,
                 started_at: 2.0,
                 last_activity_at: Some(2.0),
                 message_count: 1,
@@ -480,6 +503,7 @@ fn mouse_wheel_scrolls_conversation_feed_with_clamping_and_modals() {
                 source: "cli".into(),
                 model: None,
                 title: Some("Two".into()),
+                cwd: None,
                 started_at: 1.0,
                 last_activity_at: Some(1.0),
                 message_count: 1,
@@ -488,6 +512,8 @@ fn mouse_wheel_scrolls_conversation_feed_with_clamping_and_modals() {
         ],
         cursor: 0,
         scroll: 0,
+        show_all: false,
+        project_label: "proj-a".into(),
     });
     assert!(handle_mouse_event(
         &mut app,

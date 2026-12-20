@@ -25,7 +25,10 @@ mod sessions;
 mod setup;
 mod ui;
 
-pub use ui::{load_prompt_history, record_prompt_history};
+pub use ui::{
+    load_prompt_history, load_prompt_history_for_project, project_history_path,
+    record_prompt_history, record_prompt_history_for_project,
+};
 
 #[derive(Parser)]
 #[command(name = "hsr", version)]

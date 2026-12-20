@@ -114,9 +114,9 @@ pub fn format_mcp_status(home: Option<&Path>, active: &[McpServerConfig]) -> Str
     }
 }
 
-/// Shut down pooled MCP connections and reload `mcp_servers` from `config.yaml`.
+/// Detach pooled MCP connections and reload `mcp_servers` from `config.yaml`.
 pub async fn reload_mcp(home: Option<&Path>, state: &mut ReplState) -> (bool, String) {
-    state.mcp_pool.shutdown().await;
+    state.mcp_pool.reset().await;
     match load_chat_settings(home) {
         Ok(settings) => {
             let count = settings.mcp_servers.len();

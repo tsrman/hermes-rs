@@ -66,6 +66,10 @@ impl OpenAiProvider {
         self
     }
 
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     async fn open_stream(
         &self,
         request: &mut Map<String, Value>,
@@ -120,9 +124,17 @@ impl OpenAiProvider {
             match err_body {
                 Ok(response) => return Ok(response),
                 Err(StreamOpenFailure::Provider(err)) => return Err(err),
-                Err(StreamOpenFailure::BadRequestBody(body_bytes)) => {
-                    if context_overflow_body(&body_bytes) {
+                Err(StreamOpenFailure::BadRequestBody(status, body_bytes)) => {
+                    if status == 400 && context_overflow_body(&body_bytes) {
                         return Err(ProviderError::ContextOverflow);
+                    }
+                    if super::image_input_unsupported_body(&body_bytes) {
+                        return Err(ProviderError::ImageInputUnsupported {
+                            message: super::extract_error_message(&body_bytes),
+                        });
+                    }
+                    if status != 400 {
+                        return Err(ProviderError::HttpStatus(status));
                     }
                     let Some(current) = get_request_reasoning_effort(request) else {
                         return Err(ProviderError::HttpStatus(400));
@@ -428,7 +440,7 @@ where
 
 enum StreamOpenFailure {
     Provider(ProviderError),
-    BadRequestBody(Vec<u8>),
+    BadRequestBody(u16, Vec<u8>),
 }
 
 fn get_request_reasoning_effort(request: &Map<String, Value>) -> Option<String> {
@@ -515,13 +527,13 @@ async fn open_stream_bytes_or_400_body(
                     429 if !last_attempt => is_transient_rate_limit(response)
                         .await
                         .map_err(StreamOpenFailure::Provider)?,
-                    400 => {
+                    400 | 422 => {
                         let Some(bytes) = read_error_body(response).await else {
                             return Err(StreamOpenFailure::Provider(ProviderError::HttpStatus(
-                                400,
+                                status,
                             )));
                         };
-                        return Err(StreamOpenFailure::BadRequestBody(bytes));
+                        return Err(StreamOpenFailure::BadRequestBody(status, bytes));
                     }
                     413 => {
                         return Err(StreamOpenFailure::Provider(
@@ -608,12 +620,19 @@ pub(super) async fn open_stream_bytes(
                 }
                 let retryable = match status {
                     429 if !last_attempt => is_transient_rate_limit(response).await?,
-                    400 | 413 => {
-                        return Err(if is_context_overflow(response).await {
-                            ProviderError::ContextOverflow
-                        } else {
-                            ProviderError::HttpStatus(status)
-                        });
+                    400 | 413 | 422 => {
+                        let bytes = read_error_body(response).await.unwrap_or_default();
+                        if matches!(status, 400 | 413) && context_overflow_body(&bytes) {
+                            return Err(ProviderError::ContextOverflow);
+                        }
+                        if matches!(status, 400 | 422)
+                            && super::image_input_unsupported_body(&bytes)
+                        {
+                            return Err(ProviderError::ImageInputUnsupported {
+                                message: super::extract_error_message(&bytes),
+                            });
+                        }
+                        return Err(ProviderError::HttpStatus(status));
                     }
                     500 | 502 | 503 | 504 | 529 => !last_attempt,
                     _ => false,

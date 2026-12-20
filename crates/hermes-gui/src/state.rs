@@ -26,7 +26,10 @@ pub enum ToolCardState {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FeedRow {
     User(String),
-    Assistant(String),
+    Assistant {
+        text: String,
+        media_paths: Vec<PathBuf>,
+    },
     Tool {
         name: String,
         detail: Option<String>,
@@ -194,6 +197,8 @@ const GUI_SLASH_COMMANDS: &[(&str, &str)] = &[
 #[derive(Clone, Debug)]
 pub struct GuiState {
     pub active_profile: PathBuf,
+    pub workspace_dir: Option<PathBuf>,
+    pub show_all_project_sessions: bool,
     pub profiles: Vec<ProfileEntry>,
     pub sessions: Vec<SessionSummary>,
     pub workspace_path_input: TextBuffer,
@@ -230,6 +235,8 @@ impl GuiState {
         let prompt_history = hermes_cli::load_prompt_history(Some(&active_profile));
         Self {
             active_profile,
+            workspace_dir: None,
+            show_all_project_sessions: false,
             profiles: Vec::new(),
             sessions: Vec::new(),
             workspace_path_input: TextBuffer::new(),
@@ -263,8 +270,9 @@ impl GuiState {
     }
 
     pub fn record_prompt(&mut self, entry: &str) {
-        hermes_cli::record_prompt_history(
+        hermes_cli::record_prompt_history_for_project(
             Some(&self.active_profile),
+            self.workspace_dir.as_deref(),
             &mut self.prompt_history,
             entry,
         );
@@ -331,11 +339,19 @@ impl GuiState {
     }
 
     pub fn set_workspace_path_text(&mut self, path: &Path) {
+        let simplified = hermes_runtime::paths::normalize_project_dir(path);
+        let changed = self.workspace_dir.as_deref() != Some(simplified.as_path());
+        self.workspace_dir = Some(simplified.clone());
         self.workspace_path_input.clear();
-        let display = hermes_runtime::paths::simplify(path.to_path_buf())
-            .display()
-            .to_string();
+        let display = simplified.display().to_string();
         self.workspace_path_input.insert_str(&display);
+        if changed {
+            self.prompt_history = hermes_cli::load_prompt_history_for_project(
+                Some(&self.active_profile),
+                Some(&simplified),
+            );
+            self.reset_history_nav();
+        }
     }
 
     pub fn add_attachment(&mut self, att: AttachedFile) -> bool {
@@ -439,7 +455,10 @@ impl GuiState {
     }
 
     pub fn reset_for_profile(&mut self, profile: PathBuf) {
-        self.prompt_history = hermes_cli::load_prompt_history(Some(&profile));
+        self.prompt_history = hermes_cli::load_prompt_history_for_project(
+            Some(&profile),
+            self.workspace_dir.as_deref(),
+        );
         self.reset_history_nav();
         self.active_profile = profile;
         self.sessions.clear();
@@ -504,11 +523,23 @@ impl GuiState {
             match item.role.as_str() {
                 "user" => self.feed.push(FeedRow::User(item.content)),
                 "assistant" if !item.content.trim().is_empty() => {
-                    self.feed.push(FeedRow::Assistant(item.content));
+                    let media_paths = extract_media_image_paths(
+                        &item.content,
+                        &self.active_profile,
+                        self.workspace_dir.as_deref(),
+                    );
+                    self.feed.push(FeedRow::Assistant {
+                        text: item.content,
+                        media_paths,
+                    });
                 }
                 "tool" => {
                     let (state, summary) = summarize_tool_payload(&item.content);
-                    let media_paths = extract_tool_media_image_paths(&item.content);
+                    let media_paths = extract_tool_media_image_paths(
+                        &item.content,
+                        &self.active_profile,
+                        self.workspace_dir.as_deref(),
+                    );
                     self.feed.push(FeedRow::Tool {
                         name: item.tool_name.unwrap_or_else(|| "tool".into()),
                         detail: None,
@@ -592,12 +623,15 @@ impl GuiState {
                     self.live_reasoning.clear();
                     self.live_reasoning_partial.clear();
                 }
-                if let Some(FeedRow::Assistant(existing)) = self.feed.last_mut() {
+                if let Some(FeedRow::Assistant { text: existing, .. }) = self.feed.last_mut() {
                     existing.push_str(&text);
                 } else {
                     let trimmed = text.trim_start_matches(['\r', '\n']);
                     if !trimmed.trim().is_empty() {
-                        self.feed.push(FeedRow::Assistant(trimmed.to_owned()));
+                        self.feed.push(FeedRow::Assistant {
+                            text: trimmed.to_owned(),
+                            media_paths: Vec::new(),
+                        });
                     }
                 }
             }
@@ -617,6 +651,7 @@ impl GuiState {
                 self.status_message = format!("Session {session_id}");
             }
             TurnStreamEvent::ToolStarted { name, detail } => {
+                self.refresh_last_assistant_media();
                 self.live_reasoning.clear();
                 self.live_reasoning_partial.clear();
                 self.active_tool_starts
@@ -631,8 +666,11 @@ impl GuiState {
                 });
             }
             TurnStreamEvent::ToolMedia { name, path } => {
-                let candidate = PathBuf::from(path);
-                if is_renderable_image_path(&candidate) {
+                if let Some(candidate) = resolve_safe_media_image_path(
+                    &path,
+                    &self.active_profile,
+                    self.workspace_dir.as_deref(),
+                ) {
                     if let Some(FeedRow::Tool { media_paths, .. }) =
                         self.feed.iter_mut().rev().find(|row| {
                             matches!(
@@ -750,6 +788,7 @@ impl GuiState {
                 exit_code,
                 cancelled,
             } => {
+                self.refresh_last_assistant_media();
                 self.streaming = false;
                 self.live_reasoning.clear();
                 self.live_reasoning_partial.clear();
@@ -788,6 +827,16 @@ impl GuiState {
         });
         self.status_message = "Waiting for your approval...".into();
     }
+
+    fn refresh_last_assistant_media(&mut self) {
+        if let Some(FeedRow::Assistant { text, media_paths }) = self.feed.last_mut() {
+            *media_paths = extract_media_image_paths(
+                text,
+                &self.active_profile,
+                self.workspace_dir.as_deref(),
+            );
+        }
+    }
 }
 
 fn active_at_token(input: &str, cursor: usize) -> Option<(usize, &str)> {
@@ -821,8 +870,88 @@ fn is_renderable_image_path(path: &Path) -> bool {
         })
 }
 
-/// Extract local image file paths referenced by `MEDIA:<path>` lines in tool outputs or assistant replies.
-pub fn extract_media_image_paths(text: &str) -> Vec<PathBuf> {
+fn is_unc_or_network_path(raw: &str) -> bool {
+    let basic = raw.starts_with("\\\\")
+        || raw.starts_with("//")
+        || raw.starts_with("\\/")
+        || raw.starts_with("/\\")
+        || raw.contains("://");
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        basic
+            || matches!(
+                Path::new(raw).components().next(),
+                Some(Component::Prefix(prefix))
+                    if matches!(
+                        prefix.kind(),
+                        Prefix::UNC(..) | Prefix::VerbatimUNC(..) | Prefix::DeviceNS(..)
+                    )
+            )
+    }
+    #[cfg(not(windows))]
+    {
+        basic
+    }
+}
+
+/// Resolve and validate a `MEDIA:` image path once before caching it on a feed row.
+/// Rejects UNC / `//` / URI paths before touching the filesystem, and only permits regular image
+/// files canonicalizing inside `<profile>/cache/images` or the active workspace directory.
+pub fn resolve_safe_media_image_path(
+    raw: &str,
+    profile: &Path,
+    workdir: Option<&Path>,
+) -> Option<PathBuf> {
+    let clean = raw.trim();
+    if clean.is_empty()
+        || clean.bytes().any(|b| b == 0 || b == b'\r' || b == b'\n')
+        || is_unc_or_network_path(clean)
+    {
+        return None;
+    }
+    let raw_path = PathBuf::from(clean);
+    if !is_renderable_image_path(&raw_path) {
+        return None;
+    }
+    let candidate = if raw_path.is_absolute() {
+        raw_path
+    } else {
+        workdir?.join(&raw_path)
+    };
+    if is_unc_or_network_path(&candidate.to_string_lossy()) {
+        return None;
+    }
+    let mut allowed_roots = Vec::with_capacity(2);
+    if let Ok(canon_cache) = std::fs::canonicalize(profile.join("cache").join("images")) {
+        allowed_roots.push(canon_cache);
+    }
+    if let Some(ws) = workdir {
+        if let Ok(canon_ws) = std::fs::canonicalize(ws) {
+            allowed_roots.push(canon_ws);
+        }
+    }
+    if allowed_roots.is_empty() {
+        return None;
+    }
+    let canon = std::fs::canonicalize(&candidate).ok()?;
+    let canon_str = canon.to_string_lossy();
+    if canon_str.starts_with(r"\\?\UNC\") || !canon.is_file() {
+        return None;
+    }
+    allowed_roots
+        .iter()
+        .any(|root| canon.starts_with(root))
+        .then_some(canon)
+}
+
+/// Extract safe local image file paths referenced by `MEDIA:<path>` lines in tool outputs or
+/// assistant replies, restricted to `<profile>/cache/images` and `workdir`.
+pub fn extract_media_image_paths(
+    text: &str,
+    profile: &Path,
+    workdir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim().trim_matches(['`', '"', '\'', '*', '_']);
@@ -830,9 +959,8 @@ pub fn extract_media_image_paths(text: &str) -> Vec<PathBuf> {
             let clean = raw_path
                 .trim()
                 .trim_end_matches(['`', '"', '\'', ',', ';', ')']);
-            if !clean.is_empty() {
-                let path = PathBuf::from(clean);
-                if is_renderable_image_path(&path) && !out.contains(&path) {
+            if let Some(path) = resolve_safe_media_image_path(clean, profile, workdir) {
+                if !out.contains(&path) {
                     out.push(path);
                     if out.len() >= 4 {
                         break;
@@ -844,10 +972,14 @@ pub fn extract_media_image_paths(text: &str) -> Vec<PathBuf> {
     out
 }
 
-fn extract_tool_media_image_paths(content: &str) -> Vec<PathBuf> {
+fn extract_tool_media_image_paths(
+    content: &str,
+    profile: &Path,
+    workdir: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut push_from_text = |text: &str| {
-        for path in extract_media_image_paths(text) {
+        for path in extract_media_image_paths(text, profile, workdir) {
             if out.len() < 4 && !out.contains(&path) {
                 out.push(path);
             }
@@ -862,9 +994,10 @@ fn extract_tool_media_image_paths(content: &str) -> Vec<PathBuf> {
         if let Some(shots) = obj.get("screenshots").and_then(Value::as_array) {
             for item in shots {
                 if let Some(s) = item.as_str() {
-                    let path = PathBuf::from(s.trim());
-                    if is_renderable_image_path(&path) && out.len() < 4 && !out.contains(&path) {
-                        out.push(path);
+                    if let Some(path) = resolve_safe_media_image_path(s, profile, workdir) {
+                        if out.len() < 4 && !out.contains(&path) {
+                            out.push(path);
+                        }
                     }
                 }
             }
@@ -1052,7 +1185,13 @@ mod tests {
         st.apply_turn_event("turn-1", ev1.clone());
         st.apply_turn_event("turn-1", ev1); // duplicate ignored
         st.apply_turn_event("turn-1", ev2);
-        assert_eq!(st.feed, vec![FeedRow::Assistant("Hello ".into())]);
+        assert_eq!(
+            st.feed,
+            vec![FeedRow::Assistant {
+                text: "Hello ".into(),
+                media_paths: Vec::new(),
+            }]
+        );
         assert_eq!(st.pending_approval.as_ref().unwrap().approval_id, 7);
 
         st.apply_turn_event(
@@ -1194,6 +1333,7 @@ mod tests {
             id: "sess-42".into(),
             title: Some("Investigate".into()),
             model: Some("test-model".into()),
+            cwd: None,
             started_at: 100.0,
             message_count: 2,
         };
@@ -1284,6 +1424,7 @@ mod tests {
             id: "sess-tools".into(),
             title: Some("Tool failures".into()),
             model: Some("test-model".into()),
+            cwd: None,
             started_at: 200.0,
             message_count: 3,
         };
@@ -1360,6 +1501,7 @@ mod tests {
                 id: "sess-1".into(),
                 title: Some("First".into()),
                 model: None,
+                cwd: None,
                 started_at: 1.0,
                 message_count: 2,
             },
@@ -1367,6 +1509,7 @@ mod tests {
                 id: "sess-2".into(),
                 title: Some("Second".into()),
                 model: None,
+                cwd: None,
                 started_at: 2.0,
                 message_count: 4,
             },
@@ -1418,8 +1561,35 @@ mod tests {
     }
 
     #[test]
-    fn tool_media_events_and_persisted_media_lines_populate_tool_card_previews() {
-        let mut st = GuiState::new(PathBuf::from("/tmp/profile-a"));
+    fn tool_media_events_and_persisted_media_lines_validate_roots_and_reject_unc() {
+        let base = std::env::temp_dir().join(format!(
+            "hermes-gui-media-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let profile = base.join("profile-a");
+        let cache_images = profile.join("cache").join("images");
+        let workspace = base.join("workspace");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&cache_images).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let cached_png = cache_images.join("img_abcdef012345.png");
+        let ws_png = workspace.join("diagram.png");
+        let outside_png = outside.join("secret.png");
+        std::fs::write(&cached_png, b"png").unwrap();
+        std::fs::write(&ws_png, b"png").unwrap();
+        std::fs::write(&outside_png, b"png").unwrap();
+
+        let canon_cached = std::fs::canonicalize(&cached_png).unwrap();
+        let canon_ws = std::fs::canonicalize(&ws_png).unwrap();
+
+        let mut st = GuiState::new(profile.clone());
+        st.set_workspace_path_text(&workspace);
         st.active_turn_id = Some("t-media".into());
         st.apply_turn_event(
             "t-media",
@@ -1437,14 +1607,35 @@ mod tests {
                 seq: 2,
                 event: TurnStreamEvent::ToolMedia {
                     name: "mcp__a3_ds__ds_preview".into(),
-                    path: "/tmp/profile-a/cache/images/img_abcdef012345.png".into(),
+                    path: cached_png.display().to_string(),
+                },
+            },
+        );
+        // UNC and outside paths must be rejected even on ToolMedia.
+        st.apply_turn_event(
+            "t-media",
+            SequencedTurnEvent {
+                seq: 3,
+                event: TurnStreamEvent::ToolMedia {
+                    name: "mcp__a3_ds__ds_preview".into(),
+                    path: r"\\evil.example\share\x.png".into(),
                 },
             },
         );
         st.apply_turn_event(
             "t-media",
             SequencedTurnEvent {
-                seq: 3,
+                seq: 4,
+                event: TurnStreamEvent::ToolMedia {
+                    name: "mcp__a3_ds__ds_preview".into(),
+                    path: outside_png.display().to_string(),
+                },
+            },
+        );
+        st.apply_turn_event(
+            "t-media",
+            SequencedTurnEvent {
+                seq: 5,
                 event: TurnStreamEvent::ToolFinished {
                     name: "mcp__a3_ds__ds_preview".into(),
                     succeeded: true,
@@ -1459,20 +1650,26 @@ mod tests {
                 detail: None,
                 summary: None,
                 live_output: Vec::new(),
-                media_paths: vec![PathBuf::from(
-                    "/tmp/profile-a/cache/images/img_abcdef012345.png"
-                )],
+                media_paths: vec![canon_cached.clone()],
                 state: ToolCardState::Succeeded,
             }]
         );
 
-        let extracted = extract_media_image_paths(
-            "Страница: /tmp/preview.html\nMEDIA:/tmp/profile-a/cache/images/img_1.png\nMEDIA:/tmp/audio.ogg",
+        let text = format!(
+            "Страница: /tmp/preview.html\n\
+             MEDIA:{}\n\
+             MEDIA:diagram.png\n\
+             MEDIA:{}\n\
+             MEDIA:\\\\evil.example\\share\\x.png\n\
+             MEDIA://evil.example/share/y.png\n\
+             MEDIA:/tmp/audio.ogg",
+            cached_png.display(),
+            outside_png.display()
         );
-        assert_eq!(
-            extracted,
-            vec![PathBuf::from("/tmp/profile-a/cache/images/img_1.png")]
-        );
+        let extracted = extract_media_image_paths(&text, &profile, Some(&workspace));
+        assert_eq!(extracted, vec![canon_cached, canon_ws]);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -1523,6 +1720,35 @@ mod tests {
         assert_eq!(reloaded.composer_input.as_str(), "/mcp list");
         assert!(reloaded.history_up(false));
         assert_eq!(reloaded.composer_input.as_str(), "first question");
+
+        // Switching project workspace scopes prompt history per project directory.
+        let proj_a = dir.join("proj-a");
+        let proj_b = dir.join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+
+        st.set_workspace_path_text(&proj_a);
+        assert!(!st.history_up(false));
+        st.record_prompt("alpha prompt");
+
+        st.set_workspace_path_text(&proj_b);
+        assert!(
+            !st.history_up(false),
+            "proj-b should not inherit proj-a prompt history"
+        );
+        st.record_prompt("beta prompt");
+
+        st.set_workspace_path_text(&proj_a);
+        assert!(st.history_up(false));
+        assert_eq!(st.composer_input.as_str(), "alpha prompt");
+        assert_eq!(st.prompt_history, vec!["alpha prompt"]);
+        assert!(st.history_up(false));
+        assert_eq!(st.composer_input.as_str(), "alpha prompt");
+
+        st.set_workspace_path_text(&proj_b);
+        assert!(st.history_up(false));
+        assert_eq!(st.composer_input.as_str(), "beta prompt");
+        assert_eq!(st.prompt_history, vec!["beta prompt"]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

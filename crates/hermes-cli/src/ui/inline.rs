@@ -32,8 +32,9 @@ use crate::ui::markdown::StreamMarkdown;
 use crate::ui::{
     active_at_token, format_context_length, format_duration_ms, format_shell_escape,
     format_skills_list, format_tokens_compact, load_resumed_session, match_slash_commands,
-    parse_stderr_event, record_prompt_history, ActiveUi, FeedEntry, NoticeKind, ParsedStderr,
-    RecapEntry, ReplState, ResumeRecap, ToolStatus, UiOutcome, HELP_TEXT, SLASH_COMMANDS,
+    parse_stderr_event, record_prompt_history_for_project, ActiveUi, FeedEntry, NoticeKind,
+    ParsedStderr, RecapEntry, ReplState, ResumeRecap, ToolStatus, UiOutcome, HELP_TEXT,
+    SLASH_COMMANDS,
 };
 
 const PROMPT: &str = "› ";
@@ -468,6 +469,7 @@ pub async fn run(
 
     let mut rerun: Option<String> = None;
     let mut pending_sessions: Vec<String> = Vec::new();
+    let mut last_listed_sessions: Vec<String> = Vec::new();
     let mut outcome = UiOutcome::Exit;
 
     loop {
@@ -492,7 +494,13 @@ pub async fn run(
             if line.chars().all(|c| c.is_ascii_digit()) {
                 if let Ok(index) = line.parse::<usize>() {
                     if index >= 1 && index <= candidates.len() {
-                        resume_inline_target(home, state, &candidates[index - 1], styled);
+                        resume_inline_target(
+                            home,
+                            state,
+                            &candidates[index - 1],
+                            &last_listed_sessions,
+                            styled,
+                        );
                         continue;
                     }
                     eprintln!(
@@ -505,7 +513,12 @@ pub async fn run(
         }
         if !matches!(line, "/exit" | "/quit") {
             let _ = editor.add_history_entry(line);
-            record_prompt_history(home, &mut state.prompt_history, line);
+            record_prompt_history_for_project(
+                home,
+                Some(&state.cwd),
+                &mut state.prompt_history,
+                line,
+            );
         }
         if let Some(shell_cmd) = line.strip_prefix('!').filter(|_| !line.contains('\n')) {
             let (is_err, output) = format_shell_escape(&cwd, shell_cmd);
@@ -681,17 +694,38 @@ pub async fn run(
                             "list" | "ls" | "browse"
                         ) =>
                 {
-                    pending_sessions = list_sessions(home, state.session.as_deref(), styled);
+                    pending_sessions = list_sessions(
+                        home,
+                        state.session.as_deref(),
+                        Some(&state.cwd),
+                        styled,
+                    );
+                    last_listed_sessions = pending_sessions.clone();
+                }
+                "sessions"
+                    if matches!(
+                        argument.to_ascii_lowercase().as_str(),
+                        "all" | "--all" | "-a"
+                    ) =>
+                {
+                    pending_sessions = list_sessions(home, state.session.as_deref(), None, styled);
+                    last_listed_sessions = pending_sessions.clone();
                 }
                 "sessions" => {
-                    resume_inline_target(home, state, argument, styled);
+                    resume_inline_target(home, state, argument, &last_listed_sessions, styled);
                 }
                 "resume" if argument.is_empty() => {
                     eprintln!("Usage: /resume <session id | number | title>");
-                    pending_sessions = list_sessions(home, state.session.as_deref(), styled);
+                    pending_sessions = list_sessions(
+                        home,
+                        state.session.as_deref(),
+                        Some(&state.cwd),
+                        styled,
+                    );
+                    last_listed_sessions = pending_sessions.clone();
                 }
                 "resume" => {
-                    resume_inline_target(home, state, argument, styled);
+                    resume_inline_target(home, state, argument, &last_listed_sessions, styled);
                 }
                 "browser" => {
                     let (is_err, msg) =
@@ -1257,13 +1291,29 @@ fn print_resume_recap(recap: &ResumeRecap, styled: bool, to_stderr: bool) {
     }
 }
 
-fn resume_inline_target(home: Option<&Path>, state: &mut ReplState, target: &str, styled: bool) {
+fn resume_inline_target(
+    home: Option<&Path>,
+    state: &mut ReplState,
+    target: &str,
+    last_listed: &[String],
+    styled: bool,
+) {
     let mut resolved_query = target.to_owned();
     if target.chars().all(|c| c.is_ascii_digit()) {
         if let Ok(index) = target.parse::<usize>() {
-            if let Some(home) = home {
+            if !last_listed.is_empty() {
+                if index >= 1 && index <= last_listed.len() {
+                    resolved_query = last_listed[index - 1].clone();
+                } else {
+                    eprintln!(
+                        "Session number {index} is out of range (1..={}).",
+                        last_listed.len()
+                    );
+                    return;
+                }
+            } else if let Some(home) = home {
                 match hermes_runtime::storage::SessionStore::open_read_only(home)
-                    .and_then(|s| s.recent(20, None))
+                    .and_then(|s| s.recent_in_cwd(20, None, Some(&state.cwd)))
                 {
                     Ok(sessions) if index >= 1 && index <= sessions.len() => {
                         resolved_query = sessions[index - 1].id.clone();
@@ -1297,23 +1347,54 @@ fn resume_inline_target(home: Option<&Path>, state: &mut ReplState, target: &str
     }
 }
 
-fn list_sessions(home: Option<&Path>, active: Option<&str>, styled: bool) -> Vec<String> {
+fn list_sessions(
+    home: Option<&Path>,
+    active: Option<&str>,
+    cwd: Option<&Path>,
+    styled: bool,
+) -> Vec<String> {
     let Some(home) = home else {
         println!("No saved sessions yet.");
         return Vec::new();
     };
     let listed = hermes_runtime::storage::SessionStore::open_read_only(home)
-        .and_then(|store| store.recent(20, None));
+        .and_then(|store| store.recent_in_cwd(20, None, cwd));
     match listed {
         Ok(sessions) if sessions.is_empty() => {
-            println!("No saved sessions yet.");
+            if let Some(dir) = cwd {
+                println!(
+                    "No saved sessions in '{}' yet (use `/sessions all` to view other projects).",
+                    hermes_runtime::paths::short_project_label(dir)
+                );
+            } else {
+                println!("No saved sessions yet.");
+            }
             Vec::new()
         }
         Ok(sessions) => {
+            let show_project = cwd.is_none();
             let mut ids = Vec::with_capacity(sessions.len());
             for (idx, session) in sessions.into_iter().enumerate() {
                 let text = session.title.or(session.preview).unwrap_or_default();
-                let preview = approval::sanitize_terminal_text(&text).replace('\n', " ");
+                let project_prefix = if show_project {
+                    session
+                        .cwd
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|p| {
+                            format!(
+                                "[{}] ",
+                                hermes_runtime::paths::short_project_label(Path::new(p))
+                            )
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let preview = format!(
+                    "{project_prefix}{}",
+                    approval::sanitize_terminal_text(&text).replace('\n', " ")
+                );
                 let marker = if active == Some(session.id.as_str()) {
                     " *"
                 } else {

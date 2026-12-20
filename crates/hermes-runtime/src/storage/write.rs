@@ -339,6 +339,8 @@ impl<'a> SessionWriter<'a> {
             .filter(|parent| parent.ends_with("profiles"))
             .and_then(|_| self.profile.file_name()?.to_str())
             .unwrap_or("default");
+        let normalized_cwd = crate::paths::normalize_project_dir(cwd);
+        let cwd_str = normalized_cwd.to_str().or_else(|| cwd.to_str());
         transaction.execute(
             "INSERT INTO sessions(id, source, created_source, model, system_prompt, cwd, profile_name,
                                   started_at, ended_at, end_reason, last_activity_at)
@@ -348,7 +350,7 @@ impl<'a> SessionWriter<'a> {
                 self.source,
                 turn.model,
                 turn.system_prompt,
-                cwd.to_str(),
+                cwd_str,
                 profile_name,
                 self.started_at,
                 ended_at

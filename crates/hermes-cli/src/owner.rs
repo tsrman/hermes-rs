@@ -426,8 +426,13 @@ async fn handle_v2(
             let profiles = discover_profiles(&home);
             write_frame(&mut stream, &GuiReply::Profiles { profiles }).await
         }
-        GuiCommand::ListSessions { limit, query } => {
-            let reply = match list_profile_sessions(&home, limit, query.as_deref()) {
+        GuiCommand::ListSessions { limit, query, cwd } => {
+            let cwd_path = cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(Path::new);
+            let reply = match list_profile_sessions(&home, limit, query.as_deref(), cwd_path) {
                 Ok(sessions) => GuiReply::Sessions { sessions },
                 Err(message) => GuiReply::Error { message },
             };
@@ -672,7 +677,7 @@ async fn execute_gui_mcp_command(
             }
         }
         "reload" => {
-            mcp_pool.shutdown().await;
+            mcp_pool.reset().await;
             match hermes_runtime::config::load_chat_settings(Some(home)) {
                 Ok(settings) => {
                     let names: Vec<&str> = settings
@@ -716,7 +721,7 @@ async fn execute_gui_mcp_command(
                         if enable { "true" } else { "false" },
                     ) {
                         Ok(()) => {
-                            mcp_pool.shutdown().await;
+                            mcp_pool.reset().await;
                             (
                                 false,
                                 format!(

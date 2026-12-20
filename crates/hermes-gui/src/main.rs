@@ -154,8 +154,7 @@ impl HermesAppView {
                     }
                     self.state.owner_connected = true;
                     self.state.profiles = profiles;
-                    self.client
-                        .list_sessions(profile, self.state.search_input.as_str().to_owned());
+                    self.refresh_sessions();
                     if self.client.view_revision() != view_revision {
                         continue;
                     }
@@ -197,16 +196,35 @@ impl HermesAppView {
                         self.client.change_view();
                     }
                     self.state.handle_session_deleted(&session_id);
-                    self.client.list_sessions(
-                        self.state.active_profile.clone(),
-                        self.state.search_input.as_str().to_owned(),
-                    );
+                    self.refresh_sessions();
                 }
                 BackendUpdate::TranscriptLoaded {
                     session,
                     messages,
                     active_turn_id,
                 } => {
+                    if let Some(cwd_str) = session.cwd.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let candidate = PathBuf::from(cwd_str);
+                        if candidate.is_dir()
+                            && !hermes_runtime::paths::is_broad_unsafe_workspace(&candidate)
+                            && !hermes_runtime::paths::same_project_dir(
+                                &candidate,
+                                &self.workspace_root,
+                            )
+                        {
+                            let canonical = candidate
+                                .canonical()
+                                .unwrap_or_else(|_| simplify(candidate));
+                            self.workspace_root = canonical.clone();
+                            self.workspace_prefs
+                                .record_and_save(&self.state.active_profile, &canonical);
+                            self.state.set_workspace_path_text(&canonical);
+                            self.state.attachments.clear();
+                            if self.state.owner_connected {
+                                self.refresh_sessions();
+                            }
+                        }
+                    }
                     let reattach = active_turn_id.clone();
                     self.state
                         .load_transcript(session, messages, active_turn_id);
@@ -247,10 +265,7 @@ impl HermesAppView {
                                 self.load_session(id);
                             }
                         }
-                        self.client.list_sessions(
-                            self.state.active_profile.clone(),
-                            self.state.search_input.as_str().to_owned(),
-                        );
+                        self.refresh_sessions();
                     }
                 }
                 BackendUpdate::SkillsSynced {
@@ -640,6 +655,15 @@ impl HermesAppView {
         }
     }
 
+    fn refresh_sessions(&mut self) {
+        let cwd = (!self.state.show_all_project_sessions).then(|| self.workspace_root.clone());
+        self.client.list_sessions(
+            self.state.active_profile.clone(),
+            self.state.search_input.as_str().to_owned(),
+            cwd,
+        );
+    }
+
     fn set_workspace_root(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         let canonical = dir.canonical().unwrap_or_else(|_| simplify(dir));
         self.workspace_root = canonical.clone();
@@ -648,6 +672,9 @@ impl HermesAppView {
         self.state.set_workspace_path_text(&canonical);
         self.state.attachments.clear();
         self.state.status_message = format!("Project folder: {}", canonical.display());
+        if self.state.owner_connected {
+            self.refresh_sessions();
+        }
         cx.notify();
     }
 
@@ -1296,10 +1323,7 @@ impl HermesAppView {
                     if self.input_target == InputTarget::Composer {
                         self.state.reset_history_nav();
                     } else if self.input_target == InputTarget::Search {
-                        self.client.list_sessions(
-                            self.state.active_profile.clone(),
-                            self.state.search_input.as_str().to_owned(),
-                        );
+                        self.refresh_sessions();
                     }
                     cx.notify();
                     return;
@@ -1335,8 +1359,7 @@ impl HermesAppView {
             if self.input_target == InputTarget::Composer {
                 self.state.reset_history_nav();
             } else if self.input_target == InputTarget::Search {
-                self.client
-                    .list_sessions(self.state.active_profile.clone(), String::new());
+                self.refresh_sessions();
             }
             cx.notify();
             return;
@@ -1396,10 +1419,7 @@ impl HermesAppView {
                 if self.input_target == InputTarget::Composer {
                     self.state.reset_history_nav();
                 } else if self.input_target == InputTarget::Search {
-                    self.client.list_sessions(
-                        self.state.active_profile.clone(),
-                        self.state.search_input.as_str().to_owned(),
-                    );
+                    self.refresh_sessions();
                 }
                 cx.notify();
             }
@@ -1505,10 +1525,7 @@ impl HermesAppView {
                             self.state.palette_index = 0;
                             self.state.reset_history_nav();
                         } else if self.input_target == InputTarget::Search {
-                            self.client.list_sessions(
-                                self.state.active_profile.clone(),
-                                self.state.search_input.as_str().to_owned(),
-                            );
+                            self.refresh_sessions();
                         }
                         cx.notify();
                     }
@@ -1522,10 +1539,7 @@ impl HermesAppView {
                             self.state.palette_index = 0;
                             self.state.reset_history_nav();
                         } else if self.input_target == InputTarget::Search {
-                            self.client.list_sessions(
-                                self.state.active_profile.clone(),
-                                self.state.search_input.as_str().to_owned(),
-                            );
+                            self.refresh_sessions();
                         }
                         cx.notify();
                     }
@@ -1542,10 +1556,7 @@ impl HermesAppView {
                     }
                 }
                 InputTarget::Search => {
-                    self.client.list_sessions(
-                        self.state.active_profile.clone(),
-                        self.state.search_input.as_str().to_owned(),
-                    );
+                    self.refresh_sessions();
                 }
                 InputTarget::WorkspacePath => {
                     self.apply_workspace_path_input(cx);
@@ -1589,10 +1600,7 @@ impl HermesAppView {
                         self.state.palette_index = 0;
                         self.state.reset_history_nav();
                     } else if self.input_target == InputTarget::Search {
-                        self.client.list_sessions(
-                            self.state.active_profile.clone(),
-                            self.state.search_input.as_str().to_owned(),
-                        );
+                        self.refresh_sessions();
                     }
                     cx.notify();
                 }
@@ -1702,9 +1710,23 @@ impl Render for HermesAppView {
                     .clone()
                     .filter(|t| !t.trim().is_empty())
                     .unwrap_or_else(|| sid.clone());
+                let project_badge = if self.state.show_all_project_sessions {
+                    sess.cwd
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|p| {
+                            format!(
+                                " · 📁 {}",
+                                hermes_runtime::paths::short_project_label(std::path::Path::new(p))
+                            )
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
                 let subtitle = match sess.model.as_deref() {
-                    Some(model) => format!("{} msgs · {model}", sess.message_count),
-                    None => format!("{} msgs", sess.message_count),
+                    Some(model) => format!("{} msgs · {model}{project_badge}", sess.message_count),
+                    None => format!("{} msgs{project_badge}", sess.message_count),
                 };
                 div()
                     .w_full()
@@ -1847,7 +1869,7 @@ impl Render for HermesAppView {
                         )
                         .into_any_element()
                 }
-                FeedRow::Assistant(text) => {
+                FeedRow::Assistant { text, media_paths } => {
                     let copy_reply = text.clone();
                     let row_has_selection = active_feed_sel
                         .is_some_and(|sel| !sel.dragging && sel.touches_row(row_idx));
@@ -1858,9 +1880,9 @@ impl Render for HermesAppView {
                         active_feed_sel,
                         cx,
                     );
-                    let assistant_media: Vec<_> = crate::state::extract_media_image_paths(text)
-                        .into_iter()
-                        .filter(|p| p.is_file())
+                    let assistant_media: Vec<_> = media_paths
+                        .iter()
+                        .cloned()
                         .map(|path| {
                             let label = path
                                 .file_name()
@@ -2082,7 +2104,6 @@ impl Render for HermesAppView {
                     };
                     let media_children: Vec<_> = media_paths
                         .iter()
-                        .filter(|p| p.is_file())
                         .map(|path| {
                             let label = path
                                 .file_name()
@@ -2535,6 +2556,93 @@ impl Render for HermesAppView {
                                         .children(recent_workspaces_ui),
                                 )
                             }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_xs().text_color(text_dim).child("Sessions"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_row()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(if !self.state.show_all_project_sessions {
+                                                bg_user
+                                            } else {
+                                                bg_card
+                                            })
+                                            .border_1()
+                                            .border_color(
+                                                if !self.state.show_all_project_sessions {
+                                                    accent
+                                                } else {
+                                                    border
+                                                },
+                                            )
+                                            .text_xs()
+                                            .text_color(if !self.state.show_all_project_sessions {
+                                                text_main
+                                            } else {
+                                                text_dim
+                                            })
+                                            .child("Project")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|view, _, _, cx| {
+                                                    if view.state.show_all_project_sessions {
+                                                        view.state.show_all_project_sessions =
+                                                            false;
+                                                        view.refresh_sessions();
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .px_2()
+                                            .py_1()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .bg(if self.state.show_all_project_sessions {
+                                                bg_user
+                                            } else {
+                                                bg_card
+                                            })
+                                            .border_1()
+                                            .border_color(if self.state.show_all_project_sessions {
+                                                accent
+                                            } else {
+                                                border
+                                            })
+                                            .text_xs()
+                                            .text_color(if self.state.show_all_project_sessions {
+                                                text_main
+                                            } else {
+                                                text_dim
+                                            })
+                                            .child("All")
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|view, _, _, cx| {
+                                                    if !view.state.show_all_project_sessions {
+                                                        view.state.show_all_project_sessions = true;
+                                                        view.refresh_sessions();
+                                                        cx.notify();
+                                                    }
+                                                }),
+                                            ),
+                                    ),
+                            ),
                     )
                     .child(
                         div()

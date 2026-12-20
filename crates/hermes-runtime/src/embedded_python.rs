@@ -3444,10 +3444,27 @@ def _install_subprocess_shim():
                 if base.endswith(suf) and len(base) > len(suf):
                     base = base[:-len(suf)]
             return base
-        # Peel shell wrappers (`cmd /c`, `powershell -c`, `sh -c`, `bash -c`)
+        # Peel `env` and shell wrappers (`cmd /c`, `powershell -c`, `sh -c`, `bash -c`)
         i = 0
         while i < len(tokens):
             st = _stem(tokens[i])
+            if st == "env":
+                j = i + 1
+                while j < len(tokens):
+                    tok = str(tokens[j]).strip()
+                    if tok == "--":
+                        j += 1
+                        break
+                    if tok in ("-u", "--unset", "-C", "--chdir", "-S", "--split-string"):
+                        j += 2
+                        continue
+                    if tok.startswith("-") or ("=" in tok and not tok.startswith("=")):
+                        j += 1
+                        continue
+                    break
+                if j > i and j < len(tokens):
+                    i = j
+                    continue
             if st in ("cmd", "powershell", "pwsh", "sh", "bash"):
                 j = i + 1
                 while j < len(tokens):
@@ -3468,19 +3485,33 @@ def _install_subprocess_shim():
         rest = tokens[i:]
         if not rest:
             return False
+        def _has_install_subcommand(sub_tokens):
+            for tok in sub_tokens:
+                low = str(tok).strip().lower()
+                if not low or low == "--":
+                    break
+                if low.startswith("-"):
+                    continue
+                return low == "install"
+            return False
         st0 = _stem(rest[0])
-        if st0 in ("pip", "pip3", "easy_install") or (st0.startswith("pip3.") and st0[5:].isdigit()):
+        if st0 == "easy_install":
             return True
+        if st0 in ("pip", "pip3") or (st0.startswith("pip3.") and st0[5:].isdigit()):
+            return _has_install_subcommand(rest[1:])
         if st0 in ("python", "python3", "py") or (st0.startswith("python3.") and st0[8:].isdigit()):
             for k in range(1, len(rest) - 1):
-                if str(rest[k]).strip() == "-m" and _stem(rest[k + 1]) in ("pip", "ensurepip"):
-                    return True
-        if st0 == "uv" and len(rest) >= 2 and str(rest[1]).strip().lower() in ("pip", "add"):
-            return True
-        if st0 in ("conda", "mamba", "pipenv") and len(rest) >= 2 and str(rest[1]).strip().lower() == "install":
-            return True
-        if st0 == "poetry" and len(rest) >= 2 and str(rest[1]).strip().lower() == "add":
-            return True
+                if str(rest[k]).strip() == "-m":
+                    mod = _stem(rest[k + 1])
+                    if mod == "ensurepip":
+                        return True
+                    if mod == "pip":
+                        return _has_install_subcommand(rest[k + 2:])
+                    break
+        if st0 == "uv" and len(rest) >= 3 and str(rest[1]).strip().lower() == "pip":
+            return _has_install_subcommand(rest[2:])
+        if st0 in ("conda", "mamba") and len(rest) >= 2:
+            return _has_install_subcommand(rest[1:])
         return False
 
     def _is_package_install_cmdline(cmdline):
@@ -4757,10 +4788,11 @@ print("FOOLPROOF_DELETE_GUARD_OK")
 import subprocess
 
 for label, args, use_shell in [
-    ("pip list", ["pip", "install", "pandas"], False),
+    ("pip install", ["pip", "install", "pandas"], False),
     ("pip3 shell", "pip3 install openpyxl", True),
     ("python -m pip", ["python", "-m", "pip", "install", "pypdf"], False),
     ("cmd wrapper pip", ["cmd", "/c", "echo hi && pip install requests"], False),
+    ("env wrapper pip", ["env", "PIP_NO_CACHE_DIR=1", "pip", "install", "requests"], False),
     ("uv pip", ["uv", "pip", "install", "numpy"], False),
 ]:
     blocked = False
@@ -4798,6 +4830,49 @@ print("PIP_BLOCKED_OK")
         assert_eq!(
             terminal_calls, 0,
             "pip install attempts must be blocked before calling terminal"
+        );
+
+        // Read-only pip inspection and project dependency managers must NOT be blocked.
+        let allowed_code = r#"
+import subprocess
+
+for args in [
+    ["pip", "list"],
+    ["pip", "--version"],
+    ["python", "-m", "pip", "list"],
+    ["uv", "add", "pytest"],
+    ["poetry", "add", "pytest"],
+]:
+    subprocess.run(args, shell=False)
+
+print("NON_INSTALL_ALLOWED_OK")
+"#;
+        let mut allowed_calls = 0usize;
+        assert!(kernel.start_cell(allowed_code, dir.path()));
+        let allowed_payload = loop {
+            match kernel.next_event(deadline).await {
+                EmbeddedEvent::Done(p) => break p,
+                EmbeddedEvent::Output(_) => {}
+                EmbeddedEvent::ToolCall { tool, .. } => {
+                    if tool == "terminal" || tool == "terminal_argv" {
+                        allowed_calls += 1;
+                    }
+                    assert!(kernel.send_tool_reply(json!({"output": "ok", "exit_code": 0})));
+                }
+                other => panic!("unexpected event: {:?}", std::mem::discriminant(&other)),
+            }
+        };
+        assert_eq!(allowed_payload["status"], "ok", "{allowed_payload}");
+        assert!(
+            allowed_payload["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("NON_INSTALL_ALLOWED_OK"),
+            "{allowed_payload}"
+        );
+        assert_eq!(
+            allowed_calls, 5,
+            "read-only pip and project dependency manager commands should reach terminal"
         );
 
         let xlsx_err = run_test_cell(&mut kernel, "import openpyxl", dir.path(), deadline).await;

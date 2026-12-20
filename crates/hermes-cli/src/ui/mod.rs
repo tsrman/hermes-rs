@@ -717,10 +717,12 @@ pub struct ReplState {
     pub exit_code: u8,
     pub color: bool,
     pub profile_label: String,
+    /// Canonicalized project working directory for this REPL session (scopes prompt history & sessions).
+    pub cwd: PathBuf,
     /// Conversation history snapshot kept in memory for seamless Inline ↔ TUI transitions.
     pub feed_entries: Vec<FeedEntry>,
-    /// Shared prompt input history (loaded from `<home>/.hsr_history`, persisted across sessions
-    /// and shared between Inline and TUI modes).
+    /// Prompt input history scoped to the current project directory (`<home>/projects/<key>/history`,
+    /// shared between Inline, TUI, and GUI for the same project).
     pub prompt_history: Vec<String>,
 }
 
@@ -765,10 +767,21 @@ pub enum UiOutcome {
 
 impl ReplState {
     pub fn new(home: Option<&Path>, request: ChatRequest, color: bool) -> Self {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::new_in_dir(home, request, color, cwd)
+    }
+
+    pub fn new_in_dir(
+        home: Option<&Path>,
+        request: ChatRequest,
+        color: bool,
+        cwd: PathBuf,
+    ) -> Self {
         let session = request.resume().map(str::to_owned);
         let default_model = request.primary_model().map(str::to_owned);
         let profile_label = profile_display_name(home);
-        let prompt_history = load_prompt_history(home);
+        let cwd = hermes_runtime::paths::normalize_project_dir(&cwd);
+        let prompt_history = load_prompt_history_for_project(home, Some(&cwd));
         Self {
             request,
             default_model,
@@ -787,6 +800,7 @@ impl ReplState {
             exit_code: 0,
             color,
             profile_label,
+            cwd,
             feed_entries: Vec::new(),
             prompt_history,
         }
@@ -844,9 +858,22 @@ pub fn format_prompt_cache_status(remaining_secs: u64) -> String {
     }
 }
 
-/// Primary history file path under the selected profile directory.
+/// Primary global history file path under the selected profile directory.
 pub fn history_path(home: Option<&Path>) -> Option<PathBuf> {
     home.map(|home| home.join(".hsr_history"))
+}
+
+/// Prompt history file path scoped to a project working directory (`<home>/projects/<key>/history`),
+/// falling back to `<home>/.hsr_history` when `cwd` is `None`.
+pub fn project_history_path(home: Option<&Path>, cwd: Option<&Path>) -> Option<PathBuf> {
+    let home = home?;
+    match cwd {
+        Some(dir) => {
+            let key = hermes_runtime::paths::project_dir_key(dir);
+            Some(home.join("projects").join(key).join("history"))
+        }
+        None => Some(home.join(".hsr_history")),
+    }
 }
 
 /// Decode a rustyline `#V2` escaped history line (`\n` -> newline, `\\` -> `\`).
@@ -885,23 +912,21 @@ fn escape_history_line(entry: &str) -> String {
     out
 }
 
-/// Load previous prompt history from `<home>/.hsr_history` (falling back to `.hermes_history`).
-pub fn load_prompt_history(home: Option<&Path>) -> Vec<String> {
-    let Some(home) = home else {
-        return Vec::new();
-    };
-    let primary = home.join(".hsr_history");
-    let path = if primary.is_file() {
-        primary
-    } else {
-        let legacy = home.join(".hermes_history");
-        if legacy.is_file() {
-            legacy
-        } else {
-            return Vec::new();
+fn append_history_file(path: &Path, entry: &str) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let needs_header = !path.exists() || fs::metadata(path).map(|m| m.len() == 0).unwrap_or(true);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        if needs_header {
+            let _ = writeln!(file, "#V2");
         }
-    };
-    let Ok(contents) = fs::read_to_string(&path) else {
+        let _ = writeln!(file, "{}", escape_history_line(entry));
+    }
+}
+
+fn read_history_file(path: &Path) -> Vec<String> {
+    let Ok(contents) = fs::read_to_string(path) else {
         return Vec::new();
     };
     let mut lines = contents.lines();
@@ -929,8 +954,55 @@ pub fn load_prompt_history(home: Option<&Path>) -> Vec<String> {
     history
 }
 
+/// Load previous global prompt history from `<home>/.hsr_history` (falling back to `.hermes_history`).
+pub fn load_prompt_history(home: Option<&Path>) -> Vec<String> {
+    load_prompt_history_for_project(home, None)
+}
+
+/// Load prompt history scoped to a specific project directory (`<home>/projects/<key>/history`).
+/// When `cwd` is `None`, reads global `<home>/.hsr_history` (falling back to `.hermes_history`).
+pub fn load_prompt_history_for_project(home: Option<&Path>, cwd: Option<&Path>) -> Vec<String> {
+    let Some(home) = home else {
+        return Vec::new();
+    };
+    if let Some(dir) = cwd {
+        let Some(path) = project_history_path(Some(home), Some(dir)) else {
+            return Vec::new();
+        };
+        return if path.is_file() {
+            read_history_file(&path)
+        } else {
+            Vec::new()
+        };
+    }
+    let primary = home.join(".hsr_history");
+    let path = if primary.is_file() {
+        primary
+    } else {
+        let legacy = home.join(".hermes_history");
+        if legacy.is_file() {
+            legacy
+        } else {
+            return Vec::new();
+        }
+    };
+    read_history_file(&path)
+}
+
 /// Record a submitted entry into in-memory prompt history and persist it to `<home>/.hsr_history`.
 pub fn record_prompt_history(home: Option<&Path>, history: &mut Vec<String>, entry: &str) {
+    record_prompt_history_for_project(home, None, history, entry);
+}
+
+/// Record a submitted entry into in-memory prompt history and persist it to the project-scoped
+/// history file `<home>/projects/<key>/history` (and also append to global `<home>/.hsr_history`
+/// for compatibility).
+pub fn record_prompt_history_for_project(
+    home: Option<&Path>,
+    cwd: Option<&Path>,
+    history: &mut Vec<String>,
+    entry: &str,
+) {
     let trimmed = entry.trim();
     if trimmed.is_empty() {
         return;
@@ -942,18 +1014,13 @@ pub fn record_prompt_history(home: Option<&Path>, history: &mut Vec<String>, ent
     if history.len() > 1000 {
         history.drain(..history.len() - 1000);
     }
-    let Some(path) = history_path(home) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let needs_header = !path.exists() || fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true);
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-        if needs_header {
-            let _ = writeln!(file, "#V2");
+    if let Some(dir) = cwd {
+        if let Some(proj_path) = project_history_path(home, Some(dir)) {
+            append_history_file(&proj_path, trimmed);
         }
-        let _ = writeln!(file, "{}", escape_history_line(trimmed));
+    }
+    if let Some(global_path) = history_path(home) {
+        append_history_file(&global_path, trimmed);
     }
 }
 

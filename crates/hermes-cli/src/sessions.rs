@@ -6,10 +6,16 @@ use hermes_runtime::storage::{migrate_session_copy, SessionStore, TranscriptOpti
 
 #[derive(Subcommand)]
 pub enum Command {
-    /// List recent sessions, newest first.
+    /// List recent sessions, newest first (scoped to the current directory by default).
     List {
         #[arg(long, default_value_t = 20, value_parser = clap::value_parser!(u32).range(1..))]
         limit: u32,
+        /// Show sessions from all project directories instead of only the current directory.
+        #[arg(short = 'a', long)]
+        all: bool,
+        /// Filter sessions to a specific project directory instead of the current directory.
+        #[arg(long, value_name = "PATH", conflicts_with = "all")]
+        cwd: Option<PathBuf>,
     },
     /// Print a stored transcript as JSON.
     Show {
@@ -55,10 +61,17 @@ pub fn run(home: &Path, command: Command) -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
             serde_json::to_writer(&mut output, &transcript)
         }
-        Command::List { limit } => {
+        Command::List { limit, all, cwd } => {
             let store = SessionStore::open_read_only(home).map_err(|error| error.to_string())?;
+            let filter_dir = if all {
+                None
+            } else {
+                Some(cwd.unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                }))
+            };
             for session in store
-                .recent(limit, None)
+                .recent_in_cwd(limit, None, filter_dir.as_deref())
                 .map_err(|error| error.to_string())?
             {
                 let text = session
@@ -66,15 +79,39 @@ pub fn run(home: &Path, command: Command) -> Result<(), String> {
                     .or(session.preview)
                     .unwrap_or_default()
                     .replace('\n', " ");
-                writeln!(
-                    output,
-                    "{}  {:>4} msgs  {}  {}",
-                    session.id,
-                    session.message_count,
-                    session.model.unwrap_or_default(),
-                    text
-                )
-                .map_err(|error| error.to_string())?;
+                if all {
+                    let project = session
+                        .cwd
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|p| {
+                            format!(
+                                "[{}]  ",
+                                hermes_runtime::paths::short_project_label(Path::new(p))
+                            )
+                        })
+                        .unwrap_or_default();
+                    writeln!(
+                        output,
+                        "{}  {:>4} msgs  {}  {}{}",
+                        session.id,
+                        session.message_count,
+                        session.model.unwrap_or_default(),
+                        project,
+                        text
+                    )
+                    .map_err(|error| error.to_string())?;
+                } else {
+                    writeln!(
+                        output,
+                        "{}  {:>4} msgs  {}  {}",
+                        session.id,
+                        session.message_count,
+                        session.model.unwrap_or_default(),
+                        text
+                    )
+                    .map_err(|error| error.to_string())?;
+                }
             }
             return Ok(());
         }
