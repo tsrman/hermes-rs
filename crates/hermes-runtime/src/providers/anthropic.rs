@@ -71,6 +71,10 @@ impl AnthropicProvider {
         self
     }
 
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     pub async fn complete<F>(
         &self,
         request: &Value,

@@ -664,6 +664,8 @@ pub enum GuiCommand {
     ListSessions {
         limit: usize,
         query: Option<String>,
+        #[serde(default)]
+        cwd: Option<String>,
     },
     LoadSession {
         session_id: String,
@@ -717,6 +719,8 @@ pub struct SessionSummary {
     pub id: String,
     pub title: Option<String>,
     pub model: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
     pub message_count: usize,
     pub started_at: f64,
 }
@@ -1392,6 +1396,7 @@ fn storage_summary_to_wire(rec: StorageSessionSummary) -> SessionSummary {
         id: rec.id,
         title: rec.title.or(rec.preview),
         model: rec.model,
+        cwd: rec.cwd,
         message_count: rec.message_count.max(0) as usize,
         started_at: rec.started_at,
     }
@@ -1402,6 +1407,7 @@ fn session_to_summary(rec: Session, message_count: usize) -> SessionSummary {
         id: rec.id,
         title: rec.title,
         model: rec.model,
+        cwd: rec.cwd,
         message_count,
         started_at: rec.started_at,
     }
@@ -1411,6 +1417,7 @@ pub fn list_profile_sessions(
     home: &Path,
     limit: usize,
     query: Option<&str>,
+    cwd: Option<&Path>,
 ) -> Result<Vec<SessionSummary>, String> {
     let store = match SessionStore::open_read_only(home) {
         Ok(s) => s,
@@ -1419,13 +1426,10 @@ pub fn list_profile_sessions(
     let capped = limit.clamp(1, 200) as u32;
     let q = query.map(str::trim).filter(|s| !s.is_empty());
     let records = if let Some(search) = q {
-        let hit_ids: Vec<String> = store
-            .search(search, capped)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|h| h.session_id)
-            .collect();
-        let all = store.recent(200, None).map_err(|e| e.to_string())?;
+        let hit_ids = store.search_session_ids(search).unwrap_or_default();
+        let all = store
+            .recent_in_cwd(u32::MAX, None, cwd)
+            .map_err(|e| e.to_string())?;
         let lower = search.to_ascii_lowercase();
         all.into_iter()
             .filter(|s| {
@@ -1441,7 +1445,9 @@ pub fn list_profile_sessions(
             .take(capped as usize)
             .collect()
     } else {
-        store.recent(capped, None).map_err(|e| e.to_string())?
+        store
+            .recent_in_cwd(capped, None, cwd)
+            .map_err(|e| e.to_string())?
     };
     Ok(records.into_iter().map(storage_summary_to_wire).collect())
 }
@@ -1789,5 +1795,59 @@ mod tests {
         // Toggling YOLO off mid-turn disables approve_all immediately.
         hub.set_yolo(&turn_id, false).unwrap();
         assert!(!policy.approves_all());
+    }
+
+    #[test]
+    fn list_profile_sessions_search_with_cwd_ignores_global_hit_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let here = tmp.path().join("proj-here");
+        let other = tmp.path().join("proj-other");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&here).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+
+        let conn = rusqlite::Connection::open(profile.join("state.db")).unwrap();
+        conn.execute_batch(include_str!("storage/schema_v33.sql"))
+            .unwrap();
+        conn.execute("INSERT INTO schema_version(version) VALUES (33)", [])
+            .unwrap();
+        // Insert an older matching session in `proj-here`.
+        conn.execute(
+            "INSERT INTO sessions(id, source, created_source, model, cwd, started_at, last_activity_at, message_count)
+             VALUES ('s-here', 'cli', 'cli', 'fixture', ?1, 100.0, 100.0, 1)",
+            rusqlite::params![here.to_str().unwrap()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp, active, compacted)
+             VALUES ('s-here', 'user', 'needlephrase alpha', 100.0, 1, 0)",
+            [],
+        )
+        .unwrap();
+        // Insert 250 newer matching sessions in `proj-other` (> global 200 cap).
+        for i in 0..250 {
+            let id = format!("s-other-{i}");
+            let ts = 200.0 + i as f64;
+            conn.execute(
+                "INSERT INTO sessions(id, source, created_source, model, cwd, started_at, last_activity_at, message_count)
+                 VALUES (?1, 'cli', 'cli', 'fixture', ?2, ?3, ?3, 1)",
+                rusqlite::params![id, other.to_str().unwrap(), ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages(session_id, role, content, timestamp, active, compacted)
+                 VALUES (?1, 'user', 'needlephrase beta', ?2, 1, 0)",
+                rusqlite::params![id, ts],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let hits = list_profile_sessions(&profile, 20, Some("needlephrase"), Some(&here)).unwrap();
+        assert_eq!(
+            hits.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["s-here"]
+        );
     }
 }

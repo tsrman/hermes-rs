@@ -1328,6 +1328,8 @@ pub(super) fn render_modal(
             sessions,
             cursor,
             scroll,
+            show_all,
+            project_label,
         } => {
             let visible_rows = rect.height.saturating_sub(5).max(1) as usize;
             let eff_scroll = if *cursor < *scroll {
@@ -1338,14 +1340,32 @@ pub(super) fn render_modal(
                 *scroll
             };
             let max_preview = rect.width.saturating_sub(36) as usize;
-            let mut lines = vec![Line::from(Span::styled(
+            let scope_header = if *show_all {
                 format!(
-                    "Select a session to resume ({} of {}):",
+                    "All projects ({} of {}):",
                     cursor.saturating_add(1).min(sessions.len()),
                     sessions.len()
-                ),
+                )
+            } else {
+                format!(
+                    "Project '{}' ({} of {}):",
+                    project_label,
+                    cursor.saturating_add(1).min(sessions.len()),
+                    sessions.len()
+                )
+            };
+            let mut lines = vec![Line::from(Span::styled(
+                scope_header,
                 Style::default().fg(Color::DarkGray),
             ))];
+            if sessions.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  No saved sessions in '{project_label}' yet. Press 'a' or Tab for all projects."
+                    ),
+                    Style::default().fg(Color::Yellow),
+                )));
+            }
             for (idx, sess) in sessions
                 .iter()
                 .enumerate()
@@ -1365,7 +1385,24 @@ pub(super) fn render_modal(
                     .as_deref()
                     .or(sess.preview.as_deref())
                     .unwrap_or("");
-                let clean = approval::sanitize_terminal_text(raw_preview).replace('\n', " ");
+                let project_prefix = if *show_all {
+                    sess.cwd
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|p| {
+                            format!(
+                                "[{}] ",
+                                hermes_runtime::paths::short_project_label(std::path::Path::new(p))
+                            )
+                        })
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                let clean = format!(
+                    "{project_prefix}{}",
+                    approval::sanitize_terminal_text(raw_preview).replace('\n', " ")
+                );
                 let preview: String = if max_preview > 3 && clean.chars().count() > max_preview {
                     let mut p: String = clean.chars().take(max_preview - 3).collect();
                     p.push_str("...");
@@ -1393,17 +1430,27 @@ pub(super) fn render_modal(
                 )));
             }
             lines.push(Line::from(""));
+            let toggle_hint = if *show_all {
+                "a/Tab this project"
+            } else {
+                "a/Tab all projects"
+            };
             lines.push(Line::from(Span::styled(
-                " ↑/↓ or j/k select · Enter resume · Esc/q cancel",
+                format!(" ↑/↓ or j/k select · Enter resume · {toggle_hint} · Esc/q cancel"),
                 Style::default().fg(Color::Cyan),
             )));
 
+            let title = if *show_all {
+                " Sessions (All Projects) "
+            } else {
+                " Sessions (Current Project) "
+            };
             let widget = Paragraph::new(lines).block(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(Color::Cyan))
                     .title(Span::styled(
-                        " Sessions ",
+                        title,
                         Style::default()
                             .fg(Color::Cyan)
                             .add_modifier(Modifier::BOLD),

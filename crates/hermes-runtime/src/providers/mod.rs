@@ -20,6 +20,10 @@ pub enum ProviderError {
     IncompleteStream,
     /// The request exceeds the model's context window.
     ContextOverflow,
+    /// The model itself rejected image inputs as unsupported (not a transient size/format error).
+    ImageInputUnsupported {
+        message: String,
+    },
     /// The provider answered with an error object instead of a completion.
     Upstream {
         /// What it said, with credential shapes masked and the length bounded.
@@ -32,6 +36,93 @@ pub enum ProviderError {
 }
 
 const MAX_UPSTREAM_MESSAGE: usize = 500;
+
+/// Extract a bounded, redacted error message string from an HTTP error body (JSON or plain text).
+pub(super) fn extract_error_message(body: &[u8]) -> String {
+    let raw = serde_json::from_slice::<serde_json::Value>(body)
+        .ok()
+        .and_then(|v| {
+            v.pointer("/error/message")
+                .or_else(|| v.get("message"))
+                .or_else(|| v.get("detail"))
+                .or_else(|| v.get("error").filter(|e| e.is_string()))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned());
+    let redacted = crate::redact::redact_sensitive_text(raw.trim());
+    redacted.chars().take(MAX_UPSTREAM_MESSAGE).collect()
+}
+
+/// True when an HTTP 400/422 error body indicates that the *model itself* does not support image
+/// inputs (as opposed to per-image payload errors such as size limits, invalid base64, or corrupt
+/// images).
+pub(super) fn image_input_unsupported_body(body: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const PER_IMAGE_PAYLOAD_ERRORS: &[&str] = &[
+        "exceeds",
+        "too large",
+        "maximum size",
+        "max size",
+        "file size",
+        "image size",
+        "image dimensions",
+        "too many images",
+        "corrupt",
+        "invalid base64",
+        "malformed image",
+        "failed to decode image",
+        "could not decode image",
+        "unsupported image format",
+        "invalid image format",
+        "image url could not be fetched",
+    ];
+    if PER_IMAGE_PAYLOAD_ERRORS.iter().any(|p| lower.contains(p)) {
+        return false;
+    }
+    const UNSUPPORTED_MODALITY_PATTERNS: &[&str] = &[
+        "does not support image",
+        "doesn't support image",
+        "do not support image",
+        "not support image",
+        "does not support vision",
+        "doesn't support vision",
+        "not support vision",
+        "vision is not supported",
+        "does not support multimodal",
+        "doesn't support multimodal",
+        "not a multimodal",
+        "non-multimodal",
+        "multimodal input is not supported",
+        "multimodal is not supported",
+        "image_url is not supported",
+        "images are not supported",
+        "image input is not supported",
+        "image inputs are not supported",
+        "image content is not supported",
+        "image is not supported",
+        "unsupported content type: image",
+        "unsupported content type 'image",
+        "unsupported content type \"image",
+        "unknown content type: image",
+        "unknown variant `image_url`",
+        "unknown variant \"image_url\"",
+        "invalid type: 'image_url'",
+        "invalid type: \"image_url\"",
+        "input_image is not supported",
+        "only supports text",
+        "text-only model",
+        "text only model",
+        "does not accept image",
+        "cannot accept image",
+    ];
+    UNSUPPORTED_MODALITY_PATTERNS
+        .iter()
+        .any(|p| lower.contains(p))
+}
 
 impl ProviderError {
     /// The error an event or a response body carries in `error`, if it carries one.
@@ -87,8 +178,12 @@ impl ProviderError {
             None if labels.trim().is_empty() => "unspecified error",
             None => labels.trim(),
         });
+        let message: String = message.chars().take(MAX_UPSTREAM_MESSAGE).collect();
+        if rejected && image_input_unsupported_body(body.as_bytes()) {
+            return Self::ImageInputUnsupported { message };
+        }
         Self::Upstream {
-            message: message.chars().take(MAX_UPSTREAM_MESSAGE).collect(),
+            message,
             fallback,
             rejected,
         }
@@ -113,8 +208,10 @@ impl ProviderError {
             Self::Http(error) if error.is_connect() => "connection failed".to_owned(),
             Self::Http(_) => "network error".to_owned(),
             Self::HttpStatus(status) => format!("HTTP {status}"),
+            Self::InvalidSse(SseError::EventTooLarge) => "SSE event exceeded size limit".to_owned(),
             Self::IncompleteStream | Self::InvalidSse(_) => "stream interrupted".to_owned(),
             Self::ContextOverflow => "context window exceeded".to_owned(),
+            Self::ImageInputUnsupported { .. } => "model does not support image inputs".to_owned(),
             Self::Upstream { message, .. } => {
                 let first_line = message.lines().next().unwrap_or(message).trim();
                 let mut shortened: String = first_line.chars().take(120).collect();
@@ -230,6 +327,15 @@ pub enum StreamDelta<'a> {
 }
 
 impl Provider {
+    pub(crate) fn endpoint_key(&self) -> &str {
+        match self {
+            Self::OpenAi(provider) => provider.endpoint(),
+            Self::Anthropic(provider) => provider.endpoint(),
+            Self::Responses(provider) => provider.endpoint(),
+            Self::Bedrock(provider) => provider.endpoint_key(),
+        }
+    }
+
     pub async fn complete<F>(
         &self,
         request: &serde_json::Value,

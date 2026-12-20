@@ -1,8 +1,9 @@
 //! One in-memory conversation turn with local tools.
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -737,6 +738,98 @@ fn summarize_tool_result(
 
 const MAX_MCP_MULTIMODAL_IMAGES: usize = 4;
 const MAX_MCP_MULTIMODAL_IMAGE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_REMEMBERED_IMAGE_REJECTING_MODELS: usize = 512;
+
+fn image_rejecting_models() -> &'static Mutex<HashSet<(String, String, String)>> {
+    static MODELS: OnceLock<Mutex<HashSet<(String, String, String)>>> = OnceLock::new();
+    MODELS.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn image_rejection_key(scope: Option<&str>, route: &ModelRoute) -> (String, String, String) {
+    (
+        scope.unwrap_or("").to_owned(),
+        route.provider.endpoint_key().to_owned(),
+        route.model.clone(),
+    )
+}
+
+fn model_rejects_images(scope: Option<&str>, route: &ModelRoute) -> bool {
+    let key = image_rejection_key(scope, route);
+    lock_unpoisoned(image_rejecting_models()).contains(&key)
+}
+
+fn remember_image_rejecting_model(scope: Option<&str>, route: &ModelRoute) {
+    let key = image_rejection_key(scope, route);
+    let mut set = lock_unpoisoned(image_rejecting_models());
+    if set.len() >= MAX_REMEMBERED_IMAGE_REJECTING_MODELS {
+        set.clear();
+    }
+    set.insert(key);
+}
+
+fn is_possible_image_rejection(error: &ProviderError) -> bool {
+    matches!(
+        error,
+        ProviderError::ImageInputUnsupported { .. }
+            | ProviderError::HttpStatus(400 | 422)
+            | ProviderError::Upstream { rejected: true, .. }
+    )
+}
+
+fn messages_have_image_url(messages: &[Value]) -> bool {
+    messages.iter().any(|msg| {
+        msg.get("content")
+            .and_then(Value::as_array)
+            .is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
+            })
+    })
+}
+
+fn strip_images_from_messages(
+    messages: &mut [Value],
+    model: &str,
+    unsupported_model: bool,
+) -> bool {
+    let mut stripped = false;
+    for msg in messages {
+        let Some(parts) = msg.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        let has_image = parts
+            .iter()
+            .any(|part| part.get("type").and_then(Value::as_str) == Some("image_url"));
+        if !has_image {
+            continue;
+        }
+        stripped = true;
+        let mut text_chunks: Vec<&str> = parts
+            .iter()
+            .filter(|part| part.get("type").and_then(Value::as_str) == Some("text"))
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .collect();
+        let note = if unsupported_model {
+            format!(
+                "[Image(s) omitted: model '{model}' does not support image inputs. Refer to file paths in the tool output or use vision_analyze if available.]"
+            )
+        } else {
+            "[Image(s) omitted for this request because the provider rejected the image payload (for example, size or format limits). Refer to file paths in the tool output or use vision_analyze if available.]".to_owned()
+        };
+        // Collapse multipart array back to a plain string so strict text-only endpoints accept it.
+        let replacement = if text_chunks.is_empty() {
+            note
+        } else {
+            text_chunks.push(&note);
+            text_chunks.join("\n")
+        };
+        msg["content"] = Value::String(replacement);
+    }
+    stripped
+}
 
 fn apply_ephemeral_prompt(base: &str, ephemeral: Option<&str>) -> String {
     match ephemeral.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1062,6 +1155,12 @@ pub enum TurnEvent<'a> {
         model: &'a str,
         reason: &'a str,
     },
+    /// Inline image attachments were omitted when retrying (or for a session-remembered non-vision model).
+    ImagesOmitted {
+        model: &'a str,
+        permanent: bool,
+        reason: &'a str,
+    },
     ToolStarted {
         name: &'a str,
         call_id: &'a str,
@@ -1271,6 +1370,7 @@ impl TurnError {
             Self::Provider(
                 ProviderError::InvalidRequest
                     | ProviderError::ContextOverflow
+                    | ProviderError::ImageInputUnsupported { .. }
                     | ProviderError::HttpStatus(400 | 413 | 422)
                     | ProviderError::Upstream { rejected: true, .. }
             )
@@ -1420,6 +1520,8 @@ where
         if stopped() {
             interrupt!(String::new());
         }
+        let mut stripped_images_this_step = false;
+        let mut pending_image_omission: Option<(bool, String)> = None;
         let result = loop {
             if stopped() {
                 interrupt!(String::new());
@@ -1455,7 +1557,26 @@ where
                     }
                 }
             }
-            let request = chat_request(&route.model, &sent, &tools, options.prefill.unwrap_or(&[]));
+            let model_unsupported_images = model_rejects_images(options.state_scope, route);
+            let strip_for_route = stripped_images_this_step || model_unsupported_images;
+            let stripped_copy = if strip_for_route && messages_have_image_url(&sent) {
+                let note_unsupported = model_unsupported_images
+                    || pending_image_omission
+                        .as_ref()
+                        .is_some_and(|(permanent, _)| *permanent);
+                let mut copy = sent.clone();
+                strip_images_from_messages(&mut copy, &route.model, note_unsupported);
+                Some(copy)
+            } else {
+                None
+            };
+            let wire_messages = stripped_copy.as_deref().unwrap_or(&sent);
+            let request = chat_request(
+                &route.model,
+                wire_messages,
+                &tools,
+                options.prefill.unwrap_or(&[]),
+            );
             if let Some(journal) = options.journal {
                 journal.record_for(options.child, "request", json!({"body": request}));
             }
@@ -1525,6 +1646,16 @@ where
                             }),
                         );
                     }
+                    if let Some((permanent, reason)) = pending_image_omission.take() {
+                        if permanent {
+                            remember_image_rejecting_model(options.state_scope, route);
+                        }
+                        on_event(TurnEvent::ImagesOmitted {
+                            model: &route.model,
+                            permanent,
+                            reason: &reason,
+                        });
+                    }
                     break result;
                 }
                 Err(error) => {
@@ -1567,6 +1698,18 @@ where
                             }
                         }
                     }
+                    if !emitted_text
+                        && !stripped_images_this_step
+                        && is_possible_image_rejection(&error)
+                        && messages_have_image_url(&sent)
+                    {
+                        let permanent =
+                            matches!(error, ProviderError::ImageInputUnsupported { .. });
+                        let reason = error.short_reason();
+                        stripped_images_this_step = true;
+                        pending_image_omission = Some((permanent, reason));
+                        continue;
+                    }
                     if emitted_text || !error.allows_fallback() {
                         fail!(TurnError::Provider(error));
                     }
@@ -1575,6 +1718,8 @@ where
                     };
                     let reason = error.short_reason();
                     route = next;
+                    stripped_images_this_step = false;
+                    pending_image_omission = None;
                     if options.system_prompt_override.is_none() {
                         system_prompt = route.system_prompt(saved_prompt);
                     }
@@ -1932,7 +2077,9 @@ where
                     "status": "cancelled",
                 }),
             };
-            if !options.image_input_mode_text && !tool_media_paths.is_empty() {
+            let suppress_images =
+                options.image_input_mode_text || model_rejects_images(options.state_scope, route);
+            if !suppress_images && !tool_media_paths.is_empty() {
                 for path in tool_media_paths.iter().take(MAX_MCP_MULTIMODAL_IMAGES) {
                     if let Some(img) = build_mcp_multimodal_image(&name, path) {
                         attached_images.push(img);
@@ -1941,11 +2088,11 @@ where
             }
             // Strip internal multimodal image envelopes before persisting or feeding tool JSON,
             // and attach the images natively as a follow-up multimodal user turn on `sent` unless
-            // `agent.image_input_mode == "text"` suppresses inline multimodal tool attachments.
+            // `agent.image_input_mode == "text"` or this model previously rejected `image_url`.
             let output = match output {
                 Value::Object(mut map) => {
                     if let Some(Value::Array(imgs)) = map.remove("_hermes_multimodal_images") {
-                        if !options.image_input_mode_text {
+                        if !suppress_images {
                             attached_images.extend(imgs);
                         }
                     }
@@ -2083,7 +2230,21 @@ where
     // H4: send the synthetic summary prompt to the provider without persisting it as a fake user
     // turn in `messages` / `state.db`.
     sent.push(json!({"role": "user", "content": ITERATION_SUMMARY_REQUEST}));
-    let mut request = chat_request(&route.model, &sent, &tools, options.prefill.unwrap_or(&[]));
+    let summary_stripped =
+        if model_rejects_images(options.state_scope, route) && messages_have_image_url(&sent) {
+            let mut copy = sent.clone();
+            strip_images_from_messages(&mut copy, &route.model, true);
+            Some(copy)
+        } else {
+            None
+        };
+    let summary_messages = summary_stripped.as_deref().unwrap_or(&sent);
+    let mut request = chat_request(
+        &route.model,
+        summary_messages,
+        &tools,
+        options.prefill.unwrap_or(&[]),
+    );
     if !tools.is_empty() {
         request["tool_choice"] = json!("none");
     }

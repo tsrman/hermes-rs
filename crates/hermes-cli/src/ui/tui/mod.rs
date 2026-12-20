@@ -40,8 +40,8 @@ use crate::chat::{self, Event as ChatEvent, ManualCompress};
 use crate::ui::clipboard::{self, ClipboardRead};
 use crate::ui::{
     active_at_token, format_shell_escape, format_skills_list, load_resumed_session,
-    match_slash_commands, parse_stderr_event, record_prompt_history, ActiveUi, FeedEntry,
-    NoticeKind, ParsedStderr, ReplState, ToolStatus, UiOutcome, HELP_TEXT,
+    match_slash_commands, parse_stderr_event, record_prompt_history_for_project, ActiveUi,
+    FeedEntry, NoticeKind, ParsedStderr, ReplState, ToolStatus, UiOutcome, HELP_TEXT,
 };
 
 pub(super) const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -240,6 +240,8 @@ pub(super) enum ActiveModal {
         sessions: Vec<SessionSummary>,
         cursor: usize,
         scroll: usize,
+        show_all: bool,
+        project_label: String,
     },
     PromptRewind {
         prompts: Vec<String>,
@@ -382,6 +384,7 @@ pub struct TuiApp {
     pub(super) turn_saved_session: Option<String>,
     pub(super) turn_usage: Option<(u64, u64)>,
     pub(super) turn_query: Option<String>,
+    pub(super) last_listed_sessions: Vec<String>,
     pub(super) modal: Option<ActiveModal>,
     pub(super) should_exit: Option<UiOutcome>,
 }
@@ -418,6 +421,7 @@ impl TuiApp {
             turn_saved_session: None,
             turn_usage: None,
             turn_query: None,
+            last_listed_sessions: Vec::new(),
             modal: None,
             should_exit: None,
         }
@@ -1901,7 +1905,12 @@ async fn handle_key_event(
                     app.draft_before_history.clear();
                     app.palette_index = 0;
                     if !matches!(chosen.as_str(), "/exit" | "/quit") {
-                        record_prompt_history(home, &mut state.prompt_history, &chosen);
+                        record_prompt_history_for_project(
+                            home,
+                            Some(&state.cwd),
+                            &mut state.prompt_history,
+                            &chosen,
+                        );
                     }
                     if let Some(cmd) = chosen.strip_prefix('/') {
                         return handle_slash_command(app, state, home, cmd).await;
@@ -1969,7 +1978,12 @@ async fn handle_key_event(
             }
             let is_exit = matches!(text.as_str(), "/exit" | "/quit");
             if !is_exit {
-                record_prompt_history(home, &mut state.prompt_history, &text);
+                record_prompt_history_for_project(
+                    home,
+                    Some(&state.cwd),
+                    &mut state.prompt_history,
+                    &text,
+                );
             }
             if let Some(shell_cmd) = text.strip_prefix('!').filter(|_| !text.contains('\n')) {
                 return Some(TuiAction::ShellEscape(shell_cmd.to_owned()));
@@ -2209,8 +2223,31 @@ fn handle_modal_key(app: &mut TuiApp, state: &mut ReplState, home: Option<&Path>
             sessions,
             cursor,
             scroll,
+            show_all,
+            project_label,
         } => match key.code {
             KeyCode::Esc | KeyCode::Char('q') => {}
+            KeyCode::Char('a') | KeyCode::Tab => {
+                let next_all = !*show_all;
+                let filter = (!next_all).then_some(state.cwd.as_path());
+                let reloaded = home
+                    .and_then(|h| SessionStore::open_read_only(h).ok())
+                    .and_then(|s| s.recent_in_cwd(20, None, filter).ok())
+                    .unwrap_or_default();
+                app.last_listed_sessions = reloaded.iter().map(|s| s.id.clone()).collect();
+                let next_cursor = state
+                    .session
+                    .as_deref()
+                    .and_then(|cur| reloaded.iter().position(|s| s.id == cur))
+                    .unwrap_or(0);
+                app.modal = Some(ActiveModal::SessionPicker {
+                    sessions: reloaded,
+                    cursor: next_cursor,
+                    scroll: 0,
+                    show_all: next_all,
+                    project_label: project_label.clone(),
+                });
+            }
             KeyCode::Up | KeyCode::Char('k') => {
                 *cursor = cursor.saturating_sub(1);
                 if *cursor < *scroll {
@@ -2248,6 +2285,8 @@ fn handle_modal_key(app: &mut TuiApp, state: &mut ReplState, home: Option<&Path>
                 if let Some(chosen) = sessions.get(*cursor) {
                     let id = chosen.id.clone();
                     resume_tui_target(app, state, home, &id);
+                } else {
+                    app.modal = Some(modal);
                 }
             }
             _ => {
@@ -2333,7 +2372,12 @@ pub(super) fn open_prompt_rewind(app: &mut TuiApp, state: &mut ReplState) {
     });
 }
 
-fn open_session_picker(app: &mut TuiApp, state: &mut ReplState, home: Option<&Path>) {
+fn open_session_picker(
+    app: &mut TuiApp,
+    state: &mut ReplState,
+    home: Option<&Path>,
+    show_all: bool,
+) {
     let Some(home) = home else {
         TuiApp::push_notice(
             state,
@@ -2342,8 +2386,11 @@ fn open_session_picker(app: &mut TuiApp, state: &mut ReplState, home: Option<&Pa
         );
         return;
     };
-    match SessionStore::open_read_only(home).and_then(|s| s.recent(20, None)) {
+    let project_label = hermes_runtime::paths::short_project_label(&state.cwd);
+    let filter = (!show_all).then_some(state.cwd.as_path());
+    match SessionStore::open_read_only(home).and_then(|s| s.recent_in_cwd(20, None, filter)) {
         Ok(sessions) if !sessions.is_empty() => {
+            app.last_listed_sessions = sessions.iter().map(|s| s.id.clone()).collect();
             let cursor = state
                 .session
                 .as_deref()
@@ -2353,10 +2400,36 @@ fn open_session_picker(app: &mut TuiApp, state: &mut ReplState, home: Option<&Pa
                 sessions,
                 cursor,
                 scroll: 0,
+                show_all,
+                project_label,
             });
         }
-        Ok(_) => TuiApp::push_notice(state, NoticeKind::Info, "No saved sessions yet."),
-        Err(_) => TuiApp::push_notice(state, NoticeKind::Info, "No saved sessions yet."),
+        Ok(_) if !show_all => {
+            let has_other_projects = SessionStore::open_read_only(home)
+                .and_then(|s| s.recent(1, None))
+                .is_ok_and(|all| !all.is_empty());
+            if has_other_projects {
+                app.last_listed_sessions.clear();
+                app.modal = Some(ActiveModal::SessionPicker {
+                    sessions: Vec::new(),
+                    cursor: 0,
+                    scroll: 0,
+                    show_all: false,
+                    project_label,
+                });
+            } else {
+                app.last_listed_sessions.clear();
+                TuiApp::push_notice(state, NoticeKind::Info, "No saved sessions yet.");
+            }
+        }
+        Ok(_) => {
+            app.last_listed_sessions.clear();
+            TuiApp::push_notice(state, NoticeKind::Info, "No saved sessions yet.");
+        }
+        Err(_) => {
+            app.last_listed_sessions.clear();
+            TuiApp::push_notice(state, NoticeKind::Info, "No saved sessions yet.");
+        }
     }
 }
 
@@ -2369,8 +2442,24 @@ pub(super) fn resume_tui_target(
     let mut resolved_query = target.to_owned();
     if target.chars().all(|c| c.is_ascii_digit()) {
         if let Ok(index) = target.parse::<usize>() {
-            if let Some(home) = home {
-                match SessionStore::open_read_only(home).and_then(|s| s.recent(20, None)) {
+            if !app.last_listed_sessions.is_empty() {
+                if index >= 1 && index <= app.last_listed_sessions.len() {
+                    resolved_query = app.last_listed_sessions[index - 1].clone();
+                } else {
+                    TuiApp::push_notice(
+                        state,
+                        NoticeKind::Warn,
+                        format!(
+                            "Session number {index} is out of range (1..={}).",
+                            app.last_listed_sessions.len()
+                        ),
+                    );
+                    return;
+                }
+            } else if let Some(home) = home {
+                match SessionStore::open_read_only(home)
+                    .and_then(|s| s.recent_in_cwd(20, None, Some(&state.cwd)))
+                {
                     Ok(sessions) if index >= 1 && index <= sessions.len() => {
                         resolved_query = sessions[index - 1].id.clone();
                     }
@@ -2576,13 +2665,21 @@ async fn handle_slash_command(
                     "list" | "ls" | "browse"
                 ) =>
         {
-            open_session_picker(app, state, home);
+            open_session_picker(app, state, home, false);
+        }
+        "sessions"
+            if matches!(
+                argument.to_ascii_lowercase().as_str(),
+                "all" | "--all" | "-a"
+            ) =>
+        {
+            open_session_picker(app, state, home, true);
         }
         "sessions" => {
             resume_tui_target(app, state, home, argument);
         }
         "resume" if argument.is_empty() => {
-            open_session_picker(app, state, home);
+            open_session_picker(app, state, home, false);
         }
         "resume" => {
             resume_tui_target(app, state, home, argument);

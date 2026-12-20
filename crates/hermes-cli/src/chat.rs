@@ -1067,6 +1067,9 @@ where
                 TurnError::Provider(ProviderError::HttpStatus(code)) => {
                     format!("provider error: upstream_error {code}")
                 }
+                TurnError::Provider(ProviderError::ImageInputUnsupported { message }) => {
+                    format!("provider error: {message}")
+                }
                 TurnError::Provider(ProviderError::Upstream { message, .. }) => {
                     format!("provider error: {message}")
                 }
@@ -1105,13 +1108,19 @@ pub fn prepare(home: Option<&Path>, mut args: ChatArgs) -> Result<ChatRequest, S
     let mut startup_warnings = Vec::new();
     if args.continue_last {
         let home = home.ok_or("profile root is unavailable")?;
+        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let store = hermes_runtime::storage::SessionStore::open_read_only(home)
             .map_err(|_| "no saved session to continue".to_owned())?;
         let latest = store
-            .recent(1, Some("cli"))
+            .recent_in_cwd(1, Some("cli"), Some(&cwd))
             .map_err(|error| error.to_string())?
             .pop()
-            .ok_or("no saved session to continue")?;
+            .ok_or_else(|| {
+                format!(
+                    "no saved session to continue in {} (use --resume <id> or `hsr sessions list --all`)",
+                    hermes_runtime::paths::normalize_project_dir(&cwd).display()
+                )
+            })?;
         args.resume = Some(latest.id);
     }
     let mut settings = load_chat_settings(home)?;
@@ -1783,7 +1792,10 @@ where
                     hermes_runtime::turn::TurnError::InvalidIterationSummary => {
                         "Iteration limit reached: the model did not return a text summary (it tried to call another tool or returned empty output). Send a follow-up message or raise agent.max_turns.".into()
                     }
-                    TurnError::Provider(ProviderError::Upstream { message, .. }) => {
+                    TurnError::Provider(ProviderError::ImageInputUnsupported { message }) => {
+                    format!("provider error: {message}")
+                }
+                TurnError::Provider(ProviderError::Upstream { message, .. }) => {
                         format!("provider error: {message}")
                     }
                     other => format!("turn failed: {other:?}"),
@@ -1950,6 +1962,18 @@ fn format_json_event(event: TurnEvent<'_>) -> Event {
             }
             json_event("fallback", fields)
         }
+        TurnEvent::ImagesOmitted {
+            model,
+            permanent,
+            reason,
+        } => {
+            fields.insert("model".into(), serde_json::json!(model));
+            fields.insert("permanent".into(), serde_json::json!(permanent));
+            if !reason.is_empty() {
+                fields.insert("reason".into(), serde_json::json!(reason));
+            }
+            json_event("images_omitted", fields)
+        }
         TurnEvent::ToolStarted { name, .. } => {
             fields.insert("name".into(), serde_json::json!(name));
             json_event("tool_started", fields)
@@ -1993,6 +2017,21 @@ fn format_event(event: TurnEvent<'_>, detailed: bool) -> Event {
                 Event::Stderr(format!("Model fallback: {model:?}"))
             } else {
                 Event::Stderr(format!("Model fallback: {model:?} ({reason})"))
+            }
+        }
+        TurnEvent::ImagesOmitted {
+            model,
+            permanent,
+            reason,
+        } => {
+            if permanent {
+                Event::Stderr(format!(
+                    "Warning: omitted image(s) for {model} ({reason}); images are disabled for this model in this session."
+                ))
+            } else {
+                Event::Stderr(format!(
+                    "Warning: omitted image(s) for this request to {model} ({reason}); future images will still be sent."
+                ))
             }
         }
         TurnEvent::ToolStarted { name, detail, .. } => match detail.filter(|_| detailed) {

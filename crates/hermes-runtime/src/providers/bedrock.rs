@@ -754,6 +754,10 @@ impl BedrockProvider {
         self
     }
 
+    pub(crate) fn endpoint_key(&self) -> &str {
+        &self.region
+    }
+
     pub async fn complete<F>(
         &self,
         request: &Value,
@@ -855,6 +859,13 @@ impl BedrockProvider {
                             || lower.contains("context length"))
                     {
                         return Err(ProviderError::ContextOverflow);
+                    }
+                    if matches!(code, 400 | 422)
+                        && super::image_input_unsupported_body(text.as_bytes())
+                    {
+                        return Err(ProviderError::ImageInputUnsupported {
+                            message: super::extract_error_message(text.as_bytes()),
+                        });
                     }
                     last_error = ProviderError::HttpStatus(code);
                     if !matches!(code, 429 | 500..=599) || attempt + 1 >= self.max_attempts {

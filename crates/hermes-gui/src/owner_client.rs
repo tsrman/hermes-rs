@@ -231,13 +231,14 @@ impl OwnerClient {
         });
     }
 
-    pub fn list_sessions(&mut self, profile: PathBuf, query: String) {
+    pub fn list_sessions(&mut self, profile: PathBuf, query: String, cwd: Option<PathBuf>) {
         self.revisions.search += 1;
         let tx = self.sender(Request::Search(self.revisions.search));
         self.runtime().spawn(async move {
             let cmd = GuiCommand::ListSessions {
                 limit: 50,
                 query: (!query.trim().is_empty()).then_some(query),
+                cwd: cwd.map(|p| p.display().to_string()),
             };
             match send_v2_command(&profile, cmd).await {
                 Ok(GuiReply::Sessions { sessions }) => {

@@ -152,6 +152,7 @@ pub struct Session {
     pub source: String,
     pub model: Option<String>,
     pub title: Option<String>,
+    pub cwd: Option<String>,
     pub parent_session_id: Option<String>,
     pub started_at: f64,
     pub ended_at: Option<f64>,
@@ -204,6 +205,7 @@ pub struct SessionSummary {
     pub source: String,
     pub model: Option<String>,
     pub title: Option<String>,
+    pub cwd: Option<String>,
     pub started_at: f64,
     pub last_activity_at: Option<f64>,
     pub message_count: i64,
@@ -236,24 +238,28 @@ impl SessionStore {
         } else {
             Cow::Borrowed(id)
         };
+        let has_cwd = has_cwd_column(&transaction)?;
+        let session_sql = if has_cwd {
+            "SELECT id, source, model, title, cwd, parent_session_id, started_at, ended_at, end_reason
+             FROM sessions WHERE id = ?1"
+        } else {
+            "SELECT id, source, model, title, NULL, parent_session_id, started_at, ended_at, end_reason
+             FROM sessions WHERE id = ?1"
+        };
         let session = transaction
-            .query_row(
-                "SELECT id, source, model, title, parent_session_id, started_at, ended_at, end_reason
-                 FROM sessions WHERE id = ?1",
-                [id.as_ref()],
-                |row| {
-                    Ok(Session {
-                        id: row.get(0)?,
-                        source: row.get(1)?,
-                        model: row.get(2)?,
-                        title: row.get(3)?,
-                        parent_session_id: row.get(4)?,
-                        started_at: row.get(5)?,
-                        ended_at: row.get(6)?,
-                        end_reason: row.get(7)?,
-                    })
-                },
-            )
+            .query_row(session_sql, [id.as_ref()], |row| {
+                Ok(Session {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    model: row.get(2)?,
+                    title: row.get(3)?,
+                    cwd: row.get(4)?,
+                    parent_session_id: row.get(5)?,
+                    started_at: row.get(6)?,
+                    ended_at: row.get(7)?,
+                    end_reason: row.get(8)?,
+                })
+            })
             .optional()?
             .ok_or_else(|| StorageError::SessionNotFound(id.to_string()))?;
         let has_display_kind = has_display_kind_column(&transaction)?;
@@ -343,24 +349,28 @@ impl SessionStore {
         let transaction = self.connection.unchecked_transaction()?;
         let tip_id = compression::tip(&transaction, id)?;
         let root_id = compression::root(&transaction, &tip_id)?;
+        let has_cwd = has_cwd_column(&transaction)?;
+        let session_sql = if has_cwd {
+            "SELECT id, source, model, title, cwd, parent_session_id, started_at, ended_at, end_reason
+             FROM sessions WHERE id = ?1"
+        } else {
+            "SELECT id, source, model, title, NULL, parent_session_id, started_at, ended_at, end_reason
+             FROM sessions WHERE id = ?1"
+        };
         let session = transaction
-            .query_row(
-                "SELECT id, source, model, title, parent_session_id, started_at, ended_at, end_reason
-                 FROM sessions WHERE id = ?1",
-                [tip_id.as_str()],
-                |row| {
-                    Ok(Session {
-                        id: row.get(0)?,
-                        source: row.get(1)?,
-                        model: row.get(2)?,
-                        title: row.get(3)?,
-                        parent_session_id: row.get(4)?,
-                        started_at: row.get(5)?,
-                        ended_at: row.get(6)?,
-                        end_reason: row.get(7)?,
-                    })
-                },
-            )
+            .query_row(session_sql, [tip_id.as_str()], |row| {
+                Ok(Session {
+                    id: row.get(0)?,
+                    source: row.get(1)?,
+                    model: row.get(2)?,
+                    title: row.get(3)?,
+                    cwd: row.get(4)?,
+                    parent_session_id: row.get(5)?,
+                    started_at: row.get(6)?,
+                    ended_at: row.get(7)?,
+                    end_reason: row.get(8)?,
+                })
+            })
             .optional()?
             .ok_or_else(|| StorageError::SessionNotFound(tip_id.clone()))?;
 
@@ -434,8 +444,27 @@ impl SessionStore {
         limit: u32,
         source: Option<&str>,
     ) -> Result<Vec<SessionSummary>, StorageError> {
-        let mut statement = self.connection.prepare(
-            "SELECT s.id, s.source, s.model, s.title, s.started_at, s.last_activity_at,
+        self.recent_in_cwd(limit, source, None)
+    }
+
+    /// The most recently active sessions that have messages, newest first, optionally filtered by
+    /// `source` and project working directory (`cwd`, matched via [`crate::paths::same_project_dir`]).
+    pub fn recent_in_cwd(
+        &self,
+        limit: u32,
+        source: Option<&str>,
+        cwd: Option<&Path>,
+    ) -> Result<Vec<SessionSummary>, StorageError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let has_cwd = has_cwd_column(&self.connection)?;
+        if cwd.is_some() && !has_cwd {
+            return Ok(Vec::new());
+        }
+        let cwd_col = if has_cwd { "s.cwd" } else { "NULL" };
+        let sql = format!(
+            "SELECT s.id, s.source, s.model, s.title, {cwd_col}, s.started_at, s.last_activity_at,
                     COALESCE(s.message_count, 0),
                     (SELECT substr(m.content, 1, 80) FROM messages m
                      WHERE m.session_id = s.id AND m.role = 'user' AND m.active = 1
@@ -443,21 +472,60 @@ impl SessionStore {
              FROM sessions s
              WHERE COALESCE(s.message_count, 0) > 0 AND (?1 IS NULL OR s.source = ?1)
              ORDER BY COALESCE(s.last_activity_at, s.started_at) DESC, s.started_at DESC
-             LIMIT ?2",
-        )?;
-        let rows = statement.query_map(params![source, limit], |row| {
+             LIMIT ?2"
+        );
+        let mut statement = self.connection.prepare(&sql)?;
+        let fetch_limit = if cwd.is_some() {
+            // Scan all matching rows in SQLite order so project filtering still returns up to `limit`
+            // entries even when many newer sessions belong to other project directories.
+            i64::MAX
+        } else {
+            i64::from(limit)
+        };
+        let rows = statement.query_map(params![source, fetch_limit], |row| {
             Ok(SessionSummary {
                 id: row.get(0)?,
                 source: row.get(1)?,
                 model: row.get(2)?,
                 title: row.get(3)?,
-                started_at: row.get(4)?,
-                last_activity_at: row.get(5)?,
-                message_count: row.get(6)?,
-                preview: row.get(7)?,
+                cwd: row.get(4)?,
+                started_at: row.get(5)?,
+                last_activity_at: row.get(6)?,
+                message_count: row.get(7)?,
+                preview: row.get(8)?,
             })
         })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let target_key = cwd.map(crate::paths::normalized_compare_key);
+        let mut key_cache: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let cap = limit as usize;
+        let mut out = Vec::with_capacity(cap.min(64));
+        for row in rows {
+            let summary = row?;
+            if let Some(target_key) = target_key.as_deref() {
+                if target_key.is_empty() {
+                    continue;
+                }
+                let matches = summary
+                    .cwd
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .is_some_and(|dir| {
+                        let cached = key_cache.entry(dir.to_owned()).or_insert_with(|| {
+                            crate::paths::normalized_compare_key(Path::new(dir))
+                        });
+                        cached == target_key
+                    });
+                if !matches {
+                    continue;
+                }
+            }
+            out.push(summary);
+            if out.len() >= cap {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     /// The most recently active sessions whose `source` matches any entry in `sources`, newest first.
@@ -466,12 +534,14 @@ impl SessionStore {
         limit: u32,
         sources: &[&str],
     ) -> Result<Vec<SessionSummary>, StorageError> {
-        if sources.is_empty() {
+        if sources.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let has_cwd = has_cwd_column(&self.connection)?;
+        let cwd_col = if has_cwd { "s.cwd" } else { "NULL" };
         let placeholders = vec!["?"; sources.len()].join(", ");
         let sql = format!(
-            "SELECT s.id, s.source, s.model, s.title, s.started_at, s.last_activity_at,
+            "SELECT s.id, s.source, s.model, s.title, {cwd_col}, s.started_at, s.last_activity_at,
                     COALESCE(s.message_count, 0),
                     (SELECT substr(m.content, 1, 80) FROM messages m
                      WHERE m.session_id = s.id AND m.role = 'user' AND m.active = 1
@@ -493,10 +563,11 @@ impl SessionStore {
                 source: row.get(1)?,
                 model: row.get(2)?,
                 title: row.get(3)?,
-                started_at: row.get(4)?,
-                last_activity_at: row.get(5)?,
-                message_count: row.get(6)?,
-                preview: row.get(7)?,
+                cwd: row.get(4)?,
+                started_at: row.get(5)?,
+                last_activity_at: row.get(6)?,
+                message_count: row.get(7)?,
+                preview: row.get(8)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -523,6 +594,24 @@ impl SessionStore {
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
+
+    /// Return all distinct session IDs matching an FTS5 query without an arbitrary global hit cap,
+    /// so project-scoped session filtering cannot be crowded out by matches in other projects.
+    pub fn search_session_ids(
+        &self,
+        query: &str,
+    ) -> Result<std::collections::HashSet<String>, StorageError> {
+        if query.trim().is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let mut statement = self.connection.prepare(
+            "SELECT DISTINCT m.session_id
+             FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
+             WHERE messages_fts MATCH ?1 AND (m.active = 1 OR m.compacted = 1) AND m.role != 'tool'",
+        )?;
+        let rows = statement.query_map(params![query], |row| row.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 fn open_read_only(profile: &Path) -> rusqlite::Result<Connection> {
@@ -532,6 +621,14 @@ fn open_read_only(profile: &Path) -> rusqlite::Result<Connection> {
     )?;
     connection.busy_timeout(BUSY_TIMEOUT)?;
     Ok(connection)
+}
+
+fn has_cwd_column(connection: &Connection) -> rusqlite::Result<bool> {
+    connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'cwd')",
+        [],
+        |row| row.get(0),
+    )
 }
 
 fn has_display_kind_column(connection: &Connection) -> rusqlite::Result<bool> {
@@ -596,4 +693,132 @@ fn read_content(row: &Row<'_>, column: usize) -> rusqlite::Result<Value> {
                 .unwrap_or_else(|| Value::String(text.into()))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::Connection;
+
+    fn seed_db_with_sessions(profile: &Path, entries: &[(&str, &Path)]) {
+        let conn = Connection::open(profile.join("state.db")).unwrap();
+        conn.execute_batch(include_str!("schema_v33.sql")).unwrap();
+        conn.execute("INSERT INTO schema_version(version) VALUES (33)", [])
+            .unwrap();
+        for (idx, (id, cwd)) in entries.iter().enumerate() {
+            let ts = 1000.0 + idx as f64;
+            conn.execute(
+                "INSERT INTO sessions(id, source, created_source, model, cwd, started_at, last_activity_at, message_count)
+                 VALUES (?1, 'cli', 'cli', 'fixture', ?2, ?3, ?3, 2)",
+                params![id, cwd.to_str().unwrap(), ts],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages(session_id, role, content, timestamp, active, compacted)
+                 VALUES (?1, 'user', 'hello', ?2, 1, 0)",
+                params![id, ts],
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn recent_in_cwd_respects_zero_limit_and_unix_backslash_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let app = tmp.path().join("app");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&app).unwrap();
+
+        #[cfg(unix)]
+        let app_bs = {
+            let p = tmp.path().join("app\\");
+            std::fs::create_dir_all(&p).unwrap();
+            p
+        };
+
+        #[cfg(unix)]
+        seed_db_with_sessions(&profile, &[("s-app", &app), ("s-app-bs", &app_bs)]);
+        #[cfg(not(unix))]
+        seed_db_with_sessions(&profile, &[("s-app", &app)]);
+
+        let store = SessionStore::open_read_only(&profile).unwrap();
+        assert!(store.recent_in_cwd(0, None, None).unwrap().is_empty());
+        assert!(store.recent_in_cwd(0, None, Some(&app)).unwrap().is_empty());
+
+        let only_app = store.recent_in_cwd(10, None, Some(&app)).unwrap();
+        assert_eq!(
+            only_app.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+            vec!["s-app"]
+        );
+
+        #[cfg(unix)]
+        {
+            let only_bs = store.recent_in_cwd(10, None, Some(&app_bs)).unwrap();
+            assert_eq!(
+                only_bs.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                vec!["s-app-bs"]
+            );
+        }
+    }
+
+    #[test]
+    fn reads_legacy_db_without_cwd_column() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("legacy");
+        std::fs::create_dir_all(&profile).unwrap();
+        let conn = Connection::open(profile.join("state.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_version (version INTEGER NOT NULL);
+             INSERT INTO schema_version(version) VALUES (32);
+             CREATE TABLE sessions (
+                 id TEXT PRIMARY KEY,
+                 source TEXT NOT NULL,
+                 model TEXT,
+                 model_config TEXT,
+                 title TEXT,
+                 parent_session_id TEXT,
+                 started_at REAL NOT NULL,
+                 ended_at REAL,
+                 end_reason TEXT,
+                 last_activity_at REAL,
+                 message_count INTEGER DEFAULT 0
+             );
+             CREATE TABLE messages (
+                 id INTEGER PRIMARY KEY AUTOINCREMENT,
+                 session_id TEXT NOT NULL,
+                 role TEXT NOT NULL,
+                 content TEXT,
+                 tool_call_id TEXT,
+                 tool_calls TEXT,
+                 tool_name TEXT,
+                 timestamp REAL NOT NULL,
+                 finish_reason TEXT,
+                 active INTEGER DEFAULT 1,
+                 compacted INTEGER DEFAULT 0,
+                 display_metadata TEXT,
+                 _compressed_summary INTEGER DEFAULT 0
+             );
+             INSERT INTO sessions(id, source, model, title, started_at, last_activity_at, message_count)
+             VALUES ('legacy-1', 'cli', 'fixture', 'Old session', 100.0, 100.0, 1);
+             INSERT INTO messages(session_id, role, content, timestamp, active, compacted)
+             VALUES ('legacy-1', 'user', 'hi', 100.0, 1, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = SessionStore::open_read_only(&profile).unwrap();
+        let tr = store
+            .transcript("legacy-1", TranscriptOptions::default())
+            .unwrap();
+        assert_eq!(tr.session.id, "legacy-1");
+        assert_eq!(tr.session.cwd, None);
+        let disp = store.resume_display_transcript("legacy-1").unwrap();
+        assert_eq!(disp.session.cwd, None);
+        let all = store.recent_in_cwd(10, None, None).unwrap();
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].cwd, None);
+        let filtered = store.recent_in_cwd(10, None, Some(tmp.path())).unwrap();
+        assert!(filtered.is_empty());
+    }
 }

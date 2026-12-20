@@ -321,8 +321,12 @@ impl DiscordClient {
         text: &str,
         reply_to_message_id: Option<&str>,
     ) -> Result<Vec<String>, String> {
-        let chunks = chunk_telegram_text(text, DISCORD_CHUNK_CHARS);
-        if chunks.len() > crate::telegram::MAX_INLINE_CHUNKS {
+        let (mut chunks, exceeded) = crate::telegram::chunk_telegram_text_bounded(
+            text,
+            DISCORD_CHUNK_CHARS,
+            Some(crate::telegram::MAX_INLINE_CHUNKS),
+        );
+        if exceeded {
             let caption = format!(
                 "Full response attached as response.md ({} chars).",
                 text.chars().count()
@@ -339,6 +343,7 @@ impl DiscordClient {
             {
                 return Ok(vec![id]);
             }
+            chunks = chunk_telegram_text(text, DISCORD_CHUNK_CHARS);
         }
         let mut ids = Vec::with_capacity(chunks.len());
         for (idx, chunk) in chunks.iter().enumerate() {

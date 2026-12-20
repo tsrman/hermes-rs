@@ -167,8 +167,8 @@ class ReplTest(ReplBase):
         self.assertEqual(second.returncode, 0, err)
         users = [m["content"] for m in self.requests()[-1]["messages"] if m["role"] == "user"]
         self.assertEqual(users, ["about apples", "and pears"])
-        listing = subprocess.run([str(BINARY), "sessions", "list"], env=self.env, capture_output=True,
-                                 text=True, timeout=10)
+        listing = subprocess.run([str(BINARY), "sessions", "list"], cwd=self.root, env=self.env,
+                                 capture_output=True, text=True, timeout=10)
         self.assertEqual(listing.returncode, 0, listing.stderr)
         self.assertIn("about apples", listing.stdout)
         self.assertEqual(len(listing.stdout.strip().splitlines()), 1)
@@ -211,6 +211,121 @@ class ReplTest(ReplBase):
         self.assertIn("Hermes: Ответ модели", out)
         users_last = [m["content"] for m in self.requests()[-1]["messages"] if m["role"] == "user"]
         self.assertEqual(users_last, ["first topic apples", "follow up on apples"])
+
+    def test_sessions_and_prompt_history_are_scoped_per_project_directory(self):
+        proj_a = self.root / "project-alpha"
+        proj_b = self.root / "project-beta"
+        proj_a.mkdir()
+        proj_b.mkdir()
+
+        # Run a session in project-alpha.
+        proc_a = subprocess.Popen(
+            [str(BINARY), "chat"],
+            cwd=proj_a,
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self.stop, proc_a)
+        _, err_a = proc_a.communicate("alpha project topic\n", timeout=30)
+        self.assertEqual(proc_a.returncode, 0, err_a)
+
+        # From project-beta: `--continue` must NOT pick up project-alpha's session.
+        cont_empty = subprocess.run(
+            [str(BINARY), "chat", "--continue"],
+            cwd=proj_b,
+            env=self.env,
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(cont_empty.returncode, 0)
+        self.assertIn("no saved session to continue", cont_empty.stderr)
+
+        # `hsr sessions list` in project-beta is empty; `--all` shows project-alpha.
+        list_b_empty = subprocess.run(
+            [str(BINARY), "sessions", "list"],
+            cwd=proj_b,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(list_b_empty.returncode, 0, list_b_empty.stderr)
+        self.assertEqual(list_b_empty.stdout.strip(), "")
+
+        list_all = subprocess.run(
+            [str(BINARY), "sessions", "list", "--all"],
+            cwd=proj_b,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(list_all.returncode, 0, list_all.stderr)
+        self.assertIn("alpha project topic", list_all.stdout)
+        self.assertIn("[project-alpha]", list_all.stdout)
+
+        # Create a session in project-beta, then verify `/sessions` vs `/sessions all` and `--continue`.
+        proc_b = subprocess.Popen(
+            [str(BINARY), "chat"],
+            cwd=proj_b,
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self.stop, proc_b)
+        out_b, err_b = proc_b.communicate("beta project topic\n/sessions\n/sessions all\n", timeout=30)
+        self.assertEqual(proc_b.returncode, 0, err_b)
+        self.assertIn("beta project topic", out_b)
+        self.assertIn("[project-alpha]", out_b)
+
+        # `--continue` in project-alpha must resume alpha (not the newer beta session!).
+        cont_a = subprocess.Popen(
+            [str(BINARY), "chat", "--continue"],
+            cwd=proj_a,
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self.stop, cont_a)
+        _, err_ca = cont_a.communicate("alpha follow up\n", timeout=30)
+        self.assertEqual(cont_a.returncode, 0, err_ca)
+        users_last = [m["content"] for m in self.requests()[-1]["messages"] if m["role"] == "user"]
+        self.assertEqual(users_last, ["alpha project topic", "alpha follow up"])
+
+        # Per-project prompt history files exist separately under `<profile>/projects/`.
+        projects_dir = self.profile / "projects"
+        hist_files = sorted(projects_dir.glob("*/history"))
+        self.assertEqual(len(hist_files), 2, f"expected 2 per-project history files: {hist_files}")
+        texts = [p.read_text(encoding="utf-8") for p in hist_files]
+        self.assertTrue(any("alpha project topic" in t and "beta project topic" not in t for t in texts))
+        self.assertTrue(any("beta project topic" in t and "alpha project topic" not in t for t in texts))
+
+        # After `/sessions all` in project-beta, `/resume 1` must open #1 from that all-projects
+        # list (project-alpha's session, since it is newest after `--continue`), not beta's #1!
+        proc_r = subprocess.Popen(
+            [str(BINARY), "chat"],
+            cwd=proj_b,
+            env=self.env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        self.addCleanup(self.stop, proc_r)
+        out_r, err_r = proc_r.communicate("/sessions all\n/resume 1\ncheck resumed\n", timeout=30)
+        self.assertEqual(proc_r.returncode, 0, err_r)
+        self.assertIn("alpha project topic", out_r)
+        users_resumed = [m["content"] for m in self.requests()[-1]["messages"] if m["role"] == "user"]
+        self.assertEqual(users_resumed, ["alpha project topic", "alpha follow up", "check resumed"])
 
 
 @unittest.skipUnless(sys.platform == "linux", "requires Linux terminals")

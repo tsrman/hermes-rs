@@ -1136,3 +1136,466 @@ async fn image_input_mode_text_suppresses_inline_multimodal_tool_attachments() {
         "{tool_msg}"
     );
 }
+
+#[tokio::test]
+async fn non_vision_400_retries_without_image_url_and_remembers_model_in_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = hermes_runtime::paths::canonical(dir.path()).unwrap();
+    std::fs::write(root.join("chart.png"), TINY_PNG).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_srv = Arc::clone(&seen_requests);
+    let server = std::thread::spawn(move || {
+        // Turn 1: step 0 -> tool_calls, step 1 -> 400 on image_url, step 2 -> 200 retry without image_url
+        // Turn 2: step 3 -> tool_calls, step 4 -> 200 immediately (no image_url sent at all)
+        for step in 0..5 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, _, body) = read_http_request(&mut stream).unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            let has_image = req["messages"].as_array().is_some_and(|msgs| {
+                msgs.iter().any(|m| {
+                    m["content"].as_array().is_some_and(|parts| {
+                        parts
+                            .iter()
+                            .any(|p| p["type"].as_str() == Some("image_url"))
+                    })
+                })
+            });
+            seen_srv.lock().unwrap().push(req);
+            if has_image {
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":{"message":"This model does not support image_url inputs"}}"#,
+                );
+                continue;
+            }
+            let reply = if step == 0 || step == 3 {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": format!("call_img_{step}"),
+                                "type": "function",
+                                "function": {
+                                    "name": "read_file",
+                                    "arguments": "{\"path\":\"chart.png\"}"
+                                }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            } else {
+                json!({
+                    "choices": [{
+                        "message": {"role": "assistant", "content": format!("Text-only reply {step}")},
+                        "finish_reason": "stop"
+                    }]
+                })
+            };
+            write_http(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                reply.to_string().as_bytes(),
+            );
+        }
+    });
+
+    let route = ModelRoute {
+        provider: Provider::OpenAi(
+            OpenAiProvider::new(&format!("http://{addr}/v1"), "k", Duration::from_secs(5))
+                .unwrap()
+                .with_streaming(false),
+        ),
+        provider_name: "custom",
+        model: "text-only-fixture".into(),
+    };
+    let policy = ToolPolicy::default();
+    let ack = IntentAckContinuation::default();
+
+    let mut opts1 = base_options(&root, None, &policy, &ack);
+    opts1.state_scope = Some("non-vision-session");
+    let outcome1 = run_turn(
+        &route,
+        &[],
+        "Inspect chart.png first time",
+        opts1,
+        TurnHistory::default(),
+        |_| {},
+        |_| async { ApprovalDecision::Approved },
+    )
+    .await
+    .unwrap();
+    let TurnOutcome::Completed(turn1) = outcome1 else {
+        panic!("expected turn 1 to complete after stripping image_url");
+    };
+    assert_eq!(turn1.final_response(), "Text-only reply 2");
+
+    let mut opts2 = base_options(&root, None, &policy, &ack);
+    opts2.state_scope = Some("non-vision-session");
+    let outcome2 = run_turn(
+        &route,
+        &[],
+        "Inspect chart.png second time",
+        opts2,
+        TurnHistory::default(),
+        |_| {},
+        |_| async { ApprovalDecision::Approved },
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+    let TurnOutcome::Completed(turn2) = outcome2 else {
+        panic!("expected turn 2 to complete without sending image_url");
+    };
+    assert_eq!(turn2.final_response(), "Text-only reply 4");
+
+    let reqs = seen_requests.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+    // Request 1 carried image_url (rejected with 400); request 2 retried as plain string without image_url.
+    let retry_msgs = reqs[2]["messages"].as_array().unwrap();
+    assert!(
+        retry_msgs
+            .iter()
+            .all(|m| m["content"].is_string() || m["content"].is_null()),
+        "retried messages should collapse multipart content to plain strings: {retry_msgs:?}"
+    );
+    // Request 4 (Turn 2 after read_file) never attached image_url at all.
+    let turn2_msgs = reqs[4]["messages"].as_array().unwrap();
+    assert!(
+        turn2_msgs
+            .iter()
+            .all(|m| m["content"].is_string() || m["content"].is_null()),
+        "session-remembered non-vision model must skip attaching image_url: {turn2_msgs:?}"
+    );
+}
+
+#[tokio::test]
+async fn fallback_model_preserves_image_url_after_primary_400_and_text_retry_503() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = hermes_runtime::paths::canonical(dir.path()).unwrap();
+    std::fs::write(root.join("chart.png"), TINY_PNG).unwrap();
+
+    // Primary server: step 0 -> tool_calls, step 1 -> 400 on image_url, step 2 -> 503 on text retry.
+    let primary_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let primary_addr = primary_listener.local_addr().unwrap();
+    let primary_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let primary_srv_reqs = Arc::clone(&primary_reqs);
+    let primary_server = std::thread::spawn(move || {
+        for step in 0..3 {
+            let (mut stream, _) = primary_listener.accept().unwrap();
+            let (_, _, body) = read_http_request(&mut stream).unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            primary_srv_reqs.lock().unwrap().push(req);
+            match step {
+                0 => {
+                    let reply = json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_fb_img",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read_file",
+                                        "arguments": "{\"path\":\"chart.png\"}"
+                                    }
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    });
+                    write_http(
+                        &mut stream,
+                        "200 OK",
+                        "application/json",
+                        reply.to_string().as_bytes(),
+                    );
+                }
+                1 => write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":{"message":"image_url not supported"}}"#,
+                ),
+                _ => write_http(
+                    &mut stream,
+                    "503 Service Unavailable",
+                    "application/json",
+                    br#"{"error":{"message":"upstream overloaded"}}"#,
+                ),
+            }
+        }
+    });
+
+    // Fallback server: expects original image_url intact and returns final answer.
+    let fallback_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let fallback_addr = fallback_listener.local_addr().unwrap();
+    let fallback_reqs = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let fallback_srv_reqs = Arc::clone(&fallback_reqs);
+    let fallback_server = std::thread::spawn(move || {
+        let (mut stream, _) = fallback_listener.accept().unwrap();
+        let (_, _, body) = read_http_request(&mut stream).unwrap();
+        let req: Value = serde_json::from_slice(&body).unwrap();
+        fallback_srv_reqs.lock().unwrap().push(req);
+        let reply = json!({
+            "choices": [{
+                "message": {"role": "assistant", "content": "Fallback saw image"},
+                "finish_reason": "stop"
+            }]
+        });
+        write_http(
+            &mut stream,
+            "200 OK",
+            "application/json",
+            reply.to_string().as_bytes(),
+        );
+    });
+
+    let primary = ModelRoute {
+        provider: Provider::OpenAi(
+            OpenAiProvider::new(
+                &format!("http://{primary_addr}/v1"),
+                "k",
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .with_streaming(false)
+            .with_max_attempts(1),
+        ),
+        provider_name: "custom",
+        model: "primary-no-vision".into(),
+    };
+    let fallback = ModelRoute {
+        provider: Provider::OpenAi(
+            OpenAiProvider::new(
+                &format!("http://{fallback_addr}/v1"),
+                "k",
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .with_streaming(false)
+            .with_max_attempts(1),
+        ),
+        provider_name: "custom",
+        model: "fallback-vision".into(),
+    };
+    let policy = ToolPolicy::default();
+    let ack = IntentAckContinuation::default();
+    let opts = base_options(&root, None, &policy, &ack);
+
+    let mut tool_starts = 0usize;
+    let outcome = run_turn(
+        &primary,
+        &[fallback],
+        "Inspect chart.png",
+        opts,
+        TurnHistory::default(),
+        |ev| {
+            if matches!(ev, hermes_runtime::turn::TurnEvent::ToolStarted { .. }) {
+                tool_starts += 1;
+            }
+        },
+        |_| async { ApprovalDecision::Approved },
+    )
+    .await
+    .unwrap();
+    primary_server.join().unwrap();
+    fallback_server.join().unwrap();
+
+    let TurnOutcome::Completed(turn) = outcome else {
+        panic!("expected fallback completion");
+    };
+    assert_eq!(turn.final_response(), "Fallback saw image");
+    assert_eq!(
+        tool_starts, 1,
+        "tool call must not be re-executed on fallback"
+    );
+
+    let p_reqs = primary_reqs.lock().unwrap();
+    assert_eq!(p_reqs.len(), 3);
+    // Primary's retry (request 2) was text-only without image_url.
+    let retry_msgs = p_reqs[2]["messages"].as_array().unwrap();
+    assert!(
+        retry_msgs
+            .iter()
+            .all(|m| m["content"].is_string() || m["content"].is_null()),
+        "primary text retry should strip image_url: {retry_msgs:?}"
+    );
+
+    let f_reqs = fallback_reqs.lock().unwrap();
+    assert_eq!(f_reqs.len(), 1);
+    let fb_msgs = f_reqs[0]["messages"].as_array().unwrap();
+    let fb_has_image = fb_msgs.iter().any(|m| {
+        m["content"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|p| p["type"].as_str() == Some("image_url"))
+        })
+    });
+    assert!(
+        fb_has_image,
+        "fallback model must still receive original image_url: {fb_msgs:?}"
+    );
+}
+
+#[tokio::test]
+async fn transient_image_size_400_does_not_poison_model_for_later_images() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = hermes_runtime::paths::canonical(dir.path()).unwrap();
+    std::fs::write(root.join("big.png"), TINY_PNG).unwrap();
+    std::fs::write(root.join("small.png"), TINY_PNG).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_srv = Arc::clone(&seen);
+    let server = std::thread::spawn(move || {
+        // Turn 1 (big.png): step 0 -> read big.png, step 1 -> 400 size error on image_url, step 2 -> 200 retry
+        // Turn 2 (small.png): step 3 -> read small.png, step 4 -> expects image_url STILL attached -> 200
+        for step in 0..5 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, _, body) = read_http_request(&mut stream).unwrap();
+            let req: Value = serde_json::from_slice(&body).unwrap();
+            seen_srv.lock().unwrap().push(req);
+            if step == 1 {
+                write_http(
+                    &mut stream,
+                    "400 Bad Request",
+                    "application/json",
+                    br#"{"error":{"message":"image exceeds 5 MB maximum"}}"#,
+                );
+                continue;
+            }
+            let reply = if step == 0 {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_big",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": "{\"path\":\"big.png\"}"}
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            } else if step == 3 {
+                json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": null,
+                            "tool_calls": [{
+                                "id": "call_small",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": "{\"path\":\"small.png\"}"}
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+            } else {
+                json!({
+                    "choices": [{
+                        "message": {"role": "assistant", "content": format!("ok-{step}")},
+                        "finish_reason": "stop"
+                    }]
+                })
+            };
+            write_http(
+                &mut stream,
+                "200 OK",
+                "application/json",
+                reply.to_string().as_bytes(),
+            );
+        }
+    });
+
+    let route = ModelRoute {
+        provider: Provider::OpenAi(
+            OpenAiProvider::new(&format!("http://{addr}/v1"), "k", Duration::from_secs(5))
+                .unwrap()
+                .with_streaming(false),
+        ),
+        provider_name: "custom",
+        model: "vision-with-size-cap".into(),
+    };
+    let policy = ToolPolicy::default();
+    let ack = IntentAckContinuation::default();
+
+    let mut omitted_events = Vec::new();
+    let mut opts1 = base_options(&root, None, &policy, &ack);
+    opts1.state_scope = Some("size-cap-session");
+    let out1 = run_turn(
+        &route,
+        &[],
+        "Inspect big.png",
+        opts1,
+        TurnHistory::default(),
+        |ev| {
+            if let hermes_runtime::turn::TurnEvent::ImagesOmitted { permanent, .. } = ev {
+                omitted_events.push(permanent);
+            }
+        },
+        |_| async { ApprovalDecision::Approved },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out1, TurnOutcome::Completed(_)));
+    assert_eq!(omitted_events, vec![false]);
+
+    let mut opts2 = base_options(&root, None, &policy, &ack);
+    opts2.state_scope = Some("size-cap-session");
+    let out2 = run_turn(
+        &route,
+        &[],
+        "Inspect small.png",
+        opts2,
+        TurnHistory::default(),
+        |_| {},
+        |_| async { ApprovalDecision::Approved },
+    )
+    .await
+    .unwrap();
+    server.join().unwrap();
+    assert!(matches!(out2, TurnOutcome::Completed(_)));
+
+    let reqs = seen.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+    // Turn 1 retry note must NOT falsely say the model does not support image inputs.
+    let retry_text = reqs[2]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !retry_text.contains("does not support image inputs"),
+        "unexpected non-vision note on size error: {retry_text}"
+    );
+    // Turn 2 (small.png) must STILL send image_url!
+    let turn2_has_image = reqs[4]["messages"].as_array().unwrap().iter().any(|m| {
+        m["content"].as_array().is_some_and(|parts| {
+            parts
+                .iter()
+                .any(|p| p["type"].as_str() == Some("image_url"))
+        })
+    });
+    assert!(
+        turn2_has_image,
+        "subsequent small image must still be sent after transient size 400: {:?}",
+        reqs[4]["messages"]
+    );
+}

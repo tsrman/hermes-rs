@@ -60,6 +60,10 @@ impl ResponsesProvider {
         self
     }
 
+    pub(crate) fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
     /// Mark whether this route targets xAI Responses (`provider: xai` or `api.x.ai`).
     pub fn with_xai(mut self, is_xai: bool) -> Self {
         self.is_xai = is_xai;

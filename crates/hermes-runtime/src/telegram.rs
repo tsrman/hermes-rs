@@ -568,8 +568,9 @@ impl TelegramClient {
         reply_to_message_id: Option<i64>,
         inline_keyboard: Option<&[Vec<TgInlineKeyboardButton>]>,
     ) -> Result<Vec<i64>, String> {
-        let chunks = chunk_telegram_text(markdown, DEFAULT_CHUNK_CHARS);
-        if chunks.len() > MAX_INLINE_CHUNKS {
+        let (mut chunks, exceeded) =
+            chunk_telegram_text_bounded(markdown, DEFAULT_CHUNK_CHARS, Some(MAX_INLINE_CHUNKS));
+        if exceeded {
             let caption = format!(
                 "Full response attached as response.md ({} chars).",
                 markdown.chars().count()
@@ -588,6 +589,7 @@ impl TelegramClient {
             {
                 return Ok(vec![msg.message_id]);
             }
+            chunks = chunk_telegram_text(markdown, DEFAULT_CHUNK_CHARS);
         }
         let mut sent_ids = Vec::with_capacity(chunks.len());
         let last_idx = chunks.len().saturating_sub(1);
@@ -721,17 +723,35 @@ impl TelegramClient {
                 resp.status().as_u16()
             ));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("Telegram file read failed: {}", self.redact(&e.to_string())))?;
-        if bytes.len() > max_bytes {
-            return Err(format!(
-                "Telegram downloaded file exceeds size limit ({} > {max_bytes} bytes)",
-                bytes.len()
-            ));
+        if let Some(len) = resp.content_length() {
+            if len > max_bytes as u64 {
+                return Err(format!(
+                    "Telegram file exceeds size limit ({len} > {max_bytes} bytes)"
+                ));
+            }
         }
-        Ok((file_path, bytes.to_vec()))
+        let mut bytes = Vec::with_capacity(
+            resp.content_length()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(0)
+                .min(max_bytes)
+                .min(64 * 1024),
+        );
+        let mut resp = resp;
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("Telegram file read failed: {}", self.redact(&e.to_string())))?
+        {
+            let remaining = max_bytes.saturating_sub(bytes.len());
+            if chunk.len() > remaining {
+                return Err(format!(
+                    "Telegram downloaded file exceeds size limit (>{max_bytes} bytes)"
+                ));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok((file_path, bytes))
     }
 }
 
@@ -786,27 +806,32 @@ pub async fn deliver_cron_message(
 
 /// Split text into chunks of at most `max_chars` Unicode scalar values, preferring paragraph
 /// (`\n\n`), newline (`\n`), and whitespace boundaries.
-pub fn chunk_telegram_text(text: &str, max_chars: usize) -> Vec<String> {
+///
+/// When `max_chunks` is `Some(cap)`, stops as soon as a `(cap + 1)`-th chunk would be needed and
+/// returns `(chunks_so_far, true)` so callers can switch to an attachment without scanning the rest
+/// of a multi-megabyte reply.
+pub fn chunk_telegram_text_bounded(
+    text: &str,
+    max_chars: usize,
+    max_chunks: Option<usize>,
+) -> (Vec<String>, bool) {
     let limit = max_chars.max(1);
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return vec!["(empty response)".to_owned()];
-    }
-    if trimmed.chars().count() <= limit {
-        return vec![trimmed.to_owned()];
+        return (vec!["(empty response)".to_owned()], false);
     }
     let mut chunks = Vec::new();
     let mut remaining = trimmed;
     while !remaining.is_empty() {
-        if remaining.chars().count() <= limit {
+        if let Some(cap) = max_chunks {
+            if chunks.len() >= cap {
+                return (chunks, true);
+            }
+        }
+        let Some((byte_limit, _)) = remaining.char_indices().nth(limit) else {
             chunks.push(remaining.to_owned());
             break;
-        }
-        let byte_limit = remaining
-            .char_indices()
-            .nth(limit)
-            .map(|(idx, _)| idx)
-            .unwrap_or(remaining.len());
+        };
         let window = &remaining[..byte_limit];
         let split_at = window
             .rfind("\n\n")
@@ -823,14 +848,20 @@ pub fn chunk_telegram_text(text: &str, max_chars: usize) -> Vec<String> {
     if chunks.is_empty() {
         chunks.push(truncate_chars(trimmed, limit));
     }
-    chunks
+    (chunks, false)
+}
+
+/// Split text into chunks of at most `max_chars` Unicode scalar values, preferring paragraph
+/// (`\n\n`), newline (`\n`), and whitespace boundaries.
+pub fn chunk_telegram_text(text: &str, max_chars: usize) -> Vec<String> {
+    chunk_telegram_text_bounded(text, max_chars, None).0
 }
 
 pub fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => text[..idx].to_owned(),
+        None => text.to_owned(),
     }
-    text.chars().take(max_chars).collect()
 }
 
 pub fn escape_html(text: &str) -> String {
@@ -1031,5 +1062,78 @@ mod tests {
         assert!(captured.starts_with("POST /bottest-token/sendDocument "));
         assert!(captured.contains("filename=\"response.md\""));
         assert!(captured.contains("Section 9:"));
+    }
+
+    #[test]
+    fn chunking_handles_cyrillic_emoji_paragraphs_and_early_cap_exit() {
+        let body = format!(
+            "{}\n\n{}\n\n{}",
+            "Привет 🚀 ".repeat(4),
+            "Мир 🎉 ".repeat(4),
+            "Финал ✨ ".repeat(4)
+        );
+        let chunks = chunk_telegram_text(&body, 36);
+        assert_eq!(chunks.len(), 3);
+        assert!(chunks.iter().all(|c| c.chars().count() <= 36));
+        assert!(chunks[0].starts_with("Привет 🚀"));
+        assert!(chunks[1].starts_with("Мир 🎉"));
+        assert!(chunks[2].starts_with("Финал ✨"));
+
+        // Exact cap fits without flagging exceeded; cap - 1 stops early and flags exceeded.
+        let (exact, exceeded_exact) = chunk_telegram_text_bounded(&body, 36, Some(3));
+        assert!(!exceeded_exact);
+        assert_eq!(exact, chunks);
+
+        let (capped, exceeded_cap) = chunk_telegram_text_bounded(&body, 36, Some(2));
+        assert!(exceeded_cap);
+        assert_eq!(capped.len(), 2);
+        assert_eq!(capped, chunks[..2]);
+    }
+
+    #[tokio::test]
+    async fn download_file_aborts_streaming_before_eof_when_limit_exceeded_without_metadata() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            // 1) getFile omitting `file_size`.
+            let (mut s1, _) = listener.accept().await.expect("accept getFile");
+            let mut buf = [0u8; 2048];
+            let _ = s1.read(&mut buf).await;
+            let meta = r#"{"ok":true,"result":{"file_id":"f1","file_path":"docs/big.bin"}}"#;
+            let resp1 = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{meta}",
+                meta.len()
+            );
+            s1.write_all(resp1.as_bytes()).await.unwrap();
+            drop(s1);
+
+            // 2) File download omitting `Content-Length`, sending limit+1 bytes, and holding socket open.
+            let (mut s2, _) = listener.accept().await.expect("accept file");
+            let _ = s2.read(&mut buf).await;
+            let headers = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+            s2.write_all(headers.as_bytes()).await.unwrap();
+            let payload = vec![b'x'; 65];
+            s2.write_all(b"41\r\n").await.unwrap();
+            s2.write_all(&payload).await.unwrap();
+            s2.write_all(b"\r\n").await.unwrap();
+            s2.flush().await.unwrap();
+            // Keep connection open until the test finishes checking that client already errored.
+            let _ = release_rx.await;
+        });
+
+        let client = TelegramClient::new("test-token", format!("http://{addr}")).unwrap();
+        let err = tokio::time::timeout(Duration::from_secs(3), client.download_file("f1", 64))
+            .await
+            .expect("client must reject oversized stream before server closes socket")
+            .expect_err("expected size limit error");
+        assert!(err.contains("exceeds size limit"), "unexpected err: {err}");
+        let _ = release_tx.send(());
+        server.await.unwrap();
     }
 }
