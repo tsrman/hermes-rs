@@ -46,13 +46,14 @@ def unpack(archive, destination):
 
 
 @contextmanager
-def model_fixture(certs):
+def model_fixture(certs, scenario="text"):
     container = subprocess.check_output([
         "docker", "run", "-d", "--rm", "--network", "none",
         *mount(FIXTURE, "/fixture.py"),
         *mount(certs / "server.pem", "/tls/server.pem"),
         *mount(certs / "server.key", "/tls/server.key"),
         "python:3.12-slim", "python3", "/fixture.py", "--port", "8011",
+        "--scenario", scenario,
         "--tls-cert", "/tls/server.pem", "--tls-key", "/tls/server.key",
     ], text=True, timeout=120).strip()
     try:
@@ -69,9 +70,10 @@ def model_fixture(certs):
                        stdout=subprocess.DEVNULL, check=True, timeout=20)
 
 
-def smoke_linux(archive, image, work):
+def smoke_linux(archive, image, work, embedded_python=False):
     binary = unpack(archive, work)
     create_test_certificates(work)
+    root = mount(work / "trusted.pem", "/etc/ssl/certs/ca-certificates.crt")
     with model_fixture(work) as fixture:
         docker = [
             "docker", "run", "--rm", "--network", f"container:{fixture}", "--user", "1000:1000",
@@ -85,7 +87,6 @@ def smoke_linux(archive, image, work):
         if rejected.returncode != 1 or "UnknownIssuer" not in rejected.stderr:
             raise RuntimeError(f"unexpected result without the test root: {rejected.stderr}")
 
-        root = mount(work / "trusted.pem", "/etc/ssl/certs/ca-certificates.crt")
         result = subprocess.check_output([
             *docker, *root, image, "sh", "-ec", '''
                 if command -v python || command -v python3; then exit 1; fi
@@ -105,7 +106,33 @@ def smoke_linux(archive, image, work):
         hits = json.loads(result)
         if len(hits) != 1 or "release smoke resumed" not in hits[0]["snippet"]:
             raise RuntimeError(f"missing resumed turn in release FTS results: {result}")
-    print(f"{archive.name}: checksum, startup, system TLS, session resume and FTS passed on {image}")
+    if embedded_python:
+        with model_fixture(work, scenario="embedded_python_smoke") as embedded_fixture:
+            docker = [
+                "docker", "run", "--rm", "--network", f"container:{embedded_fixture}", "--user", "1000:1000",
+                "--env", "HOME=/tmp", "--env", "HERMES_HOME=/tmp/hermes-profile",
+                "--env", "HERMES_API_KEY=fixture", *mount(binary, "/usr/local/bin/hsr"),
+            ]
+            subprocess.run([
+                *docker, *root, image, "sh", "-ec", '''
+                    if command -v python || command -v python3; then exit 1; fi
+                    cd /tmp
+                    answer=$(hsr chat --oneshot --yolo --model fixture --base-url "$1" \
+                        -q 'release smoke embedded python' 2>/tmp/hermes-embedded.log)
+                    grep -q '"execute_code"' /tmp/hermes-embedded.log
+                    if [ "$answer" != 'EMBEDDED_PYTHON_OK' ]; then
+                        echo "unexpected embedded-python answer: $answer" >&2
+                        cat /tmp/hermes-embedded.log >&2
+                        exit 1
+                    fi
+                ''', "hermes-smoke-embedded", BASE_URL,
+            ], check=True, timeout=120)
+        print(
+            f"{archive.name}: checksum, startup, system TLS, session resume, FTS and "
+            f"embedded RustPython execute_code passed on {image}"
+        )
+    else:
+        print(f"{archive.name}: checksum, startup, system TLS, session resume and FTS passed on {image}")
 
 
 @contextmanager
@@ -178,12 +205,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("image", nargs="?", help="Linux container image; omit for a native smoke test")
+    parser.add_argument(
+        "--embedded-python",
+        action="store_true",
+        help="Also verify execute_code runs on embedded RustPython with hermes_tools in a Python-free container",
+    )
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="hermes-cli-smoke-") as directory:
         archive = args.archive.resolve(strict=True)
         work = Path(directory)
+        embedded = args.embedded_python or archive.name.endswith("-embedded.tar.gz")
         if args.image:
-            smoke_linux(archive, args.image, work)
+            smoke_linux(archive, args.image, work, embedded_python=embedded)
         else:
             smoke_native(archive, work)
 
