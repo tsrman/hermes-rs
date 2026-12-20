@@ -1426,7 +1426,9 @@ pub fn list_profile_sessions(
     let capped = limit.clamp(1, 200) as u32;
     let q = query.map(str::trim).filter(|s| !s.is_empty());
     let records = if let Some(search) = q {
-        let hit_ids = store.search_session_ids(search).unwrap_or_default();
+        let hit_ids = store
+            .search_session_ids(search)
+            .map_err(|e| e.to_string())?;
         let all = store
             .recent_in_cwd(u32::MAX, None, cwd)
             .map_err(|e| e.to_string())?;
@@ -1849,5 +1851,50 @@ mod tests {
             hits.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             vec!["s-here"]
         );
+    }
+
+    #[test]
+    fn list_profile_sessions_retries_fts5_syntax_errors_on_later_messages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        let proj = tmp.path().join("proj");
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::create_dir_all(&proj).unwrap();
+
+        let conn = rusqlite::Connection::open(profile.join("state.db")).unwrap();
+        conn.execute_batch(include_str!("storage/schema_v33.sql"))
+            .unwrap();
+        conn.execute("INSERT INTO schema_version(version) VALUES (33)", [])
+            .unwrap();
+        conn.execute(
+            "INSERT INTO sessions(id, source, created_source, model, title, cwd, started_at, last_activity_at, message_count)
+             VALUES ('s-fts', 'cli', 'cli', 'fixture', 'Generic title', ?1, 100.0, 100.0, 2)",
+            rusqlite::params![proj.to_str().unwrap()],
+        )
+        .unwrap();
+        // First message does NOT contain the search token.
+        conn.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp, active, compacted)
+             VALUES ('s-fts', 'user', 'Initial greeting', 100.0, 1, 0)",
+            [],
+        )
+        .unwrap();
+        // Only the second message contains `release-v2.1` (breaks unquoted FTS5 MATCH).
+        conn.execute(
+            "INSERT INTO messages(session_id, role, content, timestamp, active, compacted)
+             VALUES ('s-fts', 'assistant', 'Shipped tag \"release-v2.1\" successfully', 101.0, 1, 0)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        for q in ["release-v2.1", "release-v2", "\"release-v2.1\""] {
+            let hits = list_profile_sessions(&profile, 20, Some(q), Some(&proj)).unwrap();
+            assert_eq!(
+                hits.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+                vec!["s-fts"],
+                "query={q}"
+            );
+        }
     }
 }

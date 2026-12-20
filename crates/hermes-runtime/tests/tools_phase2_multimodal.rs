@@ -1599,3 +1599,146 @@ async fn transient_image_size_400_does_not_poison_model_for_later_images() {
         reqs[4]["messages"]
     );
 }
+
+#[tokio::test]
+async fn mime_and_delivery_format_400_do_not_disable_subsequent_png_images() {
+    for error_body in [
+        r#"{"error":{"message":"Unsupported content type: image/tiff. Allowed: image/png, image/jpeg"}}"#,
+        r#"{"error":{"message":"This model does not support image URLs. Send base64 data instead."}}"#,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = hermes_runtime::paths::canonical(dir.path()).unwrap();
+        std::fs::write(root.join("bad.png"), TINY_PNG).unwrap();
+        std::fs::write(root.join("good.png"), TINY_PNG).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_srv = Arc::clone(&seen);
+        let err_bytes = error_body.as_bytes().to_vec();
+        let server = std::thread::spawn(move || {
+            for step in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let (_, _, body) = read_http_request(&mut stream).unwrap();
+                let req: Value = serde_json::from_slice(&body).unwrap();
+                seen_srv.lock().unwrap().push(req);
+                if step == 1 {
+                    write_http(
+                        &mut stream,
+                        "400 Bad Request",
+                        "application/json",
+                        &err_bytes,
+                    );
+                    continue;
+                }
+                let reply = if step == 0 {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_bad",
+                                    "type": "function",
+                                    "function": {"name": "read_file", "arguments": "{\"path\":\"bad.png\"}"}
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    })
+                } else if step == 3 {
+                    json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": null,
+                                "tool_calls": [{
+                                    "id": "call_good",
+                                    "type": "function",
+                                    "function": {"name": "read_file", "arguments": "{\"path\":\"good.png\"}"}
+                                }]
+                            },
+                            "finish_reason": "tool_calls"
+                        }]
+                    })
+                } else {
+                    json!({
+                        "choices": [{
+                            "message": {"role": "assistant", "content": format!("ok-{step}")},
+                            "finish_reason": "stop"
+                        }]
+                    })
+                };
+                write_http(
+                    &mut stream,
+                    "200 OK",
+                    "application/json",
+                    reply.to_string().as_bytes(),
+                );
+            }
+        });
+
+        let route = ModelRoute {
+            provider: Provider::OpenAi(
+                OpenAiProvider::new(&format!("http://{addr}/v1"), "k", Duration::from_secs(5))
+                    .unwrap()
+                    .with_streaming(false),
+            ),
+            provider_name: "custom",
+            model: format!("vision-fmt-{}", addr.port()),
+        };
+        let policy = ToolPolicy::default();
+        let ack = IntentAckContinuation::default();
+        let scope = format!("fmt-scope-{}", addr.port());
+
+        let mut omitted = Vec::new();
+        let mut opts1 = base_options(&root, None, &policy, &ack);
+        opts1.state_scope = Some(&scope);
+        let out1 = run_turn(
+            &route,
+            &[],
+            "Inspect bad.png",
+            opts1,
+            TurnHistory::default(),
+            |ev| {
+                if let hermes_runtime::turn::TurnEvent::ImagesOmitted { permanent, .. } = ev {
+                    omitted.push(permanent);
+                }
+            },
+            |_| async { ApprovalDecision::Approved },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(out1, TurnOutcome::Completed(_)));
+        assert_eq!(omitted, vec![false], "error={error_body}");
+
+        let mut opts2 = base_options(&root, None, &policy, &ack);
+        opts2.state_scope = Some(&scope);
+        let out2 = run_turn(
+            &route,
+            &[],
+            "Inspect good.png",
+            opts2,
+            TurnHistory::default(),
+            |_| {},
+            |_| async { ApprovalDecision::Approved },
+        )
+        .await
+        .unwrap();
+        server.join().unwrap();
+        assert!(matches!(out2, TurnOutcome::Completed(_)));
+
+        let reqs = seen.lock().unwrap();
+        let turn2_has_image = reqs[4]["messages"].as_array().unwrap().iter().any(|m| {
+            m["content"].as_array().is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|p| p["type"].as_str() == Some("image_url"))
+            })
+        });
+        assert!(
+            turn2_has_image,
+            "subsequent PNG must still be sent after {error_body}"
+        );
+    }
+}

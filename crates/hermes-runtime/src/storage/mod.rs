@@ -597,21 +597,45 @@ impl SessionStore {
 
     /// Return all distinct session IDs matching an FTS5 query without an arbitrary global hit cap,
     /// so project-scoped session filtering cannot be crowded out by matches in other projects.
+    /// When FTS5 rejects punctuation in `query` (e.g. `release-v2.1` or `release-v2`) with a syntax
+    /// or column-name error, retries once as a quoted literal phrase. Other errors are returned.
     pub fn search_session_ids(
         &self,
         query: &str,
     ) -> Result<std::collections::HashSet<String>, StorageError> {
-        if query.trim().is_empty() {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
             return Ok(std::collections::HashSet::new());
         }
-        let mut statement = self.connection.prepare(
-            "SELECT DISTINCT m.session_id
-             FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
-             WHERE messages_fts MATCH ?1 AND (m.active = 1 OR m.compacted = 1) AND m.role != 'tool'",
-        )?;
-        let rows = statement.query_map(params![query], |row| row.get::<_, String>(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        let sql = "SELECT DISTINCT m.session_id
+                   FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
+                   WHERE messages_fts MATCH ?1 AND (m.active = 1 OR m.compacted = 1) AND m.role != 'tool'";
+        let run = |expr: &str| -> rusqlite::Result<std::collections::HashSet<String>> {
+            let mut statement = self.connection.prepare(sql)?;
+            let rows = statement.query_map(params![expr], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<_>>()
+        };
+        match run(trimmed) {
+            Ok(ids) => Ok(ids),
+            Err(err) if is_fts5_syntax_error(&err) => {
+                let phrase = quote_fts5_phrase(trimmed);
+                Ok(run(&phrase)?)
+            }
+            Err(err) => Err(err.into()),
+        }
     }
+}
+
+fn is_fts5_syntax_error(err: &rusqlite::Error) -> bool {
+    let msg = err.to_string().to_ascii_lowercase();
+    msg.contains("fts5: syntax error")
+        || msg.contains("no such column:")
+        || msg.contains("unterminated string")
+        || msg.contains("malformed match expression")
+}
+
+fn quote_fts5_phrase(query: &str) -> String {
+    format!("\"{}\"", query.replace('"', "\"\""))
 }
 
 fn open_read_only(profile: &Path) -> rusqlite::Result<Connection> {

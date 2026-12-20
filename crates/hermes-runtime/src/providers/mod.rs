@@ -55,8 +55,8 @@ pub(super) fn extract_error_message(body: &[u8]) -> String {
 }
 
 /// True when an HTTP 400/422 error body indicates that the *model itself* does not support image
-/// inputs (as opposed to per-image payload errors such as size limits, invalid base64, or corrupt
-/// images).
+/// inputs (as opposed to per-image payload, MIME-type, or delivery-format errors such as size
+/// limits, unsupported image subtypes like `image/tiff`, invalid base64, or "send base64 instead").
 pub(super) fn image_input_unsupported_body(body: &[u8]) -> bool {
     let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
     if lower.is_empty() {
@@ -79,15 +79,68 @@ pub(super) fn image_input_unsupported_body(body: &[u8]) -> bool {
         "unsupported image format",
         "invalid image format",
         "image url could not be fetched",
+        "send base64",
+        "use base64",
+        "base64 instead",
+        "base64 data",
+        "only supports base64",
+        "allowed: image/",
+        "supported formats",
+        "supported image formats",
     ];
     if PER_IMAGE_PAYLOAD_ERRORS.iter().any(|p| lower.contains(p)) {
         return false;
     }
-    const UNSUPPORTED_MODALITY_PATTERNS: &[&str] = &[
+    // Generic phrases like "does not support image" must not match delivery/format/MIME errors
+    // such as "does not support image URLs" or "unsupported content type: image/tiff".
+    const NON_MODALITY_SUFFIXES: &[&str] = &[
+        " url",
+        " urls",
+        " link",
+        " links",
+        " format",
+        " formats",
+        " type",
+        " types",
+        " subtype",
+        " mime",
+        " size",
+        " dimension",
+        " dimensions",
+        " resolution",
+        " base64",
+        " data uri",
+        " data url",
+        " encoding",
+        "/",
+    ];
+    let matches_with_modality_check = |prefix: &str| {
+        lower.match_indices(prefix).any(|(pos, _)| {
+            let after = &lower[pos + prefix.len()..];
+            !NON_MODALITY_SUFFIXES
+                .iter()
+                .any(|suf| after.starts_with(suf))
+        })
+    };
+    const IMAGE_VERB_PATTERNS: &[&str] = &[
         "does not support image",
         "doesn't support image",
         "do not support image",
         "not support image",
+        "does not accept image",
+        "cannot accept image",
+        "unsupported content type: image",
+        "unsupported content type 'image",
+        "unsupported content type \"image",
+        "unknown content type: image",
+    ];
+    if IMAGE_VERB_PATTERNS
+        .iter()
+        .any(|p| matches_with_modality_check(p))
+    {
+        return true;
+    }
+    const UNSUPPORTED_MODALITY_PATTERNS: &[&str] = &[
         "does not support vision",
         "doesn't support vision",
         "not support vision",
@@ -103,11 +156,6 @@ pub(super) fn image_input_unsupported_body(body: &[u8]) -> bool {
         "image input is not supported",
         "image inputs are not supported",
         "image content is not supported",
-        "image is not supported",
-        "unsupported content type: image",
-        "unsupported content type 'image",
-        "unsupported content type \"image",
-        "unknown content type: image",
         "unknown variant `image_url`",
         "unknown variant \"image_url\"",
         "invalid type: 'image_url'",
@@ -116,8 +164,6 @@ pub(super) fn image_input_unsupported_body(body: &[u8]) -> bool {
         "only supports text",
         "text-only model",
         "text only model",
-        "does not accept image",
-        "cannot accept image",
     ];
     UNSUPPORTED_MODALITY_PATTERNS
         .iter()
@@ -471,5 +517,35 @@ mod upstream_tests {
             ProviderError::from_payload(&json!({"error": {"code": "context_length_exceeded"}})),
             Some(ProviderError::ContextOverflow)
         ));
+    }
+
+    #[test]
+    fn image_input_unsupported_classifier_ignores_mime_and_delivery_errors() {
+        use super::image_input_unsupported_body;
+        for msg in [
+            "Unsupported content type: image/tiff. Allowed: image/png, image/jpeg",
+            "This model does not support image URLs. Send base64 data instead.",
+            "image exceeds 5 MB maximum",
+            "invalid image format: webp",
+            "failed to decode image bytes",
+            "",
+        ] {
+            assert!(
+                !image_input_unsupported_body(msg.as_bytes()),
+                "must NOT classify as unsupported modality: {msg}"
+            );
+        }
+        for msg in [
+            "This model does not support image inputs",
+            "This model does not support image_url inputs",
+            "Images are not supported by this model",
+            "Provider does not support vision",
+            "text-only model cannot process multimodal input",
+        ] {
+            assert!(
+                image_input_unsupported_body(msg.as_bytes()),
+                "MUST classify as unsupported modality: {msg}"
+            );
+        }
     }
 }
