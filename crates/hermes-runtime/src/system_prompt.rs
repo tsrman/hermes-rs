@@ -1041,7 +1041,8 @@ fn environment_hints(
     } else if cfg!(target_os = "macos") {
         format!("macOS ({})", command_text("sw_vers", &["-productVersion"]))
     } else if cfg!(windows) {
-        "Windows".to_owned()
+        "Windows (terminal uses cmd.exe — avoid Unix-only commands like tail/head/grep/awk)"
+            .to_owned()
     } else {
         format!(
             "Linux ({})",
