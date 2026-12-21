@@ -75,7 +75,8 @@ pub(crate) struct FileWorkspace<'a> {
     /// Protected profile roots (active profile store plus sibling `~/.hermes` / `~/.hsr` homes).
     protected_profiles: Vec<PathBuf>,
     /// Exact selected profile directory, whose `cache/spillover` and `cache/documents`
-    /// subtrees are readable (read-only) by `read_file` for spilled MCP results and blobs.
+    /// subtrees are readable (read-only) by `read_file` for spilled MCP results and blobs,
+    /// and whose `cache/scratch` subtree is readable and writable for temporary files.
     cache_home: Option<PathBuf>,
     observed: HashMap<PathBuf, Observation>,
     /// Misses per file, so a model that keeps retrying a patch is told to stop.
@@ -276,7 +277,11 @@ impl<'a> FileWorkspace<'a> {
         let (root, resolved) = match self.resolve_read(&path) {
             Ok(found) => found,
             Err(error) if error.contains("No such file") => {
-                // A path that does not exist: name similar files, but only inside the workspace.
+                // A path that does not exist: name similar files inside the workspace or scratch dir.
+                if let Some((scratch_root, candidate)) = self.resolve_scratch_target(&path, false) {
+                    self.check_scratch_path(&scratch_root, &candidate)?;
+                    return Ok(ReadStage::Done(similar_files(&path, &candidate)));
+                }
                 let candidate = self
                     .root
                     .canonical()
@@ -374,7 +379,12 @@ impl<'a> FileWorkspace<'a> {
             let Ok(canonical) = candidate.canonical() else {
                 continue;
             };
-            if self.check_path(root, &canonical).is_err() {
+            let allowed = if self.is_scratch_root(root) {
+                self.check_scratch_path(root, &canonical).is_ok()
+            } else {
+                self.check_path(root, &canonical).is_ok()
+            };
+            if !allowed {
                 continue;
             }
             if canonical.is_dir() {
@@ -666,10 +676,23 @@ impl<'a> FileWorkspace<'a> {
     }
 
     /// Resolve a path for `read_file`: workspace files plus read-only access to the selected
-    /// profile's `cache/spillover` and `cache/documents` directories.
+    /// profile's `cache/spillover` and `cache/documents` directories, and read-write access to
+    /// `cache/scratch`.
     fn resolve_read(&self, path: &str) -> Result<(PathBuf, PathBuf), String> {
         if let Some(found) = self.resolve_cache_read(path) {
             return Ok(found);
+        }
+        if let Some((scratch_root, candidate)) = self.resolve_scratch_target(path, false) {
+            self.check_scratch_path(&scratch_root, &candidate)?;
+            let resolved = candidate.canonical().map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    "No such file or directory (os error 2)".to_owned()
+                } else {
+                    error.to_string()
+                }
+            })?;
+            self.check_scratch_path(&scratch_root, &resolved)?;
+            return Ok((scratch_root, resolved));
         }
         self.resolve(path)
     }
@@ -699,6 +722,93 @@ impl<'a> FileWorkspace<'a> {
             }
         }
         None
+    }
+
+    fn is_scratch_root(&self, root: &Path) -> bool {
+        let Some(home) = self.cache_home.as_ref() else {
+            return false;
+        };
+        let Ok(home_canon) = home.canonical() else {
+            return false;
+        };
+        let expected = home_canon.join("cache").join("scratch");
+        root.canonical().is_ok_and(|r| r == expected)
+    }
+
+    /// If `path` is an absolute path targeting the active profile's `cache/scratch` tree
+    /// (without `..` traversal or symlink escapes), return `(canonical_scratch_root, target)`.
+    fn resolve_scratch_target(&self, path: &str, create_root: bool) -> Option<(PathBuf, PathBuf)> {
+        let requested = Path::new(path);
+        if !requested.is_absolute() {
+            return None;
+        }
+        if requested
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return None;
+        }
+        let home = self.cache_home.as_ref()?;
+        let home_canon = home.canonical().ok()?;
+        let expected_scratch = home_canon.join("cache").join("scratch");
+
+        // Canonicalize the deepest existing ancestor of `requested`, preserving any missing tail
+        // components so writes into new subdirectories (e.g. `cache/scratch/sub/file.py`) work
+        // while still detecting symlink escapes in existing parents.
+        let mut prefix = requested.to_path_buf();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        let base_canon = loop {
+            match prefix.canonical() {
+                Ok(canon) => break canon,
+                Err(_) => {
+                    let name = prefix.file_name()?.to_os_string();
+                    tail.push(name);
+                    if !prefix.pop() {
+                        return None;
+                    }
+                }
+            }
+        };
+        tail.reverse();
+        let mut candidate = base_canon;
+        for part in tail {
+            candidate.push(part);
+        }
+        if candidate.strip_prefix(&expected_scratch).is_err() {
+            return None;
+        }
+        if create_root && !expected_scratch.exists() {
+            std::fs::create_dir_all(&expected_scratch).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &expected_scratch,
+                    std::fs::Permissions::from_mode(0o700),
+                );
+            }
+        }
+        let scratch_canon = expected_scratch.canonical().ok()?;
+        if scratch_canon != expected_scratch {
+            return None;
+        }
+        Some((scratch_canon, candidate))
+    }
+
+    fn check_scratch_path(&self, scratch_root: &Path, path: &Path) -> Result<(), String> {
+        let relative = path
+            .strip_prefix(scratch_root)
+            .map_err(|_| "Path is outside the working directory")?;
+        if relative.components().any(protected_component)
+            || has_protected_subpath(relative)
+            || is_home_credential_file(path, home_directory().as_deref())
+        {
+            return Err(
+                "Path belongs to a protected profile, credential store or repository metadata"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     fn check_path(&self, root: &Path, path: &Path) -> Result<(), String> {
@@ -848,9 +958,16 @@ impl<'a> FileWorkspace<'a> {
     }
 
     fn write_target(&self, path: &str) -> Result<platform::Target, String> {
-        let root = self.root.canonical().map_err(|error| error.to_string())?;
-        let target = root.join(path);
-        self.check_path(&root, &target)?;
+        let (root, target) =
+            if let Some((scratch_root, scratch_target)) = self.resolve_scratch_target(path, true) {
+                self.check_scratch_path(&scratch_root, &scratch_target)?;
+                (scratch_root, scratch_target)
+            } else {
+                let root = self.root.canonical().map_err(|error| error.to_string())?;
+                let target = root.join(path);
+                self.check_path(&root, &target)?;
+                (root, target)
+            };
         if [
             "/etc",
             "/boot",
@@ -1872,6 +1989,143 @@ mod limit_tests {
             std::fs::read_to_string(&spill_file).unwrap(),
             "alpha\nbeta\ngamma\n"
         );
+    }
+
+    #[tokio::test]
+    async fn scratch_directory_allows_read_write_patch_and_enforces_boundaries() {
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let other_profile = tempfile::tempdir().unwrap();
+        let scratch_dir = profile.path().join("cache").join("scratch");
+        let other_scratch = other_profile.path().join("cache").join("scratch");
+        std::fs::create_dir_all(&other_scratch).unwrap();
+
+        let mut workspace = FileWorkspace::new(workspace_dir.path(), Some(profile.path()));
+        let mut approve = |_: ApprovalRequest| async { ApprovalDecision::Approved };
+
+        // Allowed: write_file into a brand-new nested directory inside active profile cache/scratch
+        // (even before cache/scratch itself exists).
+        let script = scratch_dir.join("ukp318").join("build_docx.py");
+        let wrote = workspace
+            .edit(
+                WRITE_FILE,
+                &json!({"path": script.display().to_string(), "content": "print('v1')\n"})
+                    .to_string(),
+                Some(5),
+                None,
+                &mut approve,
+            )
+            .await;
+        assert!(wrote.get("error").is_none(), "expected write ok: {wrote}");
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "print('v1')\n");
+
+        // Allowed: read_file on the scratch file and listing cache/scratch.
+        let read_back = workspace.read(&json!({"path": script.display().to_string()}).to_string());
+        assert!(
+            read_back["content"]
+                .as_str()
+                .unwrap()
+                .contains("print('v1')"),
+            "{read_back}"
+        );
+        let listing =
+            workspace.read(&json!({"path": scratch_dir.display().to_string()}).to_string());
+        assert_eq!(listing["is_directory"], true, "{listing}");
+        assert!(
+            listing["content"].as_str().unwrap().contains("ukp318/"),
+            "{listing}"
+        );
+
+        // Allowed: patch on an existing scratch file.
+        let patched = workspace
+            .edit(
+                PATCH,
+                &json!({
+                    "path": script.display().to_string(),
+                    "old_string": "v1",
+                    "new_string": "v2"
+                })
+                .to_string(),
+                Some(5),
+                None,
+                &mut approve,
+            )
+            .await;
+        assert!(
+            patched.get("error").is_none(),
+            "expected patch ok: {patched}"
+        );
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "print('v2')\n");
+
+        // Denied: protected component inside scratch (.env), parent traversal, sibling profile
+        // scratch, and symlink escape out of scratch.
+        let dot_env = scratch_dir.join(".env");
+        let write_env = workspace
+            .edit(
+                WRITE_FILE,
+                &json!({"path": dot_env.display().to_string(), "content": "SECRET=1"}).to_string(),
+                Some(5),
+                None,
+                &mut approve,
+            )
+            .await;
+        assert!(
+            write_env["error"].is_string(),
+            "expected .env refusal: {write_env}"
+        );
+
+        let trav = scratch_dir.join("..").join("..").join("evil.txt");
+        let write_trav = workspace
+            .edit(
+                WRITE_FILE,
+                &json!({"path": trav.display().to_string(), "content": "x"}).to_string(),
+                Some(5),
+                None,
+                &mut approve,
+            )
+            .await;
+        assert!(
+            write_trav["error"].is_string(),
+            "expected traversal refusal: {write_trav}"
+        );
+
+        let other_file = other_scratch.join("probe.py");
+        let write_other = workspace
+            .edit(
+                WRITE_FILE,
+                &json!({"path": other_file.display().to_string(), "content": "x"}).to_string(),
+                Some(5),
+                None,
+                &mut approve,
+            )
+            .await;
+        assert!(
+            write_other["error"].is_string(),
+            "expected sibling profile refusal: {write_other}"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let escape_link = scratch_dir.join("escape");
+            std::os::unix::fs::symlink(outside.path(), &escape_link).unwrap();
+            let escaped_file = escape_link.join("pwn.txt");
+            let write_escape = workspace
+                .edit(
+                    WRITE_FILE,
+                    &json!({"path": escaped_file.display().to_string(), "content": "x"})
+                        .to_string(),
+                    Some(5),
+                    None,
+                    &mut approve,
+                )
+                .await;
+            assert!(
+                write_escape["error"].is_string(),
+                "expected symlink escape refusal: {write_escape}"
+            );
+            assert!(!outside.path().join("pwn.txt").exists());
+        }
     }
 
     #[tokio::test]

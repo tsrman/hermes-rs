@@ -192,6 +192,16 @@ fn patch_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFuture<'
     edit_call(PATCH, cx, args)
 }
 
+const PACKAGE_INSTALL_BLOCKED_ERROR: &str = "Package installation (pip/uv/conda install) is blocked while embedded RustPython is active: installed PyPI packages cannot be imported into execute_code. Use Python stdlib or built-in hermes_tools helpers (docx_read/docx_write, xlsx_read/xlsx_write, pptx_read/pptx_write, pdf_read, pdf_extract_images, vision_analyze, http_request) inside execute_code instead.";
+
+fn blocked_package_install_response() -> Value {
+    json!({
+        "error": PACKAGE_INSTALL_BLOCKED_ERROR,
+        "exit_code": 1,
+        "status": "blocked_package_install"
+    })
+}
+
 fn terminal_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFuture<'a, Value> {
     Box::pin(async move {
         if !cx.options.terminal_local {
@@ -207,6 +217,19 @@ fn terminal_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFutur
         .then(|| cx.options.state_key());
         let defaults = terminal::TerminalSettings::default();
         let settings = cx.options.terminal_env.unwrap_or(&defaults);
+        if let Ok(parsed) = serde_json::from_str::<Value>(args) {
+            if let Some(command) = parsed.get("command").and_then(Value::as_str) {
+                if terminal::is_package_install_command(command) {
+                    let env = cx
+                        .options
+                        .terminal_env
+                        .map(terminal::TerminalSettings::environment);
+                    if crate::execute_code::uses_embedded_python(env.as_deref()) {
+                        return blocked_package_install_response();
+                    }
+                }
+            }
+        }
         let session = cx.options.state_key();
         terminal::execute(
             cx.files,
@@ -236,6 +259,24 @@ pub(crate) async fn terminal_argv_call(cx: &mut ToolContext<'_, '_>, args: &str)
     let timeout = cx.options.terminal_approval_timeout_secs;
     let defaults = terminal::TerminalSettings::default();
     let settings = cx.options.terminal_env.unwrap_or(&defaults);
+    if let Ok(parsed) = serde_json::from_str::<Value>(args) {
+        if let Some(argv) = parsed.get("argv").and_then(Value::as_array) {
+            let tokens: Vec<String> = argv
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect();
+            if terminal::is_package_install_tokens(&tokens) {
+                let env = cx
+                    .options
+                    .terminal_env
+                    .map(terminal::TerminalSettings::environment);
+                if crate::execute_code::uses_embedded_python(env.as_deref()) {
+                    return blocked_package_install_response();
+                }
+            }
+        }
+    }
     let session = cx.options.state_key();
     terminal::execute_argv(
         cx.files,
