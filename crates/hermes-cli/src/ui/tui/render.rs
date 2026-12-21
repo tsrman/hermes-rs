@@ -994,6 +994,21 @@ pub(super) fn render_composer<'a>(
             format!(" {glyph} Running ({secs:.1}s) · Ctrl-C to stop "),
             Style::default().fg(Color::Yellow),
         )
+    } else if !app.pending_images.is_empty() {
+        let total_bytes: usize = app.pending_images.iter().map(|i| i.size_bytes).sum();
+        let size = crate::ui::pasted_media::format_human_size(total_bytes);
+        let label = if app.pending_images.len() == 1 {
+            format!(
+                " › Message · 📎 {} ({size}) · /detach ",
+                app.pending_images[0].display_name
+            )
+        } else {
+            format!(
+                " › Message · 📎 {} images ({size}) · /detach ",
+                app.pending_images.len()
+            )
+        };
+        Span::styled(label, Style::default().fg(Color::Green))
     } else {
         Span::styled(
             " › Message (/ for commands) ",
@@ -1016,8 +1031,13 @@ pub(super) fn render_composer<'a>(
     };
 
     let composer = if app.input.is_empty() && !app.is_busy() {
+        let hint = if app.pending_images.is_empty() {
+            "Type a request or /help…"
+        } else {
+            "Add a message for attached image(s), or Enter to send…"
+        };
         Paragraph::new(Line::from(Span::styled(
-            "Type a request or /help…",
+            hint,
             Style::default().fg(Color::DarkGray),
         )))
     } else {

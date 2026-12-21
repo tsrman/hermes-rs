@@ -37,7 +37,8 @@ use tokio::task::JoinHandle;
 
 use crate::approval::{self, Grant};
 use crate::chat::{self, Event as ChatEvent, ManualCompress};
-use crate::ui::clipboard::{self, ClipboardRead};
+use crate::ui::clipboard::{self, ClipboardContent, ClipboardRead};
+use crate::ui::pasted_media;
 use crate::ui::{
     active_at_token, format_shell_escape, format_skills_list, load_resumed_session,
     match_slash_commands, parse_stderr_event, record_prompt_history_for_project, ActiveUi,
@@ -350,6 +351,7 @@ pub struct TuiApp {
     /// Optional selection anchor byte offset in `input`; when `Some(a)` with `a != cursor`,
     /// `min(a, cursor)..max(a, cursor)` is selected in the composer.
     pub(super) input_anchor: Option<usize>,
+    pub(super) pending_images: Vec<pasted_media::PastedImage>,
     pub(super) home: Option<PathBuf>,
     pub(super) root: PathBuf,
     pub(super) history_pos: Option<usize>,
@@ -395,6 +397,7 @@ impl TuiApp {
             input: String::new(),
             cursor: 0,
             input_anchor: None,
+            pending_images: Vec::new(),
             home: None,
             root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
             history_pos: None,
@@ -738,6 +741,76 @@ impl TuiApp {
         self.palette_index = 0;
     }
 
+    pub(super) fn attach_clipboard_image(
+        &mut self,
+        img: &clipboard::ClipboardImage,
+        state: &mut ReplState,
+        home: Option<&Path>,
+    ) {
+        match pasted_media::persist_image_bytes(img, home, &self.root) {
+            Ok(saved) => {
+                let msg = format!(
+                    "📎 Attached {} ({}) · /detach to clear",
+                    saved.display_name,
+                    pasted_media::format_human_size(saved.size_bytes)
+                );
+                self.pending_images.push(saved);
+                self.set_copy_status(false, msg);
+            }
+            Err(err) => {
+                self.set_copy_status(true, err.clone());
+                TuiApp::push_notice(state, NoticeKind::Warn, err);
+            }
+        }
+    }
+
+    pub(super) fn handle_pasted_text(
+        &mut self,
+        pasted: &str,
+        state: &mut ReplState,
+        home: Option<&Path>,
+    ) {
+        let extracted = pasted_media::extract_and_persist_data_images(pasted, home, &self.root);
+        for warning in extracted.warnings {
+            TuiApp::push_notice(state, NoticeKind::Warn, warning);
+        }
+        let added = extracted.images.len();
+        if added > 0 {
+            let last_name = extracted
+                .images
+                .last()
+                .map(|i| {
+                    format!(
+                        "{} ({})",
+                        i.display_name,
+                        pasted_media::format_human_size(i.size_bytes)
+                    )
+                })
+                .unwrap_or_default();
+            self.pending_images.extend(extracted.images);
+            let msg = if added == 1 {
+                format!("📎 Attached {last_name} · /detach to clear")
+            } else {
+                format!("📎 Attached {added} images · /detach to clear")
+            };
+            self.set_copy_status(false, msg);
+        }
+        if !extracted.remaining_text.is_empty() {
+            self.insert_pasted(&extracted.remaining_text);
+        }
+    }
+
+    pub(super) fn paste_from_clipboard(&mut self, state: &mut ReplState, home: Option<&Path>) {
+        match clipboard::read_content() {
+            ClipboardContent::Text(text) => self.handle_pasted_text(&text, state, home),
+            ClipboardContent::Image(img) => self.attach_clipboard_image(&img, state, home),
+            ClipboardContent::Empty => {}
+            ClipboardContent::Unavailable(msg) => {
+                TuiApp::push_notice(state, NoticeKind::Warn, msg);
+            }
+        }
+    }
+
     pub(super) fn completion_palette(&self) -> Option<(&'static str, Vec<PaletteEntry>)> {
         if self.is_busy() || self.modal.is_some() || self.history_pos.is_some() {
             return None;
@@ -1057,7 +1130,7 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
                     dirty = true;
                 }
                 TermEvent::Paste(pasted) if !app.is_busy() && app.modal.is_none() => {
-                    app.insert_pasted(&pasted);
+                    app.handle_pasted_text(&pasted, state, home);
                     dirty = true;
                 }
                 TermEvent::Paste(pasted) => {
@@ -1973,28 +2046,64 @@ async fn handle_key_event(
             app.clear_input_selection();
             app.history_pos = None;
             app.draft_before_history.clear();
-            if text.is_empty() {
+            if text.is_empty() && app.pending_images.is_empty() {
                 return None;
             }
-            let is_exit = matches!(text.as_str(), "/exit" | "/quit");
-            if !is_exit {
+            if let Some(cmd) = text.strip_prefix('/').filter(|_| !text.contains('\n')) {
+                let is_exit = matches!(text.as_str(), "/exit" | "/quit");
+                if !is_exit {
+                    record_prompt_history_for_project(
+                        home,
+                        Some(&state.cwd),
+                        &mut state.prompt_history,
+                        &text,
+                    );
+                }
+                return handle_slash_command(app, state, home, cmd).await;
+            }
+            if let Some(shell_cmd) = text.strip_prefix('!').filter(|_| !text.contains('\n')) {
                 record_prompt_history_for_project(
                     home,
                     Some(&state.cwd),
                     &mut state.prompt_history,
                     &text,
                 );
-            }
-            if let Some(shell_cmd) = text.strip_prefix('!').filter(|_| !text.contains('\n')) {
                 return Some(TuiAction::ShellEscape(shell_cmd.to_owned()));
             }
-            if let Some(cmd) = text.strip_prefix('/').filter(|_| !text.contains('\n')) {
-                return handle_slash_command(app, state, home, cmd).await;
+            // Safety net: extract any inline `data:image/...;base64,...` URIs that bypassed
+            // bracketed paste so raw base64 never enters history or the composer transcript.
+            let extracted = pasted_media::extract_and_persist_data_images(&text, home, &app.root);
+            for warning in extracted.warnings {
+                TuiApp::push_notice(state, NoticeKind::Warn, warning);
             }
-            return Some(TuiAction::Turn(text));
+            let mut images = std::mem::take(&mut app.pending_images);
+            images.extend(extracted.images);
+            let clean_text = extracted.remaining_text;
+            let history_entry = pasted_media::format_history_summary(&clean_text, &images);
+            if !history_entry.is_empty() {
+                record_prompt_history_for_project(
+                    home,
+                    Some(&state.cwd),
+                    &mut state.prompt_history,
+                    &history_entry,
+                );
+            }
+            let turn_prompt = pasted_media::format_prompt_with_pasted_images(&clean_text, &images);
+            return Some(TuiAction::Turn(turn_prompt));
         }
         (KeyCode::Backspace, m) if m.contains(KeyModifiers::CONTROL) => app.delete_word_back(),
-        (KeyCode::Backspace, _) => app.backspace(),
+        (KeyCode::Backspace, _) => {
+            if app.input.is_empty() && !app.pending_images.is_empty() {
+                if let Some(removed) = app.pending_images.pop() {
+                    app.set_copy_status(
+                        false,
+                        format!("Removed attached image {}", removed.display_name),
+                    );
+                }
+            } else {
+                app.backspace();
+            }
+        }
         _ if ctrl_letter == Some('h') => app.backspace(),
         (KeyCode::Delete, m) if m.contains(KeyModifiers::CONTROL) => app.delete_word_forward(),
         (KeyCode::Delete, _) => app.delete_char_forward(),
@@ -2027,13 +2136,7 @@ async fn handle_key_event(
         _ if ctrl_letter == Some('e') => app.move_end(false),
         _ if ctrl_letter == Some('w') => app.delete_word_back(),
         _ if ctrl_letter == Some('k') => app.delete_to_line_end(),
-        _ if is_paste_key(key) => match clipboard::read_text() {
-            ClipboardRead::Text(text) => app.insert_pasted(&text),
-            ClipboardRead::Empty => {}
-            ClipboardRead::Unavailable(msg) => {
-                TuiApp::push_notice(state, NoticeKind::Warn, msg);
-            }
-        },
+        _ if is_paste_key(key) => app.paste_from_clipboard(state, home),
         (KeyCode::Up, _) if app.history_pos.is_none() && app.input[..app.cursor].contains('\n') => {
             app.move_line_up();
         }
@@ -2520,8 +2623,27 @@ async fn handle_slash_command(
         }
         "clear" => {
             state.feed_entries.clear();
+            app.pending_images.clear();
             app.scroll_from_bottom = 0;
             app.clear_selection();
+        }
+        "paste" => {
+            if argument.is_empty() {
+                app.paste_from_clipboard(state, home);
+            } else {
+                app.handle_pasted_text(argument, state, home);
+            }
+        }
+        "detach" => {
+            let count = app.pending_images.len();
+            app.pending_images.clear();
+            if count == 0 {
+                app.set_copy_status(false, "No attached images.");
+            } else {
+                let msg = format!("Detached {count} pasted image(s).");
+                app.set_copy_status(false, msg.clone());
+                TuiApp::push_notice(state, NoticeKind::Info, msg);
+            }
         }
         "copy" => match crate::ui::extract_copy_payload(&state.feed_entries, argument) {
             Ok((text, label)) => match clipboard::write_text(&text) {
@@ -2613,6 +2735,7 @@ async fn handle_slash_command(
         "new" | "reset" => {
             state.session = None;
             state.unsaved = None;
+            app.pending_images.clear();
             state.reset_metrics();
             state.feed_entries.clear();
             state.guard.lock().unwrap().reset();

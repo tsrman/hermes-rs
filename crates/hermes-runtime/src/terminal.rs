@@ -857,7 +857,7 @@ fn decode_with_codepage_strict(bytes: &[u8], codepage: Option<u32>) -> String {
 
 /// Decode captured terminal bytes as UTF-8 when valid, falling back to the Windows OEM/ANSI
 /// single-byte codepage (e.g. CP866 from `cmd.exe` or CP1251) before lossy UTF-8.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn decode_terminal_bytes(bytes: &[u8], codepage: Option<u32>) -> String {
     if let Ok(text) = std::str::from_utf8(bytes) {
         return text.to_owned();

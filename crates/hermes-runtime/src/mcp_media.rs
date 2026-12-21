@@ -111,6 +111,260 @@ pub fn decode_base64_lenient(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Base64 decoder that accepts both standard (`+`/`/`) and URL-safe (`-`/`_`) alphabets while
+/// ignoring ASCII whitespace, rejecting `len % 4 == 1`.
+pub fn decode_base64_lenient_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let mut normalized = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b' ' | b'\t' | b'\r' | b'\n' => {}
+            b'-' => normalized.push('+'),
+            b'_' => normalized.push('/'),
+            _ => normalized.push(b as char),
+        }
+    }
+    decode_base64_lenient(&normalized)
+}
+
+/// Magic-byte sniffing returning `(extension, mime_type)` for PNG, JPEG, GIF, and WebP images.
+pub fn detect_image_format(data: &[u8]) -> Option<(&'static str, &'static str)> {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("png", "image/png"))
+    } else if data.starts_with(b"\xff\xd8\xff") {
+        Some(("jpg", "image/jpeg"))
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        Some(("gif", "image/gif"))
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        Some(("webp", "image/webp"))
+    } else {
+        None
+    }
+}
+
+/// Convert a Windows `CF_DIB` / `CF_DIBV5` memory block (BMP without the 14-byte
+/// `BITMAPFILEHEADER`) into a standard RGBA PNG image.
+///
+/// Supports 24-bpp and 32-bpp `BI_RGB` / `BI_BITFIELDS` / `BI_ALPHABITFIELDS` (including V4/V5
+/// headers) and normalizes the common Windows GDI quirk where opaque 32-bpp screenshots store
+/// `alpha = 0` on every pixel.
+pub fn dib_to_png(dib: &[u8]) -> Result<Vec<u8>, String> {
+    dib_to_png_with_pixel_offset(dib, None)
+}
+
+/// Convert a full BMP file (including its 14-byte `BITMAPFILEHEADER`) into an RGBA PNG image.
+pub fn bmp_to_png(bmp: &[u8]) -> Result<Vec<u8>, String> {
+    if bmp.len() < 54 || &bmp[..2] != b"BM" {
+        return Err("Invalid or truncated BMP header".into());
+    }
+    let bf_off_bits = u32::from_le_bytes([bmp[10], bmp[11], bmp[12], bmp[13]]) as usize;
+    if bf_off_bits < 54 || bf_off_bits > bmp.len() {
+        return Err(format!("Invalid BMP pixel offset ({bf_off_bits})"));
+    }
+    dib_to_png_with_pixel_offset(&bmp[14..], Some(bf_off_bits - 14))
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Option<u16> {
+    let s = bytes.get(off..off + 2)?;
+    Some(u16::from_le_bytes([s[0], s[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Option<u32> {
+    let s = bytes.get(off..off + 4)?;
+    Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn read_i32_le(bytes: &[u8], off: usize) -> Option<i32> {
+    let s = bytes.get(off..off + 4)?;
+    Some(i32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+
+fn extract_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    let val = (pixel & mask) >> shift;
+    if max_val == 255 {
+        val as u8
+    } else {
+        ((val as u64 * 255 + (max_val as u64 / 2)) / max_val as u64) as u8
+    }
+}
+
+fn dib_to_png_with_pixel_offset(
+    dib: &[u8],
+    explicit_offset: Option<usize>,
+) -> Result<Vec<u8>, String> {
+    const MAX_DIM: u32 = 16_384;
+    const MAX_RGBA_BYTES: usize = 64 * 1024 * 1024;
+    const BI_RGB: u32 = 0;
+    const BI_BITFIELDS: u32 = 3;
+    const BI_ALPHABITFIELDS: u32 = 6;
+
+    if dib.len() < 40 {
+        return Err("Clipboard bitmap header is too small".into());
+    }
+    let header_size = read_u32_le(dib, 0).ok_or("Truncated DIB header")? as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return Err(format!("Unsupported DIB header size ({header_size})"));
+    }
+    let raw_w = read_i32_le(dib, 4).ok_or("Truncated DIB width")?;
+    let raw_h = read_i32_le(dib, 8).ok_or("Truncated DIB height")?;
+    if raw_w <= 0 || raw_h == 0 || raw_h == i32::MIN {
+        return Err(format!("Invalid DIB dimensions ({raw_w}x{raw_h})"));
+    }
+    let width = raw_w as u32;
+    let top_down = raw_h < 0;
+    let height = raw_h.unsigned_abs();
+    if width > MAX_DIM || height > MAX_DIM {
+        return Err(format!("DIB dimensions exceed limit ({width}x{height})"));
+    }
+    let rgba_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|p| p.checked_mul(4))
+        .ok_or("DIB pixel buffer overflow")?;
+    if rgba_len > MAX_RGBA_BYTES {
+        return Err(format!("DIB image exceeds 64 MiB limit ({rgba_len} bytes)"));
+    }
+
+    let bit_count = read_u16_le(dib, 14).ok_or("Truncated DIB bit count")?;
+    let compression = read_u32_le(dib, 16).ok_or("Truncated DIB compression")?;
+    let clr_used = read_u32_le(dib, 32).ok_or("Truncated DIB palette count")?;
+    if !matches!(bit_count, 24 | 32) {
+        return Err(format!("Unsupported DIB bit depth ({bit_count}-bpp)"));
+    }
+    if !matches!(compression, BI_RGB | BI_BITFIELDS | BI_ALPHABITFIELDS) {
+        return Err(format!("Unsupported DIB compression ({compression})"));
+    }
+
+    let palette_bytes = (clr_used as usize)
+        .checked_mul(4)
+        .ok_or("DIB palette overflow")?;
+    let extra_masks_bytes = if header_size == 40 {
+        match compression {
+            BI_BITFIELDS => 12usize,
+            BI_ALPHABITFIELDS => 16usize,
+            _ => 0usize,
+        }
+    } else {
+        0usize
+    };
+    let pixel_offset = explicit_offset.unwrap_or_else(|| {
+        header_size
+            .saturating_add(extra_masks_bytes)
+            .saturating_add(palette_bytes)
+    });
+    if pixel_offset > dib.len() {
+        return Err("DIB pixel data offset is past end of buffer".into());
+    }
+
+    let (r_mask, g_mask, b_mask, a_mask) =
+        if matches!(compression, BI_BITFIELDS | BI_ALPHABITFIELDS) {
+            let mask_base = if header_size >= 52 { 40 } else { header_size };
+            let rm = read_u32_le(dib, mask_base).ok_or("Truncated DIB red mask")?;
+            let gm = read_u32_le(dib, mask_base + 4).ok_or("Truncated DIB green mask")?;
+            let bm = read_u32_le(dib, mask_base + 8).ok_or("Truncated DIB blue mask")?;
+            let am = if compression == BI_ALPHABITFIELDS || header_size >= 56 {
+                read_u32_le(dib, mask_base + 12).unwrap_or(0)
+            } else {
+                0
+            };
+            (rm, gm, bm, am)
+        } else {
+            (0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000)
+        };
+
+    let bytes_per_pixel = (bit_count / 8) as usize;
+    let row_bytes = (width as usize)
+        .checked_mul(bytes_per_pixel)
+        .ok_or("DIB row overflow")?;
+    let stride = row_bytes
+        .checked_add(3)
+        .map(|v| v & !3)
+        .ok_or("DIB stride overflow")?;
+    let needed = stride
+        .checked_mul(height as usize)
+        .ok_or("DIB data size overflow")?;
+    let pixels = &dib[pixel_offset..];
+    if pixels.len() < needed {
+        return Err("DIB pixel buffer is truncated".into());
+    }
+
+    let mut rgba = vec![0u8; rgba_len];
+    let mut all_zero_alpha = bit_count == 32;
+    for y in 0..height as usize {
+        let src_y = if top_down { y } else { height as usize - 1 - y };
+        let src_row = &pixels[src_y * stride..src_y * stride + row_bytes];
+        let dst_row = &mut rgba[y * (width as usize) * 4..(y + 1) * (width as usize) * 4];
+        if bit_count == 24 {
+            for x in 0..width as usize {
+                let s = x * 3;
+                let d = x * 4;
+                dst_row[d] = src_row[s + 2];
+                dst_row[d + 1] = src_row[s + 1];
+                dst_row[d + 2] = src_row[s];
+                dst_row[d + 3] = 255;
+            }
+        } else if compression == BI_RGB {
+            for x in 0..width as usize {
+                let s = x * 4;
+                let d = x * 4;
+                let a = src_row[s + 3];
+                if a != 0 {
+                    all_zero_alpha = false;
+                }
+                dst_row[d] = src_row[s + 2];
+                dst_row[d + 1] = src_row[s + 1];
+                dst_row[d + 2] = src_row[s];
+                dst_row[d + 3] = a;
+            }
+        } else {
+            for x in 0..width as usize {
+                let s = x * 4;
+                let d = x * 4;
+                let px = u32::from_le_bytes([
+                    src_row[s],
+                    src_row[s + 1],
+                    src_row[s + 2],
+                    src_row[s + 3],
+                ]);
+                let a = if a_mask != 0 {
+                    extract_channel(px, a_mask)
+                } else {
+                    255
+                };
+                if a != 0 {
+                    all_zero_alpha = false;
+                }
+                dst_row[d] = extract_channel(px, r_mask);
+                dst_row[d + 1] = extract_channel(px, g_mask);
+                dst_row[d + 2] = extract_channel(px, b_mask);
+                dst_row[d + 3] = a;
+            }
+        }
+    }
+    if all_zero_alpha {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+
+    let mut out = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder
+            .write_header()
+            .map_err(|e| format!("Failed writing PNG header: {e}"))?;
+        writer
+            .write_image_data(&rgba)
+            .map_err(|e| format!("Failed encoding PNG data: {e}"))?;
+    }
+    Ok(out)
+}
+
 /// Magic-byte sniffing for inbound images (`gateway/platforms/base_image_sniff.py::_looks_like_image`).
 pub fn looks_like_image(data: &[u8]) -> bool {
     if data.len() >= 4
@@ -742,4 +996,99 @@ fn sha256_hex(text: &str) -> String {
         let _ = write!(&mut out, "{byte:02x}");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn decode_png_rgba(png_bytes: &[u8]) -> (u32, u32, Vec<u8>) {
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+        let mut reader = decoder.read_info().expect("valid png");
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).expect("png frame");
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
+    }
+
+    #[test]
+    fn detects_supported_image_formats_by_magic() {
+        assert_eq!(
+            detect_image_format(b"\x89PNG\r\n\x1a\nxxxx"),
+            Some(("png", "image/png"))
+        );
+        assert_eq!(
+            detect_image_format(b"\xff\xd8\xff\xe0xxxx"),
+            Some(("jpg", "image/jpeg"))
+        );
+        assert_eq!(
+            detect_image_format(b"GIF89a\x01\x00"),
+            Some(("gif", "image/gif"))
+        );
+        assert_eq!(
+            detect_image_format(b"RIFF\x00\x00\x00\x00WEBP"),
+            Some(("webp", "image/webp"))
+        );
+        assert_eq!(detect_image_format(b"<svg></svg>"), None);
+    }
+
+    #[test]
+    fn converts_32bpp_bottom_up_and_24bpp_top_down_dib_and_bmp_to_png() {
+        // 2x2 32-bpp bottom-up DIB with all-zero alpha (Windows GDI quirk).
+        let mut dib32 = Vec::new();
+        dib32.extend_from_slice(&40u32.to_le_bytes()); // biSize
+        dib32.extend_from_slice(&2i32.to_le_bytes()); // width
+        dib32.extend_from_slice(&2i32.to_le_bytes()); // height (bottom-up)
+        dib32.extend_from_slice(&1u16.to_le_bytes()); // planes
+        dib32.extend_from_slice(&32u16.to_le_bytes()); // bpp
+        dib32.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib32.extend_from_slice(&0u32.to_le_bytes()); // biSizeImage
+        dib32.extend_from_slice(&[0u8; 16]);
+        // Bottom row (y=1): blue, green; Top row (y=0): red, white (all alpha=0)
+        dib32.extend_from_slice(&[255, 0, 0, 0, 0, 255, 0, 0]);
+        dib32.extend_from_slice(&[0, 0, 255, 0, 255, 255, 255, 0]);
+
+        let png32 = dib_to_png(&dib32).expect("dib32 -> png");
+        let (w, h, rgba) = decode_png_rgba(&png32);
+        assert_eq!((w, h), (2, 2));
+        assert_eq!(
+            rgba,
+            vec![255, 0, 0, 255, 255, 255, 255, 255, 0, 0, 255, 255, 0, 255, 0, 255]
+        );
+
+        // Full BMP wrapper for the same 32-bpp image.
+        let mut bmp = Vec::with_capacity(14 + dib32.len());
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&((14 + dib32.len()) as u32).to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&dib32);
+        let png_from_bmp = bmp_to_png(&bmp).expect("bmp -> png");
+        assert_eq!(decode_png_rgba(&png_from_bmp), (2, 2, rgba));
+
+        // 2x1 24-bpp top-down DIB (row padded from 6 bytes to 8 bytes).
+        let mut dib24 = Vec::new();
+        dib24.extend_from_slice(&40u32.to_le_bytes());
+        dib24.extend_from_slice(&2i32.to_le_bytes());
+        dib24.extend_from_slice(&(-1i32).to_le_bytes()); // top-down
+        dib24.extend_from_slice(&1u16.to_le_bytes());
+        dib24.extend_from_slice(&24u16.to_le_bytes());
+        dib24.extend_from_slice(&0u32.to_le_bytes());
+        dib24.extend_from_slice(&0u32.to_le_bytes());
+        dib24.extend_from_slice(&[0u8; 16]);
+        // BGR=(10, 20, 30), BGR=(40, 50, 60), padding=[0, 0]
+        dib24.extend_from_slice(&[10, 20, 30, 40, 50, 60, 0, 0]);
+        let png24 = dib_to_png(&dib24).expect("dib24 -> png");
+        assert_eq!(
+            decode_png_rgba(&png24),
+            (2, 1, vec![30, 20, 10, 255, 60, 50, 40, 255])
+        );
+
+        // Reject truncated / oversized headers.
+        assert!(dib_to_png(&[0u8; 12]).is_err());
+        assert!(bmp_to_png(b"not a bmp").is_err());
+        let mut huge = dib32.clone();
+        huge[4..8].copy_from_slice(&20_000i32.to_le_bytes());
+        assert!(dib_to_png(&huge).is_err());
+    }
 }

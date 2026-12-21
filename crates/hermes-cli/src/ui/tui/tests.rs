@@ -1823,3 +1823,183 @@ fn synced_frame_writer_flushes_mid_text_delete_diff_in_one_atomic_write() {
     assert!(frame_bytes.starts_with(b"\x1b[?2026h"));
     assert!(frame_bytes.ends_with(b"\x1b[?2026l"));
 }
+
+fn sample_test_png() -> Vec<u8> {
+    let mut dib = Vec::new();
+    dib.extend_from_slice(&40u32.to_le_bytes());
+    dib.extend_from_slice(&1i32.to_le_bytes());
+    dib.extend_from_slice(&1i32.to_le_bytes());
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&24u16.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&[0u8; 16]);
+    dib.extend_from_slice(&[0, 0, 255, 0]);
+    hermes_runtime::mcp_media::dib_to_png(&dib).expect("valid png")
+}
+
+struct PasteTestDir(PathBuf);
+impl PasteTestDir {
+    fn new(tag: &str) -> Self {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "hsr-tui-paste-{tag}-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for PasteTestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test]
+async fn ctrl_v_image_attaches_and_submits_without_polluting_history() {
+    let profile = PasteTestDir::new("ctrlv-prof");
+    let root = PasteTestDir::new("ctrlv-root");
+    let mut state = sample_state();
+    let mut app = TuiApp::new();
+    app.home = Some(profile.path().to_path_buf());
+    app.root = root.path().to_path_buf();
+    let mut handle = None;
+    let mut rx = None;
+
+    let png = sample_test_png();
+    {
+        let _clip = clipboard::override_content_for_test(ClipboardContent::Image(
+            clipboard::ClipboardImage {
+                extension: "png",
+                mime_type: "image/png",
+                bytes: png.clone(),
+            },
+        ));
+        // Paste image with Ctrl+V.
+        handle_key_event(
+            &mut app,
+            &mut state,
+            Some(profile.path()),
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            &mut handle,
+            &mut rx,
+        )
+        .await;
+        assert_eq!(app.pending_images.len(), 1);
+        assert!(app.input.is_empty());
+
+        // Composer border title shows the attached clip indicator.
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| render_frame(f, &app, &state)).unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(
+            rendered.contains("📎"),
+            "expected attachment badge in composer title:\n{rendered}"
+        );
+
+        // Backspace on empty composer pops the last pasted image.
+        handle_key_event(
+            &mut app,
+            &mut state,
+            Some(profile.path()),
+            KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE),
+            &mut handle,
+            &mut rx,
+        )
+        .await;
+        assert!(app.pending_images.is_empty());
+
+        // Re-paste image, add prompt text, and press Enter to submit.
+        handle_key_event(
+            &mut app,
+            &mut state,
+            Some(profile.path()),
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            &mut handle,
+            &mut rx,
+        )
+        .await;
+        assert_eq!(app.pending_images.len(), 1);
+    }
+
+    app.insert_pasted("What is in this screenshot?");
+    let action = handle_key_event(
+        &mut app,
+        &mut state,
+        Some(profile.path()),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        &mut handle,
+        &mut rx,
+    )
+    .await;
+    assert!(app.pending_images.is_empty());
+    let Some(TuiAction::Turn(prompt)) = action else {
+        panic!("expected TuiAction::Turn, got {action:?}");
+    };
+    let scratch_prefix = profile
+        .path()
+        .join("cache")
+        .join("scratch")
+        .display()
+        .to_string();
+    assert!(prompt.contains("What is in this screenshot?"), "{prompt}");
+    assert!(
+        prompt.contains(&scratch_prefix),
+        "expected scratch path in prompt: {prompt}"
+    );
+    let last_history = state.prompt_history.last().expect("history recorded");
+    assert!(last_history.contains("What is in this screenshot?"));
+    assert!(!last_history.contains("data:image/"));
+    assert!(!last_history.contains("base64"));
+}
+
+#[tokio::test]
+async fn bracketed_paste_data_image_uri_attaches_instead_of_dumping_base64() {
+    let profile = PasteTestDir::new("bpaste-prof");
+    let root = PasteTestDir::new("bpaste-root");
+    let mut state = sample_state();
+    let mut app = TuiApp::new();
+    app.home = Some(profile.path().to_path_buf());
+    app.root = root.path().to_path_buf();
+
+    let png = sample_test_png();
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for chunk in png.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        b64.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        b64.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        b64.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+        b64.push(if chunk.len() > 2 {
+            TABLE[(n & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+
+    let pasted = format!("Explain this:\ndata:image/png;base64,{b64}");
+    app.handle_pasted_text(&pasted, &mut state, Some(profile.path()));
+    assert_eq!(app.input, "Explain this:");
+    assert!(!app.input.contains("base64"));
+    assert_eq!(app.pending_images.len(), 1);
+    assert!(app.pending_images[0]
+        .path
+        .starts_with(profile.path().join("cache").join("scratch")));
+
+    // `/detach` clears the pending pasted image.
+    handle_slash_command(&mut app, &mut state, Some(profile.path()), "detach").await;
+    assert!(app.pending_images.is_empty());
+}
