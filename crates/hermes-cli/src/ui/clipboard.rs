@@ -20,6 +20,8 @@ use std::cell::RefCell;
 const CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(1500);
 #[cfg(unix)]
 const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+#[cfg(any(unix, windows))]
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 #[cfg(unix)]
 const MAX_OSC52_BYTES: usize = 100 * 1024;
 
@@ -30,9 +32,25 @@ pub enum ClipboardRead {
     Unavailable(String),
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ClipboardImage {
+    pub extension: &'static str,
+    pub mime_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ClipboardContent {
+    Text(String),
+    Image(ClipboardImage),
+    Empty,
+    Unavailable(String),
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_OVERRIDE: RefCell<Option<ClipboardRead>> = const { RefCell::new(None) };
+    static TEST_CONTENT_OVERRIDE: RefCell<Option<ClipboardContent>> = const { RefCell::new(None) };
     static TEST_WRITE_LOG: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
@@ -52,6 +70,24 @@ impl Drop for TestClipboardGuard {
 pub(crate) fn override_for_test(value: ClipboardRead) -> TestClipboardGuard {
     let prev = TEST_OVERRIDE.with(|slot| slot.borrow_mut().replace(value));
     TestClipboardGuard { prev }
+}
+
+#[cfg(test)]
+pub(crate) struct TestClipboardContentGuard {
+    prev: Option<ClipboardContent>,
+}
+
+#[cfg(test)]
+impl Drop for TestClipboardContentGuard {
+    fn drop(&mut self) {
+        TEST_CONTENT_OVERRIDE.with(|slot| *slot.borrow_mut() = self.prev.take());
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn override_content_for_test(value: ClipboardContent) -> TestClipboardContentGuard {
+    let prev = TEST_CONTENT_OVERRIDE.with(|slot| slot.borrow_mut().replace(value));
+    TestClipboardContentGuard { prev }
 }
 
 #[cfg(test)]
@@ -87,6 +123,25 @@ pub fn read_text() -> ClipboardRead {
     }
 
     read_text_platform()
+}
+
+/// Read plain UTF-8 text or an image from the operating system clipboard.
+pub fn read_content() -> ClipboardContent {
+    #[cfg(test)]
+    {
+        if let Some(mocked) = TEST_CONTENT_OVERRIDE.with(|slot| slot.borrow().clone()) {
+            return mocked;
+        }
+        if let Some(mocked) = TEST_OVERRIDE.with(|slot| slot.borrow().clone()) {
+            return match mocked {
+                ClipboardRead::Text(t) => ClipboardContent::Text(t),
+                ClipboardRead::Empty => ClipboardContent::Empty,
+                ClipboardRead::Unavailable(msg) => ClipboardContent::Unavailable(msg),
+            };
+        }
+    }
+
+    read_content_platform()
 }
 
 /// Write plain UTF-8 text to the operating system clipboard (with OSC 52 fallback on remote TTYs).
@@ -198,6 +253,142 @@ fn read_text_platform() -> ClipboardRead {
     }
 }
 
+#[cfg(windows)]
+fn read_content_platform() -> ClipboardContent {
+    use core::ffi::c_void;
+    use std::ptr::null_mut;
+    use std::time::Duration;
+
+    const CF_DIB: u32 = 8;
+    const CF_UNICODETEXT: u32 = 13;
+    const CF_DIBV5: u32 = 17;
+    const MAX_UTF16_UNITS: usize = 4 * 1024 * 1024;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
+        fn CloseClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
+        fn IsClipboardFormatAvailable(format: u32) -> i32;
+        fn RegisterClipboardFormatW(name: *const u16) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(hmem: *mut c_void) -> i32;
+        fn GlobalSize(hmem: *mut c_void) -> usize;
+    }
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                CloseClipboard();
+            }
+        }
+    }
+
+    struct GlobalLockGuard(*mut c_void);
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                GlobalUnlock(self.0);
+            }
+        }
+    }
+
+    let read_format_bytes = |format: u32| -> Option<Vec<u8>> {
+        if format == 0 || unsafe { IsClipboardFormatAvailable(format) } == 0 {
+            return None;
+        }
+        let handle = unsafe { GetClipboardData(format) };
+        if handle.is_null() {
+            return None;
+        }
+        let size = unsafe { GlobalSize(handle) };
+        if size == 0 || size > MAX_CLIPBOARD_IMAGE_BYTES {
+            return None;
+        }
+        let ptr = unsafe { GlobalLock(handle) } as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let _lock = GlobalLockGuard(handle);
+        Some(unsafe { std::slice::from_raw_parts(ptr, size) }.to_vec())
+    };
+
+    let mut opened = false;
+    for _ in 0..5 {
+        if unsafe { OpenClipboard(null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if !opened {
+        return ClipboardContent::Unavailable("Clipboard is busy".into());
+    }
+    let _guard = ClipboardGuard;
+
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } != 0 {
+        let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+        if !handle.is_null() {
+            let ptr = unsafe { GlobalLock(handle) } as *const u16;
+            if !ptr.is_null() {
+                let _lock_guard = GlobalLockGuard(handle);
+                let mut len = 0usize;
+                while len < MAX_UTF16_UNITS {
+                    if unsafe { *ptr.add(len) } == 0 {
+                        break;
+                    }
+                    len += 1;
+                }
+                if len > 0 {
+                    let slice = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    let text = String::from_utf16_lossy(slice);
+                    if !text.is_empty() {
+                        return ClipboardContent::Text(text);
+                    }
+                }
+            }
+        }
+    }
+
+    // Check native encoded image formats first (PNG, JPEG, GIF, WebP).
+    for name in ["PNG", "image/png", "JFIF", "GIF", "image/webp"] {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let fmt = unsafe { RegisterClipboardFormatW(wide.as_ptr()) };
+        if let Some(bytes) = read_format_bytes(fmt) {
+            if let Some((extension, mime_type)) =
+                hermes_runtime::mcp_media::detect_image_format(&bytes)
+            {
+                return ClipboardContent::Image(ClipboardImage {
+                    extension,
+                    mime_type,
+                    bytes,
+                });
+            }
+        }
+    }
+
+    // Fall back to CF_DIBV5 / CF_DIB (Snipping Tool, Win+Shift+S, PrtScn, Paint).
+    if let Some(dib) = read_format_bytes(CF_DIBV5).or_else(|| read_format_bytes(CF_DIB)) {
+        match hermes_runtime::mcp_media::dib_to_png(&dib) {
+            Ok(bytes) => {
+                return ClipboardContent::Image(ClipboardImage {
+                    extension: "png",
+                    mime_type: "image/png",
+                    bytes,
+                });
+            }
+            Err(err) => return ClipboardContent::Unavailable(err),
+        }
+    }
+
+    ClipboardContent::Empty
+}
+
 #[cfg(target_os = "macos")]
 fn read_text_platform() -> ClipboardRead {
     let mut cmd = Command::new("pbpaste");
@@ -211,6 +402,91 @@ fn read_text_platform() -> ClipboardRead {
             ClipboardRead::Unavailable("Clipboard unavailable (`pbpaste` not found)".into())
         }
     }
+}
+
+#[cfg(target_os = "macos")]
+fn read_content_platform() -> ClipboardContent {
+    match read_text_platform() {
+        ClipboardRead::Text(text) => return ClipboardContent::Text(text),
+        ClipboardRead::Unavailable(msg) => {
+            // Still try image tools if pbpaste was missing.
+            if let Some(img) = read_macos_image() {
+                return ClipboardContent::Image(img);
+            }
+            return ClipboardContent::Unavailable(msg);
+        }
+        ClipboardRead::Empty => {}
+    }
+
+    match read_macos_image() {
+        Some(img) => ClipboardContent::Image(img),
+        None => ClipboardContent::Empty,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_image() -> Option<ClipboardImage> {
+    // 1. Prefer `pngpaste -` if installed.
+    let mut cmd = Command::new("pngpaste");
+    cmd.arg("-");
+    if let CmdBytesResult::Output(bytes) =
+        run_clipboard_bytes_command(&mut cmd, MAX_CLIPBOARD_IMAGE_BYTES)
+    {
+        if let Some((extension, mime_type)) = hermes_runtime::mcp_media::detect_image_format(&bytes)
+        {
+            return Some(ClipboardImage {
+                extension,
+                mime_type,
+                bytes,
+            });
+        }
+    }
+
+    // 2. Fallback to built-in `osascript` writing into a private temporary file.
+    let pid = std::process::id();
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = std::env::temp_dir().join(format!("hsr-clip-{pid}-{ts}.img"));
+    let path_str = tmp_path.to_str()?;
+
+    for class in ["«class PNGf»", "JPEG picture", "GIF picture"] {
+        let script = format!(
+            "set fp to open for access POSIX file \"{path_str}\" with write permission\n\
+             try\n\
+               set eof of fp to 0\n\
+               write (the clipboard as {class}) to fp\n\
+               close access fp\n\
+             on error\n\
+               close access fp\n\
+               error \"no image\"\n\
+             end try"
+        );
+        let mut osa = Command::new("osascript");
+        osa.arg("-e").arg(script);
+        let ok = matches!(run_clipboard_command(&mut osa), CmdResult::Output(_));
+        let bytes = if ok {
+            std::fs::read(&tmp_path).ok()
+        } else {
+            None
+        };
+        let _ = std::fs::remove_file(&tmp_path);
+        if let Some(bytes) = bytes {
+            if bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
+                if let Some((extension, mime_type)) =
+                    hermes_runtime::mcp_media::detect_image_format(&bytes)
+                {
+                    return Some(ClipboardImage {
+                        extension,
+                        mime_type,
+                        bytes,
+                    });
+                }
+            }
+        }
+    }
+    None
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
@@ -281,9 +557,219 @@ fn read_text_platform() -> ClipboardRead {
     }
 }
 
+#[cfg(all(unix, not(target_os = "macos")))]
+fn read_content_platform() -> ClipboardContent {
+    const TEXT_MIMES: &[&str] = &[
+        "text/plain;charset=utf-8",
+        "UTF8_STRING",
+        "text/plain",
+        "STRING",
+        "TEXT",
+    ];
+    const IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+    fn pick_mime<'a>(targets: &str, preferred: &'a [&'a str]) -> Option<&'a str> {
+        preferred.iter().copied().find(|want| {
+            targets
+                .lines()
+                .any(|line| line.trim().eq_ignore_ascii_case(want))
+        })
+    }
+
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let is_wsl =
+        std::env::var_os("WSL_DISTRO_NAME").is_some() || std::env::var_os("WSL_INTEROP").is_some();
+
+    let mut saw_tool = false;
+
+    // 1. Wayland: always inspect `--list-types` first so image clipboards are never decoded as
+    //    garbled UTF-8 text.
+    if has_wayland {
+        let mut list_cmd = Command::new("wl-paste");
+        list_cmd.arg("--list-types");
+        match run_clipboard_command(&mut list_cmd) {
+            CmdResult::Output(targets) => {
+                saw_tool = true;
+                if let Some(mime) = pick_mime(&targets, TEXT_MIMES) {
+                    let mut cmd = Command::new("wl-paste");
+                    cmd.args(["--no-newline", "--type", mime]);
+                    if let CmdResult::Output(text) = run_clipboard_command(&mut cmd) {
+                        if !text.is_empty() {
+                            return ClipboardContent::Text(text);
+                        }
+                    }
+                } else if let Some(mime) = pick_mime(&targets, IMAGE_MIMES) {
+                    let mut cmd = Command::new("wl-paste");
+                    cmd.args(["--no-newline", "--type", mime]);
+                    if let CmdBytesResult::Output(bytes) =
+                        run_clipboard_bytes_command(&mut cmd, MAX_CLIPBOARD_IMAGE_BYTES)
+                    {
+                        if let Some((extension, mime_type)) =
+                            hermes_runtime::mcp_media::detect_image_format(&bytes)
+                        {
+                            return ClipboardContent::Image(ClipboardImage {
+                                extension,
+                                mime_type,
+                                bytes,
+                            });
+                        }
+                    }
+                }
+            }
+            CmdResult::Failed => {
+                saw_tool = true;
+            }
+            CmdResult::NotFound => {}
+        }
+    }
+
+    // 2. X11 (also works over `ssh -X` / `-Y`): inspect `TARGETS` first.
+    if has_x11 {
+        let mut targets_cmd = Command::new("xclip");
+        targets_cmd.args(["-o", "-selection", "clipboard", "-t", "TARGETS"]);
+        match run_clipboard_command(&mut targets_cmd) {
+            CmdResult::Output(targets) => {
+                saw_tool = true;
+                if pick_mime(&targets, TEXT_MIMES).is_some() {
+                    let mut cmd = Command::new("xclip");
+                    cmd.args(["-o", "-selection", "clipboard"]);
+                    if let CmdResult::Output(text) = run_clipboard_command(&mut cmd) {
+                        if !text.is_empty() {
+                            return ClipboardContent::Text(text);
+                        }
+                    }
+                } else if let Some(mime) = pick_mime(&targets, IMAGE_MIMES) {
+                    let mut cmd = Command::new("xclip");
+                    cmd.args(["-o", "-selection", "clipboard", "-t", mime]);
+                    if let CmdBytesResult::Output(bytes) =
+                        run_clipboard_bytes_command(&mut cmd, MAX_CLIPBOARD_IMAGE_BYTES)
+                    {
+                        if let Some((extension, mime_type)) =
+                            hermes_runtime::mcp_media::detect_image_format(&bytes)
+                        {
+                            return ClipboardContent::Image(ClipboardImage {
+                                extension,
+                                mime_type,
+                                bytes,
+                            });
+                        }
+                    }
+                }
+            }
+            CmdResult::Failed => {
+                saw_tool = true;
+            }
+            CmdResult::NotFound => {
+                let mut xsel = Command::new("xsel");
+                xsel.args(["--clipboard", "--output"]);
+                match run_clipboard_command(&mut xsel) {
+                    CmdResult::Output(text) => {
+                        saw_tool = true;
+                        if !text.is_empty() {
+                            return ClipboardContent::Text(text);
+                        }
+                    }
+                    CmdResult::Failed => {
+                        saw_tool = true;
+                    }
+                    CmdResult::NotFound => {}
+                }
+            }
+        }
+    }
+
+    // 3. WSL fallback via Windows PowerShell (text first, then image as base64 PNG).
+    if is_wsl {
+        let mut text_cmd = Command::new("powershell.exe");
+        text_cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Get-Clipboard -Raw",
+        ]);
+        match run_clipboard_command(&mut text_cmd) {
+            CmdResult::Output(mut text) => {
+                saw_tool = true;
+                if let Some(stripped) = text.strip_suffix("\r\n") {
+                    text = stripped.to_owned();
+                } else if let Some(stripped) = text.strip_suffix('\n') {
+                    text = stripped.to_owned();
+                }
+                if !text.is_empty() {
+                    return ClipboardContent::Text(text);
+                }
+            }
+            CmdResult::Failed => {
+                saw_tool = true;
+            }
+            CmdResult::NotFound => {}
+        }
+
+        let mut img_cmd = Command::new("powershell.exe");
+        img_cmd.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img = [System.Windows.Forms.Clipboard]::GetImage(); if ($null -ne $img) { $ms = New-Object System.IO.MemoryStream; $img.Save($ms, [System.Drawing.Imaging.ImageFormat]::Png); [Convert]::ToBase64String($ms.ToArray()) }",
+        ]);
+        if let CmdBytesResult::Output(raw_b64) =
+            run_clipboard_bytes_command(&mut img_cmd, MAX_CLIPBOARD_IMAGE_BYTES * 4 / 3 + 1024)
+        {
+            saw_tool = true;
+            let trimmed = String::from_utf8_lossy(&raw_b64);
+            let trimmed = trimmed.trim();
+            if !trimmed.is_empty() {
+                if let Ok(bytes) = hermes_runtime::mcp_media::decode_base64_lenient_bytes(trimmed) {
+                    if bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
+                        if let Some((extension, mime_type)) =
+                            hermes_runtime::mcp_media::detect_image_format(&bytes)
+                        {
+                            return ClipboardContent::Image(ClipboardImage {
+                                extension,
+                                mime_type,
+                                bytes,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Termux fallback (text).
+    let mut termux = Command::new("termux-clipboard-get");
+    match run_clipboard_command(&mut termux) {
+        CmdResult::Output(text) => {
+            saw_tool = true;
+            if !text.is_empty() {
+                return ClipboardContent::Text(text);
+            }
+        }
+        CmdResult::Failed => {
+            saw_tool = true;
+        }
+        CmdResult::NotFound => {}
+    }
+
+    if saw_tool {
+        ClipboardContent::Empty
+    } else {
+        ClipboardContent::Unavailable(
+            "Clipboard unavailable (install wl-paste or xclip, or paste data:image/...;base64,...)"
+                .into(),
+        )
+    }
+}
+
 #[cfg(not(any(unix, windows)))]
 fn read_text_platform() -> ClipboardRead {
     ClipboardRead::Unavailable("Clipboard paste is not supported on this platform".into())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_content_platform() -> ClipboardContent {
+    ClipboardContent::Unavailable("Clipboard paste is not supported on this platform".into())
 }
 
 #[cfg(unix)]
@@ -291,6 +777,66 @@ enum CmdResult {
     Output(String),
     Failed,
     NotFound,
+}
+
+#[cfg(unix)]
+enum CmdBytesResult {
+    Output(Vec<u8>),
+    TooLarge,
+    Failed,
+    NotFound,
+}
+
+#[cfg(unix)]
+fn run_clipboard_bytes_command(cmd: &mut Command, max_bytes: usize) -> CmdBytesResult {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return CmdBytesResult::NotFound,
+        Err(_) => return CmdBytesResult::Failed,
+    };
+
+    let stdout = child.stdout.take();
+    let cap = max_bytes.saturating_add(1) as u64;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(out) = stdout {
+            let _ = out.take(cap).read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + CLIPBOARD_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let bytes = reader.join().unwrap_or_default();
+    if bytes.len() > max_bytes {
+        return CmdBytesResult::TooLarge;
+    }
+    match status {
+        Some(st) if st.success() => CmdBytesResult::Output(bytes),
+        _ => CmdBytesResult::Failed,
+    }
 }
 
 #[cfg(unix)]

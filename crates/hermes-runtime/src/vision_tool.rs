@@ -115,6 +115,7 @@ fn load_local_image(
         canonical.starts_with(p.join("cache").join("images"))
             || canonical.starts_with(p.join("cache").join("documents"))
             || canonical.starts_with(p.join("cache").join("spillover"))
+            || canonical.starts_with(p.join("cache").join("scratch"))
     });
     if !allowed_in_root && !allowed_in_cache {
         return Err(format!(
@@ -609,5 +610,27 @@ mod tests {
         assert_eq!((cw, ch), (16, 16));
         assert_eq!(&cropped_rgb[0..3], &[220, 10, 10]);
         assert_eq!(out["_hermes_multimodal_images"][0]["detail"], json!("high"));
+    }
+
+    #[test]
+    fn load_local_image_accepts_profile_scratch_cache() {
+        let work = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+        let scratch = profile.path().join("cache").join("scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let pixels = vec![10u8, 200, 30];
+        let png =
+            crate::pdf_extract::encode_png_compressed(1, 1, 8, 2, &pixels, 3, 100_000).unwrap();
+        let img_path = scratch.join("paste_test.png");
+        std::fs::write(&img_path, &png).unwrap();
+
+        let loaded = load_local_image(
+            img_path.to_str().unwrap(),
+            work.path(),
+            Some(profile.path()),
+        )
+        .expect("scratch image should be readable by vision_analyze");
+        assert_eq!(loaded.mime_type, "image/png");
+        assert_eq!(loaded.size_bytes, png.len());
     }
 }

@@ -28,7 +28,9 @@ use tokio::task::spawn_blocking;
 
 use crate::approval;
 use crate::chat::{self, Event, ManualCompress};
+use crate::ui::clipboard::{self, ClipboardContent};
 use crate::ui::markdown::StreamMarkdown;
+use crate::ui::pasted_media;
 use crate::ui::{
     active_at_token, format_context_length, format_duration_ms, format_shell_escape,
     format_skills_list, format_tokens_compact, load_resumed_session, match_slash_commands,
@@ -248,7 +250,46 @@ enum Input {
     End,
 }
 
-struct ClipboardPasteHandler;
+#[derive(Clone, Default)]
+struct PendingPasteState {
+    images: Arc<Mutex<Vec<pasted_media::PastedImage>>>,
+    home: Option<PathBuf>,
+    cwd: PathBuf,
+}
+
+impl PendingPasteState {
+    fn drain(&self) -> Vec<pasted_media::PastedImage> {
+        self.images
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default()
+    }
+
+    fn clear(&self) -> usize {
+        self.images
+            .lock()
+            .map(|mut guard| {
+                let n = guard.len();
+                guard.clear();
+                n
+            })
+            .unwrap_or(0)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.images.lock().map(|g| g.is_empty()).unwrap_or(true)
+    }
+
+    fn push_all(&self, items: Vec<pasted_media::PastedImage>) {
+        if let Ok(mut guard) = self.images.lock() {
+            guard.extend(items);
+        }
+    }
+}
+
+struct ClipboardPasteHandler {
+    pending: PendingPasteState,
+}
 
 impl ConditionalEventHandler for ClipboardPasteHandler {
     fn handle(
@@ -258,27 +299,77 @@ impl ConditionalEventHandler for ClipboardPasteHandler {
         _positive: bool,
         _ctx: &EventContext<'_>,
     ) -> Option<Cmd> {
-        match crate::ui::clipboard::read_text() {
-            crate::ui::clipboard::ClipboardRead::Text(text) => {
-                let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-                Some(Cmd::Insert(1, normalized))
+        match clipboard::read_content() {
+            ClipboardContent::Text(text) => {
+                let extracted = pasted_media::extract_and_persist_data_images(
+                    &text,
+                    self.pending.home.as_deref(),
+                    &self.pending.cwd,
+                );
+                for warning in &extracted.warnings {
+                    eprintln!("\r\nWarning: {warning}");
+                }
+                if !extracted.images.is_empty() {
+                    let count = extracted.images.len();
+                    let label = if count == 1 {
+                        format!(
+                            "{} ({})",
+                            extracted.images[0].display_name,
+                            pasted_media::format_human_size(extracted.images[0].size_bytes)
+                        )
+                    } else {
+                        format!("{count} images")
+                    };
+                    self.pending.push_all(extracted.images);
+                    eprintln!("\r\n📎 Attached {label} (/detach to clear)");
+                }
+                if extracted.remaining_text.is_empty() {
+                    Some(Cmd::Repaint)
+                } else {
+                    let normalized = extracted
+                        .remaining_text
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n");
+                    Some(Cmd::Insert(1, normalized))
+                }
             }
-            _ => Some(Cmd::Noop),
+            ClipboardContent::Image(img) => {
+                match pasted_media::persist_image_bytes(
+                    &img,
+                    self.pending.home.as_deref(),
+                    &self.pending.cwd,
+                ) {
+                    Ok(saved) => {
+                        eprintln!(
+                            "\r\n📎 Attached {} ({}) (/detach to clear)",
+                            saved.display_name,
+                            pasted_media::format_human_size(saved.size_bytes)
+                        );
+                        self.pending.push_all(vec![saved]);
+                        Some(Cmd::Repaint)
+                    }
+                    Err(err) => {
+                        eprintln!("\r\nWarning: {err}");
+                        Some(Cmd::Repaint)
+                    }
+                }
+            }
+            ClipboardContent::Empty | ClipboardContent::Unavailable(_) => Some(Cmd::Noop),
         }
     }
 }
 
-fn bind_clipboard_paste(editor: &mut Lines) {
+fn bind_clipboard_paste(editor: &mut Lines, pending: PendingPasteState) {
     editor.bind_sequence(
         ReadlineKeyEvent::ctrl('v'),
-        EventHandler::Conditional(Box::new(ClipboardPasteHandler)),
+        EventHandler::Conditional(Box::new(ClipboardPasteHandler { pending })),
     );
 }
 
-fn placeholder(styled: bool) -> Lines {
+fn placeholder(styled: bool, pending: PendingPasteState) -> Lines {
     let mut ed = Editor::with_config(Config::default()).expect("a line editor can be created");
     ed.set_helper(Some(SlashHelper::new(styled)));
-    bind_clipboard_paste(&mut ed);
+    bind_clipboard_paste(&mut ed, pending);
     ed
 }
 
@@ -292,11 +383,15 @@ async fn read(editor: Lines, prompt: &'static str) -> (Lines, Result<String, Rea
     .expect("the line reader does not panic")
 }
 
-async fn next_input(editor: &mut Lines, styled: bool) -> Input {
+async fn next_input(editor: &mut Lines, styled: bool, pending: &PendingPasteState) -> Input {
     let mut text = String::new();
     let mut prompt = PROMPT;
     loop {
-        let (returned, line) = read(std::mem::replace(editor, placeholder(styled)), prompt).await;
+        let (returned, line) = read(
+            std::mem::replace(editor, placeholder(styled, pending.clone())),
+            prompt,
+        )
+        .await;
         *editor = returned;
         match line {
             Ok(line) => match line.strip_suffix('\\') {
@@ -439,8 +534,13 @@ pub async fn run(
     )
     .map_err(|error| error.to_string())?;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let pending_paste = PendingPasteState {
+        images: Arc::new(Mutex::new(Vec::new())),
+        home: home.map(Path::to_path_buf),
+        cwd: cwd.clone(),
+    };
     editor.set_helper(Some(SlashHelper::new(styled).with_context(home, &cwd)));
-    bind_clipboard_paste(&mut editor);
+    bind_clipboard_paste(&mut editor, pending_paste.clone());
 
     for entry in &state.prompt_history {
         let _ = editor.add_history_entry(entry.as_str());
@@ -475,7 +575,7 @@ pub async fn run(
     loop {
         let line = match rerun.take() {
             Some(line) => line,
-            None => match next_input(&mut editor, styled).await {
+            None => match next_input(&mut editor, styled, &pending_paste).await {
                 Input::Line(line) => line.trim().to_owned(),
                 Input::Interrupted => {
                     pending_sessions.clear();
@@ -485,7 +585,7 @@ pub async fn run(
             },
         };
         let line = line.as_str();
-        if line.is_empty() {
+        if line.is_empty() && pending_paste.is_empty() {
             pending_sessions.clear();
             continue;
         }
@@ -511,16 +611,17 @@ pub async fn run(
                 }
             }
         }
-        if !matches!(line, "/exit" | "/quit") {
-            let _ = editor.add_history_entry(line);
-            record_prompt_history_for_project(
-                home,
-                Some(&state.cwd),
-                &mut state.prompt_history,
-                line,
-            );
-        }
-        if let Some(shell_cmd) = line.strip_prefix('!').filter(|_| !line.contains('\n')) {
+        if line.starts_with('!') && !line.contains('\n') {
+            if !matches!(line, "/exit" | "/quit") {
+                let _ = editor.add_history_entry(line);
+                record_prompt_history_for_project(
+                    home,
+                    Some(&state.cwd),
+                    &mut state.prompt_history,
+                    line,
+                );
+            }
+            let shell_cmd = &line[1..];
             let (is_err, output) = format_shell_escape(&cwd, shell_cmd);
             if is_err {
                 eprintln!("{output}");
@@ -531,6 +632,15 @@ pub async fn run(
         }
         let mut effective_turn_line: Option<String> = None;
         if let Some(command) = line.strip_prefix('/').filter(|_| !line.contains('\n')) {
+            if !matches!(line, "/exit" | "/quit") {
+                let _ = editor.add_history_entry(line);
+                record_prompt_history_for_project(
+                    home,
+                    Some(&state.cwd),
+                    &mut state.prompt_history,
+                    line,
+                );
+            }
             let (name, argument) = command
                 .split_once(char::is_whitespace)
                 .map_or((command, ""), |(name, rest)| (name, rest.trim()));
@@ -542,9 +652,65 @@ pub async fn run(
                 }
                 "clear" => {
                     state.feed_entries.clear();
+                    pending_paste.clear();
                     if styled {
                         print!("\x1b[2J\x1b[H");
                         let _ = io::stdout().flush();
+                    }
+                }
+                "paste" => {
+                    if argument.is_empty() {
+                        match clipboard::read_content() {
+                            ClipboardContent::Text(text) => {
+                                let extracted = pasted_media::extract_and_persist_data_images(
+                                    &text, home, &cwd,
+                                );
+                                for warning in extracted.warnings {
+                                    eprintln!("Warning: {warning}");
+                                }
+                                if !extracted.images.is_empty() {
+                                    let count = extracted.images.len();
+                                    pending_paste.push_all(extracted.images);
+                                    println!("Attached {count} pasted image(s) (/detach to clear).");
+                                } else if !extracted.remaining_text.is_empty() {
+                                    println!("{}", extracted.remaining_text);
+                                }
+                            }
+                            ClipboardContent::Image(img) => {
+                                match pasted_media::persist_image_bytes(&img, home, &cwd) {
+                                    Ok(saved) => {
+                                        println!(
+                                            "Attached {} ({}) (/detach to clear).",
+                                            saved.display_name,
+                                            pasted_media::format_human_size(saved.size_bytes)
+                                        );
+                                        pending_paste.push_all(vec![saved]);
+                                    }
+                                    Err(err) => eprintln!("Paste failed: {err}"),
+                                }
+                            }
+                            ClipboardContent::Empty => println!("Clipboard is empty."),
+                            ClipboardContent::Unavailable(msg) => eprintln!("{msg}"),
+                        }
+                    } else {
+                        let extracted =
+                            pasted_media::extract_and_persist_data_images(argument, home, &cwd);
+                        for warning in extracted.warnings {
+                            eprintln!("Warning: {warning}");
+                        }
+                        if !extracted.images.is_empty() {
+                            let count = extracted.images.len();
+                            pending_paste.push_all(extracted.images);
+                            println!("Attached {count} pasted image(s) (/detach to clear).");
+                        }
+                    }
+                }
+                "detach" => {
+                    let count = pending_paste.clear();
+                    if count == 0 {
+                        println!("No attached images.");
+                    } else {
+                        println!("Detached {count} pasted image(s).");
                     }
                 }
                 "undo" => {
@@ -621,6 +787,7 @@ pub async fn run(
                     announce(&state.session, styled);
                     state.session = None;
                     state.unsaved = None;
+                    pending_paste.clear();
                     state.reset_metrics();
                     state.feed_entries.clear();
                     state.guard.lock().unwrap().reset();
@@ -815,13 +982,38 @@ pub async fn run(
             }
         }
 
-        let turn_query = effective_turn_line.as_deref().unwrap_or(line);
-        state.feed_entries.push(FeedEntry::User(line.to_owned()));
+        let (display_line, turn_query) = if let Some(skill_prompt) = effective_turn_line {
+            (line.to_owned(), skill_prompt)
+        } else {
+            let extracted = pasted_media::extract_and_persist_data_images(line, home, &cwd);
+            for warning in extracted.warnings {
+                eprintln!("Warning: {warning}");
+            }
+            let mut images = pending_paste.drain();
+            images.extend(extracted.images);
+            let clean = extracted.remaining_text;
+            let summary = pasted_media::format_history_summary(&clean, &images);
+            if !summary.is_empty() {
+                let _ = editor.add_history_entry(summary.as_str());
+                record_prompt_history_for_project(
+                    home,
+                    Some(&state.cwd),
+                    &mut state.prompt_history,
+                    &summary,
+                );
+            }
+            let prompt = pasted_media::format_prompt_with_pasted_images(&clean, &images);
+            if !images.is_empty() {
+                eprintln!("Attached {} pasted image(s) to message.", images.len());
+            }
+            (summary, prompt)
+        };
+        state.feed_entries.push(FeedEntry::User(display_line));
         let turn =
             state
                 .request
                 .clone()
-                .for_turn(turn_query, &state.scope, state.session.as_deref());
+                .for_turn(&turn_query, &state.scope, state.session.as_deref());
 
         let mut saved = None;
         let mut usage = None;

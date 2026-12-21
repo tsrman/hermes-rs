@@ -4,6 +4,7 @@
 pub mod clipboard;
 pub mod inline;
 pub mod markdown;
+pub mod pasted_media;
 pub mod tui;
 
 use std::fs::{self, OpenOptions};
@@ -231,6 +232,16 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "copy the last reply, last code block, or full conversation to clipboard",
     },
     SlashCommand {
+        name: "/paste",
+        usage: "/paste [data:image/...]",
+        description: "paste text or image from clipboard (or data:image/...;base64,... URI)",
+    },
+    SlashCommand {
+        name: "/detach",
+        usage: "/detach",
+        description: "clear pending pasted image attachments",
+    },
+    SlashCommand {
         name: "/yolo",
         usage: "/yolo",
         description: "toggle approving file changes and commands without asking",
@@ -289,6 +300,8 @@ Commands:
   /model [name]          show or change the model for the next turns
   /compress [topic]      compress the current session history now
   /copy [last|code|all]  copy last reply, code block, or transcript to clipboard
+  /paste [data:image/..] paste text or image from clipboard (or base64 image URI)
+  /detach                clear pending pasted image attachments
   /yolo                  toggle approving file changes and commands without asking
   /retry                 send the last turn again when it was interrupted or failed
   /ui [inline|tui|plain] show or switch the console interface mode
