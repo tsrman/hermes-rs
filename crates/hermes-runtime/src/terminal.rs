@@ -767,10 +767,6 @@ impl Kept {
     }
 
     fn render(&self) -> String {
-        self.render_with_codepage(None)
-    }
-
-    fn render_with_codepage(&self, codepage: Option<u32>) -> String {
         // Characters beyond the limit (the slack) are omitted too.
         let mut skip = 0;
         let mut dropped = 0;
@@ -795,7 +791,7 @@ impl Kept {
             );
         }
         out.extend_from_slice(&bytes[skip..]);
-        decode_terminal_bytes(&out, codepage)
+        String::from_utf8_lossy(&out).into_owned()
     }
 }
 
@@ -851,16 +847,128 @@ fn decode_single_byte_table(bytes: &[u8], table: &[char; 128]) -> String {
     out
 }
 
-/// Decode captured terminal bytes as UTF-8 when valid, falling back to the Windows OEM/ANSI
-/// single-byte codepage (e.g. CP866 from `cmd.exe` or CP1251) before lossy UTF-8.
-pub(crate) fn decode_terminal_bytes(bytes: &[u8], codepage: Option<u32>) -> String {
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return text.to_owned();
-    }
+fn decode_with_codepage_strict(bytes: &[u8], codepage: Option<u32>) -> String {
     match codepage {
         Some(866) => decode_single_byte_table(bytes, &CP866_TABLE),
         Some(1251) => decode_single_byte_table(bytes, &CP1251_TABLE),
         _ => String::from_utf8_lossy(bytes).into_owned(),
+    }
+}
+
+/// Decode captured terminal bytes as UTF-8 when valid, falling back to the Windows OEM/ANSI
+/// single-byte codepage (e.g. CP866 from `cmd.exe` or CP1251) before lossy UTF-8.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn decode_terminal_bytes(bytes: &[u8], codepage: Option<u32>) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.to_owned();
+    }
+    decode_with_codepage_strict(bytes, codepage)
+}
+
+/// Streaming terminal output decoder that preserves incomplete multi-byte UTF-8 sequences across
+/// `read()` boundaries while decoding invalid single-byte Windows OEM/ANSI lines (CP866/CP1251)
+/// line-by-line so `Kept` always counts and truncates valid UTF-8 characters.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+struct StreamDecoder {
+    codepage: Option<u32>,
+    pending: Vec<u8>,
+    /// Stay in OEM mode through the end of the current line once invalid UTF-8 is detected so
+    /// later chunks on that line (e.g. CP866 `рив`, whose bytes `0xE0 0xA8 0xA2` happen to be
+    /// valid UTF-8) are not misread as UTF-8.
+    oem_line: bool,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+impl StreamDecoder {
+    fn new(codepage: Option<u32>) -> Self {
+        Self {
+            codepage,
+            pending: Vec::new(),
+            oem_line: false,
+        }
+    }
+
+    fn has_single_byte_codepage(&self) -> bool {
+        matches!(self.codepage, Some(866 | 1251))
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> String {
+        self.pending.extend_from_slice(bytes);
+        let mut out = String::new();
+        while !self.pending.is_empty() {
+            if self.oem_line && self.has_single_byte_codepage() {
+                if let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
+                    out.push_str(&decode_with_codepage_strict(
+                        &self.pending[..=nl],
+                        self.codepage,
+                    ));
+                    self.pending.drain(..=nl);
+                    self.oem_line = false;
+                } else {
+                    out.push_str(&decode_with_codepage_strict(&self.pending, self.codepage));
+                    self.pending.clear();
+                }
+                continue;
+            }
+
+            match std::str::from_utf8(&self.pending) {
+                Ok(valid) => {
+                    out.push_str(valid);
+                    self.pending.clear();
+                    break;
+                }
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if valid_up_to > 0 {
+                        let prefix = std::str::from_utf8(&self.pending[..valid_up_to])
+                            .expect("valid UTF-8 prefix");
+                        out.push_str(prefix);
+                        self.pending.drain(..valid_up_to);
+                        continue;
+                    }
+                    let Some(error_len) = err.error_len() else {
+                        // Incomplete multi-byte UTF-8 suffix (at most 3 bytes): wait for the next
+                        // chunk or `finish()` at EOF.
+                        break;
+                    };
+                    if self.has_single_byte_codepage() {
+                        if let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
+                            out.push_str(&decode_with_codepage_strict(
+                                &self.pending[..=nl],
+                                self.codepage,
+                            ));
+                            self.pending.drain(..=nl);
+                            self.oem_line = false;
+                        } else {
+                            out.push_str(&decode_with_codepage_strict(
+                                &self.pending,
+                                self.codepage,
+                            ));
+                            self.pending.clear();
+                            self.oem_line = true;
+                        }
+                    } else {
+                        out.push('\u{FFFD}');
+                        self.pending.drain(..error_len);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn finish(&mut self) -> String {
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let out = if self.has_single_byte_codepage() {
+            decode_with_codepage_strict(&self.pending, self.codepage)
+        } else {
+            String::from_utf8_lossy(&self.pending).into_owned()
+        };
+        self.pending.clear();
+        self.oem_line = false;
+        out
     }
 }
 
@@ -997,22 +1105,59 @@ pub(crate) fn is_package_install_tokens(tokens: &[String]) -> bool {
     {
         return has_install_subcommand(&rest[1..]);
     }
+    fn is_python_module_install(mod_name: &str, args: &[String]) -> bool {
+        match mod_name {
+            "pip" => has_install_subcommand(args),
+            "ensurepip" => {
+                // Only pure read-only info flags (`--version`, `--help`, `-h`) are allowed;
+                // `-v` means `--verbose` in ensurepip and performs installation.
+                args.is_empty()
+                    || !args.iter().all(|a| {
+                        matches!(
+                            a.trim().to_ascii_lowercase().as_str(),
+                            "--version" | "--help" | "-h"
+                        )
+                    })
+            }
+            _ => false,
+        }
+    }
+
     if matches!(st0.as_str(), "python" | "python3" | "py")
         || st0
             .strip_prefix("python3.")
             .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
     {
-        for k in 1..rest.len().saturating_sub(1) {
-            if rest[k].trim() == "-m" {
-                let mod_name = stem(&rest[k + 1]);
-                if mod_name == "ensurepip" {
-                    return true;
-                }
-                if mod_name == "pip" {
-                    return has_install_subcommand(&rest[k + 2..]);
+        let mut k = 1usize;
+        while k < rest.len() {
+            let tok = rest[k].trim();
+            if tok == "--" || tok == "-" {
+                break;
+            }
+            if tok == "-c" || (tok.starts_with("-c") && tok.len() > 2) {
+                break;
+            }
+            if tok == "-m" {
+                if k + 1 < rest.len() {
+                    let mod_name = stem(&rest[k + 1]);
+                    return is_python_module_install(&mod_name, &rest[k + 2..]);
                 }
                 break;
             }
+            if let Some(mod_tok) = tok.strip_prefix("-m") {
+                let mod_name = stem(mod_tok);
+                return is_python_module_install(&mod_name, &rest[k + 1..]);
+            }
+            if matches!(tok, "-W" | "-X" | "--check-hash-based-pycs") {
+                k += 2;
+                continue;
+            }
+            if tok.starts_with('-') {
+                k += 1;
+                continue;
+            }
+            // First positional token is the script path; remaining args belong to the script.
+            break;
         }
     }
     if st0 == "uv" && rest.len() >= 3 && rest[1].trim().eq_ignore_ascii_case("pip") {
@@ -2093,23 +2238,40 @@ pub(crate) mod windows_shell {
         live_output: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     ) -> io::Result<()> {
         let mut buffer = [0u8; 8192];
+        let oem_cp = Some(unsafe { GetOEMCP() });
+        let mut decoder = StreamDecoder::new(oem_cp);
+        let mut pending_live = String::new();
         let mut last_emit = std::time::Instant::now()
             .checked_sub(Duration::from_secs(1))
             .unwrap_or_else(std::time::Instant::now);
         loop {
             let count = reader.read(&mut buffer).await?;
-            if count == 0 {
-                return Ok(());
-            }
-            if let Ok(mut guard) = kept.lock() {
-                guard.push(&buffer[..count]);
+            let decoded = if count == 0 {
+                decoder.finish()
+            } else {
+                decoder.push(&buffer[..count])
+            };
+            if !decoded.is_empty() {
+                if let Ok(mut guard) = kept.lock() {
+                    guard.push(decoded.as_bytes());
+                }
+                if live_output.is_some() {
+                    pending_live.push_str(&decoded);
+                    if pending_live.len() > 2048 {
+                        let mut start = pending_live.len() - 2048;
+                        while !pending_live.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        pending_live.drain(..start);
+                    }
+                }
             }
             if let Some(tx) = &live_output {
                 let now = std::time::Instant::now();
-                if now.duration_since(last_emit) >= Duration::from_millis(60) {
-                    let oem_cp = Some(unsafe { GetOEMCP() });
-                    let raw = decode_terminal_bytes(&buffer[..count], oem_cp);
-                    let stripped = crate::session_search::strip_ansi(&raw);
+                if (count == 0 || now.duration_since(last_emit) >= Duration::from_millis(60))
+                    && !pending_live.is_empty()
+                {
+                    let stripped = crate::session_search::strip_ansi(&pending_live);
                     if !stripped.trim().is_empty() {
                         let tail = if stripped.len() > 1024 {
                             let mut start = stripped.len() - 1024;
@@ -2124,9 +2286,13 @@ pub(crate) mod windows_shell {
                         if !safe.is_empty() {
                             let _ = tx.send(safe);
                             last_emit = now;
+                            pending_live.clear();
                         }
                     }
                 }
+            }
+            if count == 0 {
+                return Ok(());
             }
         }
     }
@@ -2215,12 +2381,11 @@ pub(crate) mod windows_shell {
         })
         .await;
 
-        let oem_cp = Some(unsafe { GetOEMCP() });
         match result {
             Ok(Ok((status, (), ()))) => {
                 let (text, omitted) = {
                     let guard = kept.lock().unwrap_or_else(|e| e.into_inner());
-                    (guard.render_with_codepage(oem_cp), guard.omitted())
+                    (guard.render(), guard.omitted())
                 };
                 let text = redact_terminal_output(&text, Some(command), &[]);
                 let mut payload = json!({
@@ -2245,7 +2410,7 @@ pub(crate) mod windows_shell {
                 let _ = child.wait().await;
                 let text = {
                     let guard = kept.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.render_with_codepage(oem_cp)
+                    guard.render()
                 };
                 Ok(json!({
                     "error": "The command timed out",
@@ -2986,11 +3151,83 @@ fallback_providers:
     }
 
     #[test]
+    fn stream_decoder_preserves_split_utf8_and_bounds_cp866_output() {
+        // UTF-8 Cyrillic & emoji split at every possible byte boundary never falls back to CP866.
+        for sample in ["Привет", "🚀 launch! Привет"] {
+            let raw = sample.as_bytes();
+            for split in 0..=raw.len() {
+                let mut dec = StreamDecoder::new(Some(866));
+                let mut combined = dec.push(&raw[..split]);
+                combined.push_str(&dec.push(&raw[split..]));
+                combined.push_str(&dec.finish());
+                assert_eq!(combined, sample, "split={split} sample={sample}");
+            }
+        }
+
+        // CP866 line split at any boundary (including before `рив`, whose bytes 0xE0 0xA8 0xA2
+        // are valid UTF-8 on their own) stays readable Cyrillic.
+        let cp866_line: &[u8] = &[
+            b'"', b't', b'a', b'i', b'l', b'"', b' ', 0xAD, 0xA5, b' ', 0xEF, 0xA2, 0xAB, 0xEF,
+            0xA5, 0xE2, 0xE1, 0xEF, b' ', 0x8F, 0xE0, 0xA8, 0xA2, 0xA5, 0xE2, b'\r', b'\n',
+        ];
+        for split in 0..=cp866_line.len() {
+            let mut dec = StreamDecoder::new(Some(866));
+            let mut combined = dec.push(&cp866_line[..split]);
+            combined.push_str(&dec.push(&cp866_line[split..]));
+            combined.push_str(&dec.finish());
+            assert_eq!(
+                combined, "\"tail\" не является Привет\r\n",
+                "cp866 split={split}"
+            );
+        }
+
+        // Mixed UTF-8 line followed by CP866 line.
+        let mut mixed = "OK Привет\n".as_bytes().to_vec();
+        mixed.extend_from_slice(&[0x80, 0xA0, b'\n']);
+        let mut dec = StreamDecoder::new(Some(866));
+        let mut out = dec.push(&mixed);
+        out.push_str(&dec.finish());
+        assert_eq!(out, "OK Привет\nАа\n");
+
+        // 10,000 CP866 'А' (0x80) and 'а' (0xA0) with limit 100 are truncated accurately.
+        for (byte, expected_ch) in [(0x80u8, 'А'), (0xA0u8, 'а')] {
+            let raw = vec![byte; 10_000];
+            for chunk_size in [10_000usize, 13, 1] {
+                let mut dec = StreamDecoder::new(Some(866));
+                let mut kept = Kept::with_limit(100);
+                for chunk in raw.chunks(chunk_size) {
+                    let text = dec.push(chunk);
+                    kept.push(text.as_bytes());
+                }
+                let tail = dec.finish();
+                kept.push(tail.as_bytes());
+                assert_eq!(kept.total, 10_000, "byte={byte:#x} chunk={chunk_size}");
+                assert_eq!(kept.omitted(), 9_900, "byte={byte:#x} chunk={chunk_size}");
+                assert!(
+                    kept.head.len() <= 4 * kept.head_limit,
+                    "head grew unbounded: {} > {}",
+                    kept.head.len(),
+                    4 * kept.head_limit
+                );
+                let rendered = kept.render();
+                assert!(rendered.contains("9,900 chars omitted out of 10,000 total"));
+                assert!(rendered.starts_with(&expected_ch.to_string().repeat(40)));
+                assert!(rendered.ends_with(&expected_ch.to_string().repeat(60)));
+            }
+        }
+    }
+
+    #[test]
     fn detects_only_package_install_commands() {
         for blocked in [
             "pip install python-docx",
             "python -m pip install --quiet python-docx",
+            "python -u -W ignore -m pip install foo",
+            "python -mpip install foo",
             "python3 -m pip install openpyxl",
+            "python -m ensurepip",
+            "python -m ensurepip --upgrade",
+            "python -m ensurepip -v",
             "env PIP_NO_CACHE_DIR=1 pip install requests",
             "cmd /c \"echo hi && pip install pandas\"",
             "uv pip install numpy",
@@ -3007,6 +3244,12 @@ fallback_providers:
             "pip --version",
             "python -m pip --version",
             "python -m pip list",
+            "python report.py -m pip install",
+            "python -c \"print('-m pip install')\"",
+            "python -m pytest -m pip install",
+            "python -- -m pip install foo",
+            "python -m ensurepip --version",
+            "python -m ensurepip --help",
             "uv add pytest",
             "poetry add pytest",
             "echo pip install something",
