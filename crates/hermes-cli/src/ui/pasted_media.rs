@@ -13,6 +13,7 @@ use hermes_runtime::mcp_media::{bmp_to_png, decode_base64_lenient_bytes, detect_
 use crate::ui::clipboard::ClipboardImage;
 
 pub const MAX_PASTED_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+pub const MAX_PASTED_IMAGES_PER_MESSAGE: usize = 10;
 const MAX_DATA_URI_BASE64_CHARS: usize = MAX_PASTED_IMAGE_BYTES * 4 / 3 + 1024;
 const ATTACHMENTS_DIR: &str = ".hermes-attachments";
 
@@ -279,30 +280,55 @@ fn scan_base64_end(text: &str, start: usize) -> usize {
     end
 }
 
-fn tidy_after_removal(s: &str) -> String {
-    let mut lines = Vec::new();
-    for line in s.split('\n') {
-        let mut out = String::with_capacity(line.len());
-        let mut prev_space = false;
-        for ch in line.trim().chars() {
-            if ch == ' ' || ch == '\t' {
-                if !prev_space {
-                    out.push(' ');
-                    prev_space = true;
-                }
-            } else {
-                out.push(ch);
-                prev_space = false;
-            }
-        }
-        if !out.is_empty() {
-            lines.push(out);
-        }
+fn is_preceded_by_css_url(input: &str, token_start: usize) -> bool {
+    let mut end = token_start;
+    let bytes = input.as_bytes();
+    while end > 0 && matches!(bytes[end - 1], b' ' | b'\t') {
+        end -= 1;
     }
-    lines.join("\n")
+    end >= 4 && bytes[end - 4..end].eq_ignore_ascii_case(b"url(")
 }
 
-/// Extract and persist one or more `data:image/...;base64,...` URIs from pasted text or CLI input.
+/// Extract a single standalone `data:image/...;base64,...` URI (optionally wrapped in matching
+/// quotes or `<...>` and line-wrapped). Any mixed prose, CSS, or code is returned verbatim
+/// without creating files or reformatting whitespace.
+pub fn extract_standalone_data_image(
+    input: &str,
+    home: Option<&Path>,
+    root: &Path,
+) -> DataImageExtraction {
+    let trimmed = input.trim();
+    let unwrapped = unwrap_matching_delimiters(trimmed);
+    if let Some((subtype, payload_start)) = parse_data_image_header(unwrapped) {
+        let payload = &unwrapped[payload_start..];
+        let looks_like_whole_uri = payload
+            .bytes()
+            .all(|b| is_b64_byte(b) || matches!(b, b' ' | b'\t' | b'\r' | b'\n'));
+        if looks_like_whole_uri {
+            return match decode_and_persist_payload(subtype, payload, home, root) {
+                Ok(img) => DataImageExtraction {
+                    remaining_text: String::new(),
+                    images: vec![img],
+                    warnings: Vec::new(),
+                },
+                Err(err) => DataImageExtraction {
+                    remaining_text: input.to_owned(),
+                    images: Vec::new(),
+                    warnings: vec![err],
+                },
+            };
+        }
+    }
+    DataImageExtraction {
+        remaining_text: input.to_owned(),
+        images: Vec::new(),
+        warnings: Vec::new(),
+    }
+}
+
+/// Extract and persist one or more `data:image/...;base64,...` URIs from interactively pasted
+/// text (TUI/inline REPL). Preserves CSS `url(...)` snippets, unsupported/invalid inline URIs,
+/// and all indentation / blank lines outside the spliced URI token itself.
 pub fn extract_and_persist_data_images(
     input: &str,
     home: Option<&Path>,
@@ -341,8 +367,8 @@ pub fn extract_and_persist_data_images(
         }
     }
 
-    // 2. General path: extract inline/mixed `data:image/...;base64,...` tokens while preserving
-    //    surrounding prompt text.
+    // 2. General path: splice out valid inline/mixed `data:image/...;base64,...` tokens while
+    //    leaving CSS `url(...)`, invalid/unsupported URIs, and surrounding formatting untouched.
     let mut remaining = String::with_capacity(input.len());
     let mut images = Vec::new();
     let mut warnings = Vec::new();
@@ -372,24 +398,70 @@ pub fn extract_and_persist_data_images(
             }
         }
 
-        remaining.push_str(&input[cursor..token_start]);
+        // Leave CSS `url(data:image/...)` literals completely untouched.
+        if is_preceded_by_css_url(input, token_start) {
+            remaining.push_str(&input[cursor..token_end]);
+            cursor = token_end;
+            continue;
+        }
+
+        // Enforce per-message image count cap; leave remaining text verbatim.
+        if images.len() >= MAX_PASTED_IMAGES_PER_MESSAGE {
+            warnings.push(format!(
+                "Reached limit of {MAX_PASTED_IMAGES_PER_MESSAGE} pasted images per message; remaining data URIs left as text."
+            ));
+            remaining.push_str(&input[cursor..]);
+            cursor = input.len();
+            break;
+        }
+
         let payload = &input[payload_start..payload_end];
         match decode_and_persist_payload(subtype, payload, home, root) {
-            Ok(img) => images.push(img),
-            Err(err) => warnings.push(err),
+            Ok(img) => {
+                images.push(img);
+                remaining.push_str(&input[cursor..token_start]);
+                let after = &input[token_end..];
+                let at_line_start = remaining.is_empty() || remaining.ends_with('\n');
+                let at_line_end =
+                    after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n");
+                if at_line_start && at_line_end {
+                    if after.starts_with("\r\n") {
+                        cursor = token_end + 2;
+                    } else if after.starts_with('\n') {
+                        cursor = token_end + 1;
+                    } else {
+                        if remaining.ends_with("\r\n") {
+                            remaining.truncate(remaining.len() - 2);
+                        } else if remaining.ends_with('\n') {
+                            remaining.pop();
+                        }
+                        cursor = token_end;
+                    }
+                } else if (remaining.is_empty() || remaining.ends_with(' '))
+                    && after.starts_with(' ')
+                {
+                    cursor = token_end + 1;
+                } else if remaining.ends_with(' ')
+                    && (after.is_empty() || after.starts_with('\n') || after.starts_with("\r\n"))
+                {
+                    remaining.pop();
+                    cursor = token_end;
+                } else {
+                    cursor = token_end;
+                }
+            }
+            Err(err) => {
+                // Keep unsupported/invalid inline URIs verbatim in the user's message.
+                warnings.push(err);
+                remaining.push_str(&input[cursor..token_end]);
+                cursor = token_end;
+            }
         }
-        cursor = token_end;
     }
     remaining.push_str(&input[cursor..]);
 
-    let cleaned = if images.is_empty() && warnings.is_empty() {
-        input.to_owned()
-    } else {
-        tidy_after_removal(&remaining)
-    };
-
     DataImageExtraction {
-        remaining_text: cleaned,
+        remaining_text: remaining,
         images,
         warnings,
     }
@@ -608,5 +680,64 @@ mod tests {
         assert!(std::fs::read(&ext.images[0].path)
             .unwrap()
             .starts_with(b"\x89PNG\r\n\x1a\n"));
+    }
+
+    #[test]
+    fn preserves_css_svg_and_python_indentation_untouched() {
+        let profile = TestDir::new("css-prof");
+        let root = TestDir::new("css-root");
+        let png_b64 = b64_encode(&sample_png());
+        let svg_b64 = b64_encode(b"<svg/>");
+        let css_repro = format!(
+            "Why is this CSS broken?\n.logo {{\n  background: url(data:image/png;base64,{png_b64});\n}}\n.icon {{\n  background: url(\"data:image/svg+xml;base64,{svg_b64}\");\n}}\n\ndef f():\n    return 1\n"
+        );
+
+        let standalone =
+            extract_standalone_data_image(&css_repro, Some(profile.path()), root.path());
+        assert_eq!(standalone.remaining_text, css_repro);
+        assert!(standalone.images.is_empty());
+        assert!(standalone.warnings.is_empty());
+
+        let interactive =
+            extract_and_persist_data_images(&css_repro, Some(profile.path()), root.path());
+        assert_eq!(interactive.remaining_text, css_repro);
+        assert!(interactive.images.is_empty());
+        assert!(interactive.warnings.is_empty());
+
+        // Unsupported inline SVG URI stays verbatim with a warning.
+        let inline_svg = format!("check data:image/svg+xml;base64,{svg_b64} ok");
+        let ext_svg =
+            extract_and_persist_data_images(&inline_svg, Some(profile.path()), root.path());
+        assert_eq!(ext_svg.remaining_text, inline_svg);
+        assert!(ext_svg.images.is_empty());
+        assert_eq!(ext_svg.warnings.len(), 1);
+
+        // Valid inline PNG preserves surrounding Python indentation verbatim.
+        let mixed_code =
+            format!("Look:\n    return 1\ndata:image/png;base64,{png_b64}\n    return 2");
+        let ext_code =
+            extract_and_persist_data_images(&mixed_code, Some(profile.path()), root.path());
+        assert!(ext_code.warnings.is_empty(), "{:?}", ext_code.warnings);
+        assert_eq!(ext_code.images.len(), 1);
+        assert_eq!(ext_code.remaining_text, "Look:\n    return 1\n    return 2");
+    }
+
+    #[test]
+    fn enforces_max_pasted_images_per_message() {
+        let profile = TestDir::new("cap-prof");
+        let root = TestDir::new("cap-root");
+        let uri = format!("data:image/png;base64,{}", b64_encode(&sample_png()));
+        let input = std::iter::repeat_n(uri.as_str(), 12)
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let ext = extract_and_persist_data_images(&input, Some(profile.path()), root.path());
+        assert_eq!(ext.images.len(), MAX_PASTED_IMAGES_PER_MESSAGE);
+        assert_eq!(ext.warnings.len(), 1);
+        assert!(ext.remaining_text.contains("data:image/png;base64,"));
+        assert_eq!(
+            ext.remaining_text.matches("data:image/png;base64,").count(),
+            2
+        );
     }
 }
