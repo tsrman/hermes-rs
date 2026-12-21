@@ -655,6 +655,15 @@ where
     }
 }
 
+fn utf8_expected_cont(lead: u8) -> u8 {
+    match lead {
+        0xC2..=0xDF => 1,
+        0xE0..=0xEF => 2,
+        0xF0..=0xF4 => 3,
+        _ => 0,
+    }
+}
+
 /// The first and the last characters of what a command printed, 40% and 60% of the limit,
 /// with a notice between them when the middle was left out.
 struct Kept {
@@ -667,6 +676,7 @@ struct Kept {
     head_full: bool,
     tail: std::collections::VecDeque<u8>,
     tail_chars: usize,
+    utf8_cont_remaining: u8,
     omitted: usize,
     total: usize,
 }
@@ -690,16 +700,24 @@ impl Kept {
             head_full: false,
             tail: std::collections::VecDeque::new(),
             tail_chars: 0,
+            utf8_cont_remaining: 0,
             omitted: 0,
             total: 0,
         }
     }
 
-    /// Characters are counted by their first byte, so a character split across two reads
-    /// is still one.
+    /// Characters are counted by valid UTF-8 sequences so multi-byte characters split across
+    /// reads count as one, while standalone/raw bytes in `0x80..=0xBF` (e.g. CP866 `А`/`а` or
+    /// binary output) each count as one character and remain strictly bounded.
     fn push(&mut self, bytes: &[u8]) {
         for &byte in bytes {
-            let starts = byte & 0xC0 != 0x80;
+            let starts = if self.utf8_cont_remaining > 0 && (byte & 0xC0) == 0x80 {
+                self.utf8_cont_remaining -= 1;
+                false
+            } else {
+                self.utf8_cont_remaining = utf8_expected_cont(byte);
+                true
+            };
             self.total += usize::from(starts);
             if !self.head_full {
                 if starts && self.head_chars == self.head_limit {
@@ -715,12 +733,15 @@ impl Kept {
             // The tail keeps some slack so the wrapper's final-directory line, which is not
             // output, can be cut off without having eaten real output.
             if self.tail_chars > self.tail_limit + MARKER_SLACK {
-                self.tail.pop_front();
-                while self.tail.front().is_some_and(|next| next & 0xC0 == 0x80) {
-                    self.tail.pop_front();
+                if let Some(lead) = self.tail.pop_front() {
+                    let mut cont = utf8_expected_cont(lead);
+                    while cont > 0 && self.tail.front().is_some_and(|next| next & 0xC0 == 0x80) {
+                        self.tail.pop_front();
+                        cont -= 1;
+                    }
+                    self.tail_chars -= 1;
+                    self.omitted += 1;
                 }
-                self.tail_chars -= 1;
-                self.omitted += 1;
             }
         }
     }
@@ -756,10 +777,18 @@ impl Kept {
         let after = &tail[index + needle.len()..];
         let line = after.split(|byte| *byte == b'\n').next().unwrap_or(&[]);
         let path = String::from_utf8_lossy(line).into_owned();
-        let removed = tail[index..]
-            .iter()
-            .filter(|byte| **byte & 0xC0 != 0x80)
-            .count();
+        let mut removed = 0usize;
+        let mut idx = index;
+        while idx < tail.len() {
+            let lead = tail[idx];
+            idx += 1;
+            let mut cont = utf8_expected_cont(lead);
+            while cont > 0 && tail.get(idx).is_some_and(|next| next & 0xC0 == 0x80) {
+                idx += 1;
+                cont -= 1;
+            }
+            removed += 1;
+        }
         self.tail.truncate(index);
         self.tail_chars -= removed;
         self.total -= removed;
@@ -772,9 +801,12 @@ impl Kept {
         let mut dropped = 0;
         let bytes: Vec<u8> = self.tail.iter().copied().collect();
         while self.tail_chars - dropped > self.tail_limit && skip < bytes.len() {
+            let lead = bytes[skip];
             skip += 1;
-            while bytes.get(skip).is_some_and(|next| next & 0xC0 == 0x80) {
+            let mut cont = utf8_expected_cont(lead);
+            while cont > 0 && bytes.get(skip).is_some_and(|next| next & 0xC0 == 0x80) {
                 skip += 1;
+                cont -= 1;
             }
             dropped += 1;
         }
@@ -3214,6 +3246,39 @@ fallback_providers:
                 assert!(rendered.starts_with(&expected_ch.to_string().repeat(40)));
                 assert!(rendered.ends_with(&expected_ch.to_string().repeat(60)));
             }
+        }
+    }
+
+    #[test]
+    fn kept_bounds_raw_cp866_continuation_bytes_and_preserves_utf8_counts() {
+        for byte in [0x80u8, 0xA0u8] {
+            let raw = vec![byte; 10_000];
+            let mut kept = Kept::with_limit(100);
+            kept.push(&raw);
+            assert_eq!(kept.total, 10_000, "byte={byte:#x}");
+            assert_eq!(kept.omitted(), 9_900, "byte={byte:#x}");
+            assert_eq!(kept.head.len(), 40, "byte={byte:#x}");
+            assert!(
+                kept.tail.len() <= 60 + MARKER_SLACK,
+                "tail exceeded bound: {}",
+                kept.tail.len()
+            );
+            assert!(kept
+                .render()
+                .contains("9,900 chars omitted out of 10,000 total"));
+        }
+
+        // Valid multi-byte UTF-8 (2-, 3-, and 4-byte scalars) still counts 1 char each when split.
+        let sample = "Привет ☃ 🚀";
+        let raw = sample.as_bytes();
+        let expected_chars = sample.chars().count();
+        for split in 0..=raw.len() {
+            let mut kept = Kept::with_limit(100);
+            kept.push(&raw[..split]);
+            kept.push(&raw[split..]);
+            assert_eq!(kept.total, expected_chars, "split={split}");
+            assert_eq!(kept.omitted(), 0, "split={split}");
+            assert_eq!(kept.render(), sample, "split={split}");
         }
     }
 

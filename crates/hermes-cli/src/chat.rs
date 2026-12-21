@@ -864,16 +864,10 @@ where
     // A run stopped during the preparation still goes through the turn, which then ends at once
     // and leaves the question in the session.
     let cancel = Some(cancel_flag);
-    let pasted =
-        crate::ui::pasted_media::extract_and_persist_data_images(&request.query, home, root);
-    let prepared_query = crate::ui::pasted_media::format_prompt_with_pasted_images(
-        &pasted.remaining_text,
-        &pasted.images,
-    );
     let expanded = until_cancelled(
         cancel,
         hermes_runtime::context_refs::expand_context_references(
-            &prepared_query,
+            &request.query,
             root,
             request.compression.context_window().map(|n| n as usize),
             Some(&request.web.website_policy),
@@ -882,7 +876,7 @@ where
     .await;
     let effective_query = match expanded {
         Some(expanded) => expanded.text,
-        None => prepared_query,
+        None => request.query.clone(),
     };
 
     let mut approve = approve;
@@ -1655,30 +1649,34 @@ where
                 .ok()
         })
         .collect::<Vec<_>>();
-    let pasted =
-        crate::ui::pasted_media::extract_and_persist_data_images(&request.query, home, root);
-    for warning in &pasted.warnings {
-        if json_mode {
-            emit(Event::Stdout(json_warning(warning)));
-        } else {
-            emit(Event::Stderr(format!("Warning: {warning}")));
+    let prepared_query = if request.oneshot {
+        let pasted =
+            crate::ui::pasted_media::extract_standalone_data_image(&request.query, home, root);
+        for warning in &pasted.warnings {
+            if json_mode {
+                emit(Event::Stdout(json_warning(warning)));
+            } else {
+                emit(Event::Stderr(format!("Warning: {warning}")));
+            }
         }
-    }
-    if !pasted.images.is_empty() && !json_mode {
-        emit(Event::Stderr(format!(
-            "Attached pasted image(s): {}",
-            pasted
-                .images
-                .iter()
-                .map(|i| i.display_name.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
-    }
-    let prepared_query = crate::ui::pasted_media::format_prompt_with_pasted_images(
-        &pasted.remaining_text,
-        &pasted.images,
-    );
+        if !pasted.images.is_empty() && !json_mode {
+            emit(Event::Stderr(format!(
+                "Attached pasted image(s): {}",
+                pasted
+                    .images
+                    .iter()
+                    .map(|i| i.display_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        crate::ui::pasted_media::format_prompt_with_pasted_images(
+            &pasted.remaining_text,
+            &pasted.images,
+        )
+    } else {
+        request.query.clone()
+    };
     let effective_query = match hermes_runtime::turn::until_cancelled(
         cancel_flag,
         hermes_runtime::context_refs::expand_context_references(
