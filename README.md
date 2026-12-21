@@ -172,7 +172,7 @@ An entry applies only when its `base_url` equals the active base URL (a trailing
 | `hsr acp [--cwd] [--yolo]` | Run the JSON-RPC 2.0 stdio Agent Client Protocol (ACP) server for editors (Zed, JetBrains, VS Code, Neovim). |
 | `hsr owner` | Run the local session authority daemon for the selected profile (Unix socket / Windows loopback TCP). |
 
-Inside interactive `hsr chat`, available slash commands include `/help`, `/new`, `/sessions`, `/resume`, `/model`, `/compress` (`/compact`), `/yolo`, `/retry`, `/ui [inline|tui|plain]`, `/browser`, `/skills`, `/<skill>`, `/clear`, `/reset`, `/undo`, `/copy`, and `/exit`, alongside `@` context refs (`@file`, `@folder`, `@diff`, `@staged`, `@git`, `@url`) and local `!<cmd>`.
+Inside interactive `hsr chat`, available slash commands include `/help`, `/new`, `/sessions`, `/resume`, `/model`, `/compress` (`/compact`), `/yolo`, `/retry`, `/ui [inline|tui|plain]`, `/browser`, `/skills`, `/<skill>`, `/clear`, `/reset`, `/undo`, `/copy`, `/paste`, `/detach`, and `/exit`, alongside `@` context refs (`@file`, `@folder`, `@diff`, `@staged`, `@git`, `@url`) and local `!<cmd>`. Local clipboard image paste works directly via `Ctrl+V` / `Shift+Insert` (Wayland, X11/`ssh -X`, macOS, Windows, WSL); for Windows Terminal over SSH, convert clipboard screenshots to `data:image/...;base64,...` using [examples/windows-clipboard-image-to-datauri.ps1](examples/windows-clipboard-image-to-datauri.ps1) (supports `-InstallShortcut` to create a `Ctrl+Alt+V` Desktop shortcut) or the ready-made archive [examples/windows-clipboard-image-shortcut.zip](examples/windows-clipboard-image-shortcut.zip), then press `Ctrl+V` in `hsr`.
 
 ## Workspace Architecture
 
@@ -185,7 +185,7 @@ hermes-rs/
 │   └── hermes-gui/      # Standalone GPUI desktop app (`hsr-gui`) with embedded owner (and Python worker on Windows / `--features embedded-python`)
 ├── compat/              # Local fixture model server, Python end-to-end compat suite, release packaging
 ├── docs/                # Extension interface docs and migration plans
-└── examples/            # Annotated full `config.yaml`, Python SDK wrapper (`--events-json`), and MCP plugin example
+└── examples/            # Annotated `config.yaml`, Python SDK wrapper (`--events-json`), MCP plugin, and Windows SSH clipboard image helpers (`.ps1` + `.zip` shortcut)
 ```
 
 ## Development & Testing
