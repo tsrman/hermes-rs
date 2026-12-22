@@ -152,6 +152,23 @@ providers:
 
 An entry applies only when its `base_url` equals the active base URL (a trailing `/` is ignored), so overriding the URL with `--base-url`, `HERMES_BASE_URL` or a different `model.base_url` (for example a logging proxy) disables it. If the entry has a `model`, it must match the active model. Reasoning effort is set with `agent.reasoning_effort`. `hsr` warns at startup, and `hsr doctor` reports, when an `extra_body` is misplaced or not applied; `hsr --version` prints the build.
 
+### Python Engine Selection (`execute_code` & `browser_exec`)
+
+By default (`auto`), `execute_code` and `browser_exec` prefer a runnable system Python (`VIRTUAL_ENV`, `CONDA_PREFIX`, or `PATH`; Microsoft Store `WindowsApps` stubs are skipped) and fall back to the built-in RustPython engine only on Windows or Unix builds compiled with `--features embedded-python`.
+
+To disable the embedded RustPython fallback completely (strict fail-closed mode — returns an explicit error if no runnable system Python is found), set `system` (or `cpython`) via any of the following (precedence: process environment > profile `.env` > `config.yaml` > `auto`):
+
+- Process environment: `HERMES_PYTHON_ENGINE=system`
+- Profile `.env`: `HERMES_PYTHON_ENGINE=system`
+- `config.yaml` (or `hsr config set code_execution.python_engine system`):
+
+```yaml
+code_execution:
+  python_engine: system # auto | system | cpython | embedded | rustpython
+```
+
+Use `embedded` (or `rustpython`) to force the built-in RustPython engine (fails closed on builds without `--features embedded-python`).
+
 ## CLI Commands
 
 | Command | Description |
