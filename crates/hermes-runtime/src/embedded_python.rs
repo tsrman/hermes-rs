@@ -176,8 +176,46 @@ fn write_stdio_line(payload: &Value) -> Result<(), String> {
     out.flush().map_err(|e| e.to_string())
 }
 
+static STDIO_ABORT: std::sync::OnceLock<Arc<AbortState>> = std::sync::OnceLock::new();
+static STDIO_RPC_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 thread_local! {
     static BRIDGE: RefCell<Option<BridgeState>> = const { RefCell::new(None) };
+}
+
+fn call_stdio_bridge(
+    tool: &str,
+    args_json: &str,
+    abort: &AbortState,
+    vm: &VirtualMachine,
+) -> PyResult<String> {
+    if abort.aborted.load(Ordering::Acquire) {
+        return Err(vm.new_exception_msg(
+            vm.ctx.exceptions.keyboard_interrupt.to_owned(),
+            "execution timed out".into(),
+        ));
+    }
+    let _rpc_guard = STDIO_RPC_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if abort.aborted.load(Ordering::Acquire) {
+        return Err(vm.new_exception_msg(
+            vm.ctx.exceptions.keyboard_interrupt.to_owned(),
+            "execution timed out".into(),
+        ));
+    }
+    let args: Value =
+        serde_json::from_str(args_json).unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
+    write_stdio_line(&json!({"type": "call", "tool": tool, "args": args}))
+        .map_err(|_| vm.new_runtime_error("host closed tool bridge"))?;
+    let mut line = String::new();
+    let n = std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|_| vm.new_runtime_error("host closed tool reply channel"))?;
+    if n == 0 || line.trim().is_empty() {
+        return Err(vm.new_runtime_error("host closed tool reply channel"));
+    }
+    Ok(line)
 }
 
 fn sandbox_environ(vm: &VirtualMachine) -> PyDictRef {
@@ -1789,6 +1827,11 @@ mod _hermes_bridge {
         let reply = BRIDGE.with(|slot| {
             let borrow = slot.borrow();
             let Some(state) = borrow.as_ref() else {
+                // Allow Python worker threads (`ThreadPoolExecutor`) inside the stdio subprocess
+                // to invoke host tools safely over the serialized stdio RPC channel.
+                if let Some(abort) = STDIO_ABORT.get() {
+                    return call_stdio_bridge(&tool, &args_json, abort, vm);
+                }
                 return Err(vm.new_runtime_error("hermes tool bridge is not initialized"));
             };
             if state.abort.aborted.load(Ordering::Acquire) {
@@ -1806,20 +1849,7 @@ mod _hermes_bridge {
                         .recv()
                         .map_err(|_| vm.new_runtime_error("host closed tool reply channel"))
                 }
-                BridgeTransport::Stdio => {
-                    let args: Value = serde_json::from_str(&args_json)
-                        .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
-                    write_stdio_line(&json!({"type": "call", "tool": tool, "args": args}))
-                        .map_err(|_| vm.new_runtime_error("host closed tool bridge"))?;
-                    let mut line = String::new();
-                    let n = std::io::stdin()
-                        .read_line(&mut line)
-                        .map_err(|_| vm.new_runtime_error("host closed tool reply channel"))?;
-                    if n == 0 {
-                        return Err(vm.new_runtime_error("host closed tool reply channel"));
-                    }
-                    Ok(line)
-                }
+                BridgeTransport::Stdio => call_stdio_bridge(&tool, &args_json, &state.abort, vm),
             }
         })?;
 
@@ -2130,7 +2160,7 @@ fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
         ("pptx_read", "def pptx_read(path, max_slides=200):\n    return _call('pptx_read', {'path': path, 'max_slides': max_slides})\n"),
         ("pptx_write", "def pptx_write(path, slides, title=None, author=None, theme=None):\n    return _call('pptx_write', {'path': path, 'slides': slides, 'title': title, 'author': author, 'theme': theme})\n"),
         ("pdf_read", "def pdf_read(path, max_chars=100000):\n    return _call('pdf_read', {'path': path, 'max_chars': max_chars})\n"),
-        ("pdf_extract_images", "def pdf_extract_images(path, pages=None, max_images=30, out_dir=None, output_dir=None):\n    return _call('pdf_extract_images', {'path': path, 'pages': pages, 'max_images': max_images, 'out_dir': out_dir or output_dir})\n"),
+        ("pdf_extract_images", "def pdf_extract_images(path, pages=None, max_images=30, out_dir=None, output_dir=None, first_page=None, last_page=None, start_page=None, end_page=None):\n    if pages is None:\n        lo = first_page if first_page is not None else start_page\n        hi = last_page if last_page is not None else end_page\n        if lo is not None or hi is not None:\n            lo = int(lo) if lo is not None else 1\n            hi = int(hi) if hi is not None else lo + int(max_images) - 1\n            pages = list(range(lo, hi + 1))\n    elif isinstance(pages, range):\n        pages = list(pages)\n    return _call('pdf_extract_images', {'path': path, 'pages': pages, 'max_images': max_images, 'out_dir': out_dir or output_dir})\n"),
         ("http_request", "def http_request(url, method='GET', headers=None, body=None, body_b64=None, timeout=30):\n    return _call('http_request', {'url': url, 'method': method, 'headers': headers, 'body': body, 'body_b64': body_b64, 'timeout': timeout})\n"),
     ];
     let stubs: String = STUBS
@@ -2595,12 +2625,32 @@ class _Capture(io.StringIO):
             except Exception:
                 pass
 
+class _NoopLock:
+    def __enter__(self):
+        return self
+    def __exit__(self, *args):
+        return False
+
+try:
+    import threading as _threading
+    _CALL_LOCK = _threading.Lock()
+except Exception:
+    _CALL_LOCK = _NoopLock()
+
 _BRIDGE_CALL_TOOL = _hermes_bridge.call_tool
 _BRIDGE_EMIT_OUTPUT = _hermes_bridge.emit_output
 
 def _call(tool, args, _fn=_BRIDGE_CALL_TOOL):
-    raw = _fn(tool, json.dumps(args, ensure_ascii=False))
-    return json.loads(raw)["value"]
+    with _CALL_LOCK:
+        raw = _fn(tool, json.dumps(args, ensure_ascii=False))
+        if not raw or not raw.strip():
+            raise RuntimeError("host returned empty reply for " + str(tool))
+        try:
+            parsed = json.loads(raw)
+        except ValueError as err:
+            preview = raw.strip()[:120]
+            raise RuntimeError("invalid tool bridge reply for " + str(tool) + ": " + str(err) + " (" + repr(preview) + ")")
+        return parsed["value"]
 
 def json_parse(text):
     if isinstance(text, str) and text.startswith("\ufeff"):
@@ -4047,6 +4097,7 @@ fn run_stdio_worker_inner() -> Result<u8, String> {
     let abort = Arc::new(AbortState::new());
     let _exit_guard = ExitGuard(Arc::clone(&abort));
 
+    let _ = STDIO_ABORT.set(Arc::clone(&abort));
     BRIDGE.with(|slot| {
         *slot.borrow_mut() = Some(BridgeState::new(
             BridgeTransport::Stdio,

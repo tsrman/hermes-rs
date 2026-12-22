@@ -132,11 +132,11 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
                 ""
             };
             text.push_str(&format!(
-                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- pdf_extract_images(path, pages=None, max_images=30, out_dir=None): pure-Rust extraction of embedded page images (JPEG/PNG) from scanned PDFs into `<profile>/cache/images/` (or workspace `out_dir`), ready for OCR via `vision_analyze`.{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
+                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None): pure-Rust extraction of embedded page images (JPEG/PNG) from scanned PDFs into `<profile>/cache/images/` (or workspace `out_dir`); returns `{{'status': 'ok', 'page_count': int, 'images': [{{'page': int, 'path': str, 'width': int, 'height': int, ...}}]}}` — iterate `for img in res['images']: vision_analyze(img['path'], ...)` (do NOT install `pypdf` or run `tesseract`).{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
             ));
         } else if cfg!(windows) {
             text.push_str(
-                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
+                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images`. `pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None)` returns `{'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
             );
         }
         function["description"] = Value::String(text);
@@ -163,7 +163,7 @@ fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
         ("pptx_read", "def pptx_read(path, max_slides=200):\n    return _call('pptx_read', {'path': path, 'max_slides': max_slides})\n"),
         ("pptx_write", "def pptx_write(path, slides, title=None, author=None, theme=None):\n    return _call('pptx_write', {'path': path, 'slides': slides, 'title': title, 'author': author, 'theme': theme})\n"),
         ("pdf_read", "def pdf_read(path, max_chars=100000):\n    return _call('pdf_read', {'path': path, 'max_chars': max_chars})\n"),
-        ("pdf_extract_images", "def pdf_extract_images(path, pages=None, max_images=30, out_dir=None, output_dir=None):\n    return _call('pdf_extract_images', {'path': path, 'pages': pages, 'max_images': max_images, 'out_dir': out_dir or output_dir})\n"),
+        ("pdf_extract_images", "def pdf_extract_images(path, pages=None, max_images=30, out_dir=None, output_dir=None, first_page=None, last_page=None, start_page=None, end_page=None):\n    if pages is None:\n        lo = first_page if first_page is not None else start_page\n        hi = last_page if last_page is not None else end_page\n        if lo is not None or hi is not None:\n            lo = int(lo) if lo is not None else 1\n            hi = int(hi) if hi is not None else lo + int(max_images) - 1\n            pages = list(range(lo, hi + 1))\n    elif isinstance(pages, range):\n        pages = list(pages)\n    return _call('pdf_extract_images', {'path': path, 'pages': pages, 'max_images': max_images, 'out_dir': out_dir or output_dir})\n"),
         ("http_request", "def http_request(url, method='GET', headers=None, body=None, body_b64=None, timeout=30):\n    return _call('http_request', {'url': url, 'method': method, 'headers': headers, 'body': body, 'body_b64': body_b64, 'timeout': timeout})\n"),
     ];
     let stubs: String = STUBS
@@ -218,7 +218,7 @@ fn tcp_kernel_source(tools: &[&str]) -> String {
 
 #[cfg(unix)]
 const KERNEL_FD3_CONNECT: &str = r#"
-import contextlib, io, json, os, shlex, socket, sys, time, traceback, types
+import contextlib, io, json, os, shlex, socket, sys, threading, time, traceback, types
 
 _sock = socket.socket(fileno=3)
 _reader = _sock.makefile("r", encoding="utf-8", newline="\n")
@@ -227,7 +227,7 @@ _LIMIT = 5000000
 
 #[cfg(any(windows, test))]
 const KERNEL_TCP_CONNECT: &str = r#"
-import contextlib, io, json, os, shlex, socket, sys, time, traceback, types
+import contextlib, io, json, os, shlex, socket, sys, threading, time, traceback, types
 
 _port = int(os.environ.pop("_HERMES_KERNEL_PORT"))
 _token = os.environ.pop("_HERMES_KERNEL_TOKEN")
@@ -274,8 +274,14 @@ class _Capture(io.StringIO):
                 pass
 
 
+_SEND_LOCK = threading.Lock()
+_CALL_LOCK = threading.Lock()
+
+
 def _send(message):
-    _sock.sendall((json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8"))
+    payload = (json.dumps(message, ensure_ascii=False) + "\n").encode("utf-8")
+    with _SEND_LOCK:
+        _sock.sendall(payload)
 
 
 def _emit_output(text):
@@ -283,11 +289,17 @@ def _emit_output(text):
 
 
 def _call(tool, args):
-    _send({"type": "call", "tool": tool, "args": args})
-    line = _reader.readline()
-    if not line:
-        raise RuntimeError("the host closed the connection")
-    return json.loads(line)["value"]
+    with _CALL_LOCK:
+        _send({"type": "call", "tool": tool, "args": args})
+        line = _reader.readline()
+        if not line or not line.strip():
+            raise RuntimeError("the host closed the connection")
+        try:
+            parsed = json.loads(line)
+        except ValueError as err:
+            preview = line.strip()[:120]
+            raise RuntimeError(f"invalid tool bridge reply for {tool}: {err} ({preview!r})")
+        return parsed["value"]
 
 
 def json_parse(text):
@@ -1073,13 +1085,21 @@ pub(crate) fn pdf_read_tool(workspace_root: &Path, profile: Option<&Path>, args:
             if truncated {
                 text = text.chars().take(max_chars).collect();
             }
-            json!({
+            let needs_ocr = text.starts_with("[NEEDS OCR:") || text.trim().is_empty();
+            let mut result = json!({
                 "status": "ok",
                 "path": raw_path,
                 "text": text,
                 "chars": total_chars,
                 "truncated": truncated,
-            })
+            });
+            if needs_ocr {
+                result["needs_ocr"] = json!(true);
+                result["hint"] = json!(
+                    "This PDF appears to be scanned (no selectable text layer). Do NOT import pypdf or run tesseract — call pdf_extract_images(path, first_page=1, last_page=30) (returns {'page_count': int, 'images': [{'page': int, 'path': str, ...}]}) and vision_analyze(img['path'], question='...') directly inside execute_code."
+                );
+            }
+            result
         }
         Err(err) => json!({"error": err}),
     }
@@ -1121,12 +1141,69 @@ pub(crate) fn pdf_extract_images_tool(
     if !data.starts_with(b"%PDF-") {
         return json!({"error": "Not a valid PDF document (missing %PDF- header)"});
     }
+    let max_images = args
+        .get("max_images")
+        .and_then(Value::as_u64)
+        .map(|n| (n as usize).clamp(1, 50))
+        .unwrap_or(30);
     let pages_filter: Option<Vec<usize>> = match args.get("pages") {
-        None | Some(Value::Null) => None,
+        None | Some(Value::Null) => {
+            let lo = args
+                .get("first_page")
+                .or_else(|| args.get("start_page"))
+                .and_then(Value::as_u64);
+            let hi = args
+                .get("last_page")
+                .or_else(|| args.get("end_page"))
+                .and_then(Value::as_u64);
+            if lo.is_some() || hi.is_some() {
+                let start = lo.unwrap_or(1);
+                let end = hi.unwrap_or_else(|| start.saturating_add(max_images as u64 - 1));
+                if start == 0 || end < start {
+                    return json!({"error": "first_page/last_page must be positive 1-based page numbers with last_page >= first_page"});
+                }
+                let count = end.saturating_sub(start).saturating_add(1).min(500) as usize;
+                Some((0..count).map(|i| start as usize + i).collect())
+            } else {
+                None
+            }
+        }
         Some(Value::Number(n)) => match n.as_u64().filter(|&v| v > 0) {
             Some(v) => Some(vec![v as usize]),
             None => return json!({"error": "pages must contain positive 1-based page numbers"}),
         },
+        Some(Value::String(spec)) => {
+            let mut parsed = Vec::new();
+            for part in spec.split(',') {
+                let token = part.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                if let Some((a, b)) = token.split_once('-') {
+                    let (Ok(start), Ok(end)) =
+                        (a.trim().parse::<usize>(), b.trim().parse::<usize>())
+                    else {
+                        return json!({"error": "pages range string must look like '1-5' or '1,3,5-7'"});
+                    };
+                    if start == 0 || end < start {
+                        return json!({"error": "pages must contain positive 1-based page numbers with end >= start"});
+                    }
+                    let count = end.saturating_sub(start).saturating_add(1).min(500);
+                    for p in start..start + count {
+                        parsed.push(p);
+                    }
+                } else {
+                    let Ok(p) = token.parse::<usize>() else {
+                        return json!({"error": "pages range string must look like '1-5' or '1,3,5-7'"});
+                    };
+                    if p == 0 {
+                        return json!({"error": "pages must contain positive 1-based page numbers"});
+                    }
+                    parsed.push(p);
+                }
+            }
+            (!parsed.is_empty()).then_some(parsed)
+        }
         Some(Value::Array(arr)) => {
             let mut parsed = Vec::with_capacity(arr.len());
             for item in arr {
@@ -1139,11 +1216,6 @@ pub(crate) fn pdf_extract_images_tool(
         }
         Some(_) => return json!({"error": "pages must be a list of positive 1-based page numbers"}),
     };
-    let max_images = args
-        .get("max_images")
-        .and_then(Value::as_u64)
-        .map(|n| (n as usize).clamp(1, 50))
-        .unwrap_or(30);
 
     let dest_dir = if let Some(out_dir_raw) = args
         .get("out_dir")
@@ -2008,11 +2080,14 @@ pub(crate) fn call<'a>(
 ) -> BoxFuture<'a, Value> {
     Box::pin(async move {
         #[derive(serde::Deserialize)]
-        #[serde(deny_unknown_fields)]
         struct Args {
             code: Option<String>,
             #[serde(default)]
             reset: bool,
+            #[serde(default)]
+            timeout: Option<u64>,
+            #[serde(default)]
+            timeout_seconds: Option<u64>,
         }
         let args: Args = match serde_json::from_str(arguments) {
             Ok(args) => args,
@@ -2158,7 +2233,13 @@ pub(crate) fn call<'a>(
             }
         };
         kernel.clear_raw();
-        let timeout = Duration::from_secs(settings.code_timeout.unwrap_or(DEFAULT_TIMEOUT));
+        let max_timeout = settings.code_timeout.unwrap_or(DEFAULT_TIMEOUT);
+        let effective_timeout = args
+            .timeout
+            .or(args.timeout_seconds)
+            .map(|secs| secs.clamp(1, max_timeout))
+            .unwrap_or(max_timeout);
+        let timeout = Duration::from_secs(effective_timeout);
         let max_calls = settings
             .code_max_tool_calls
             .unwrap_or(DEFAULT_MAX_TOOL_CALLS);
@@ -3515,5 +3596,187 @@ mod tests {
         assert!(without_desc.contains("pdf_extract_images"));
         assert!(!without_desc.contains("- vision_analyze("));
         assert!(without_desc.contains("pdf_extract_images, http_request"));
+    }
+
+    #[test]
+    fn pdf_read_tool_adds_ocr_hint_for_scanned_pdf() {
+        let dir = tempfile::tempdir().unwrap();
+        let scanned_pdf =
+            b"%PDF-1.4\n1 0 obj\n<< /Length 0 >>\nstream\n\nendstream\nendobj\n%%EOF\n";
+        std::fs::write(dir.path().join("scan.pdf"), scanned_pdf).unwrap();
+
+        let out = pdf_read_tool(dir.path(), None, &json!({"path": "scan.pdf"}));
+        assert_eq!(out["status"], json!("ok"));
+        assert_eq!(out["needs_ocr"], json!(true));
+        let hint = out["hint"]
+            .as_str()
+            .expect("scanned pdf should return hint");
+        assert!(hint.contains("pdf_extract_images"), "{hint}");
+        assert!(hint.contains("vision_analyze"), "{hint}");
+    }
+
+    #[test]
+    fn pdf_extract_images_accepts_first_last_page_and_string_ranges() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = tempfile::tempdir().unwrap();
+
+        let jpeg = vec![
+            0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0xFF, 0xD9,
+        ];
+        let mut pdf = Vec::new();
+        pdf.extend_from_slice(b"%PDF-1.4\n");
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        pdf.extend_from_slice(
+            b"2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n",
+        );
+        pdf.extend_from_slice(
+            b"3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im1 5 0 R >> >> >>\nendobj\n",
+        );
+        pdf.extend_from_slice(
+            b"4 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /XObject << /Im2 6 0 R >> >> >>\nendobj\n",
+        );
+        pdf.extend_from_slice(
+            format!(
+                "5 0 obj\n<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                jpeg.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&jpeg);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n");
+        pdf.extend_from_slice(
+            format!(
+                "6 0 obj\n<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                jpeg.len()
+            )
+            .as_bytes(),
+        );
+        pdf.extend_from_slice(&jpeg);
+        pdf.extend_from_slice(b"\nendstream\nendobj\n%%EOF\n");
+        std::fs::write(dir.path().join("two.pdf"), &pdf).unwrap();
+
+        let r1 = pdf_extract_images_tool(
+            dir.path(),
+            Some(profile.path()),
+            &json!({"path": "two.pdf", "first_page": 2, "last_page": 2}),
+        );
+        assert_eq!(r1["status"], json!("ok"), "{r1:?}");
+        assert_eq!(r1["page_count"], json!(2));
+        assert_eq!(r1["images"].as_array().unwrap().len(), 1);
+        assert_eq!(r1["images"][0]["page"], json!(2));
+        assert!(r1["images"][0]["path"]
+            .as_str()
+            .unwrap()
+            .contains("page_002_img_"));
+
+        let r2 = pdf_extract_images_tool(
+            dir.path(),
+            Some(profile.path()),
+            &json!({"path": "two.pdf", "start_page": 1, "end_page": 1}),
+        );
+        assert_eq!(r2["images"].as_array().unwrap().len(), 1);
+        assert_eq!(r2["images"][0]["page"], json!(1));
+
+        let r3 = pdf_extract_images_tool(
+            dir.path(),
+            Some(profile.path()),
+            &json!({"path": "two.pdf", "pages": "1-2"}),
+        );
+        assert_eq!(r3["images"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn execute_code_accepts_optional_timeout_and_thread_safe_calls() {
+        let current_env: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("HERMES_PYTHON_ENGINE"))
+            .collect();
+        let Some(python) = interpreter(&current_env) else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonical().unwrap();
+        for i in 0..4 {
+            std::fs::write(ws.join(format!("f{i}.txt")), format!("payload-{i}\n")).unwrap();
+        }
+
+        // Verify concurrent ThreadPoolExecutor calls through `_call` never corrupt replies.
+        let mut kernel = spawn_tcp_python(&python, &["read_file"], &ws, current_env)
+            .await
+            .expect("TCP Python kernel");
+        let skills = SkillCatalog::default();
+        let policy = ToolPolicy::default();
+        let intent_ack = IntentAckContinuation::default();
+        let route = ModelRoute {
+            provider: Provider::OpenAi(
+                OpenAiProvider::new("http://127.0.0.1:1/v1", "test-key", Duration::from_secs(5))
+                    .unwrap(),
+            ),
+            provider_name: "openai",
+            model: "test-model".into(),
+        };
+        let options = test_turn_options(&ws, &policy, &intent_ack, Some(5));
+        let mut files = FileWorkspace::new(&ws, None);
+        let mut memory_turn = MemoryTurn::default();
+        let mut todo = TodoStore::default();
+        let mut approve = |_: ApprovalRequest| -> BoxFuture<'_, ApprovalDecision> {
+            Box::pin(async { ApprovalDecision::Approved })
+        };
+        let mut cx = ToolContext {
+            options: &options,
+            skills: &skills,
+            files: &mut files,
+            memory_turn: &mut memory_turn,
+            todo: &mut todo,
+            approve: &mut approve,
+            route: &route,
+            fallbacks: &[],
+            tool_output: None,
+        };
+        let cell = r#"
+from concurrent.futures import ThreadPoolExecutor
+from hermes_tools import read_file
+def fetch(i):
+    return read_file(f"f{i}.txt")["content"].strip()
+with ThreadPoolExecutor(max_workers=4) as pool:
+    results = list(pool.map(fetch, range(4)))
+print("|".join(results))
+"#;
+        let mut calls = 0usize;
+        let out = run_rpc_cell(
+            &mut kernel.reader,
+            &mut kernel.writer,
+            &kernel.tools,
+            cell,
+            &ws,
+            &mut cx,
+            Instant::now() + Duration::from_secs(15),
+            16,
+            &mut calls,
+        )
+        .await;
+        let _ = kernel.child.kill().await;
+        let payload = match out {
+            Cell::Done(payload) => payload,
+            _ => panic!("expected Cell::Done for concurrent cell"),
+        };
+        assert_eq!(payload["status"], json!("ok"), "{payload:?}");
+        assert_eq!(calls, 4);
+        let stdout = payload["stdout"].as_str().unwrap_or("");
+        for i in 0..4 {
+            assert!(stdout.contains(&format!("payload-{i}")), "{stdout}");
+        }
+
+        // Passing an optional `timeout` argument must no longer fail deserialization.
+        let res = call(
+            &mut cx,
+            &json!({"code": "", "timeout": 120, "extra_hint": true}).to_string(),
+        )
+        .await;
+        let err = res["error"].as_str().unwrap_or("");
+        assert!(
+            err.contains("No code provided"),
+            "timeout/extra fields should deserialize cleanly, got: {res:?}"
+        );
     }
 }
