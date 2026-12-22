@@ -82,11 +82,17 @@ impl ToolEnv {
         let terminal_env = options
             .terminal_env
             .map(crate::terminal::TerminalSettings::environment);
+        let python_engine = options
+            .terminal_env
+            .and_then(|settings| settings.python_engine.as_deref());
         Self {
             write_files: options.can_write_files(),
             terminal: options.can_run_terminal(),
             code_execution: options.can_execute_code(),
-            embedded_python: crate::execute_code::uses_embedded_python(terminal_env.as_deref()),
+            embedded_python: crate::execute_code::uses_embedded_python(
+                terminal_env.as_deref(),
+                python_engine,
+            ),
             no_code_approval: options.approval_timeout_secs.is_none(),
             delegation: options
                 .delegation
@@ -224,7 +230,10 @@ fn terminal_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFutur
                         .options
                         .terminal_env
                         .map(terminal::TerminalSettings::environment);
-                    if crate::execute_code::uses_embedded_python(env.as_deref()) {
+                    if crate::execute_code::uses_embedded_python(
+                        env.as_deref(),
+                        settings.python_engine.as_deref(),
+                    ) {
                         return blocked_package_install_response();
                     }
                 }
@@ -271,7 +280,10 @@ pub(crate) async fn terminal_argv_call(cx: &mut ToolContext<'_, '_>, args: &str)
                     .options
                     .terminal_env
                     .map(terminal::TerminalSettings::environment);
-                if crate::execute_code::uses_embedded_python(env.as_deref()) {
+                if crate::execute_code::uses_embedded_python(
+                    env.as_deref(),
+                    settings.python_engine.as_deref(),
+                ) {
                     return blocked_package_install_response();
                 }
             }
@@ -421,7 +433,11 @@ fn browser_exec_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxF
             Some(browser) => {
                 let task = cx.options.state_key();
                 let vision_native = cx.options.vision.is_some_and(|v| v.native);
-                browser_exec::call(browser, task, vision_native, args).await
+                let python_engine = cx
+                    .options
+                    .terminal_env
+                    .and_then(|settings| settings.python_engine.as_deref());
+                browser_exec::call(browser, task, vision_native, python_engine, args).await
             }
             None => json!({"error": format!("Unknown tool: {BROWSER_EXEC}")}),
         }

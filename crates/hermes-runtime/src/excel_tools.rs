@@ -456,7 +456,54 @@ pub(crate) fn xlsx_write(workspace_root: &Path, profile: Option<&Path>, args: &V
         Ok(p) => p,
         Err(err) => return json!({"error": err}),
     };
-    let specs = match parse_sheet_specs(&args["sheets"]) {
+    let normalized_sheets;
+    let sheets_value = if args["sheets"].is_null() {
+        let shorthand = args
+            .get("rows")
+            .filter(|v| !v.is_null())
+            .or_else(|| args.get("data").filter(|v| !v.is_null()));
+        if let Some(sheet_rows) = shorthand {
+            let name = args
+                .get("sheet_name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Sheet1");
+            let mut spec = json!({
+                "name": name,
+                "rows": sheet_rows,
+            });
+            if let Some(headers) = args.get("headers").filter(|v| !v.is_null()) {
+                spec["headers"] = headers.clone();
+            }
+            normalized_sheets = Value::Array(vec![spec]);
+            &normalized_sheets
+        } else {
+            &args["sheets"]
+        }
+    } else if args["sheets"]
+        .as_array()
+        .is_some_and(|arr| !arr.is_empty() && arr[0].is_array())
+    {
+        let name = args
+            .get("sheet_name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Sheet1");
+        let mut spec = json!({
+            "name": name,
+            "rows": args["sheets"],
+        });
+        if let Some(headers) = args.get("headers").filter(|v| !v.is_null()) {
+            spec["headers"] = headers.clone();
+        }
+        normalized_sheets = Value::Array(vec![spec]);
+        &normalized_sheets
+    } else {
+        &args["sheets"]
+    };
+    let specs = match parse_sheet_specs(sheets_value) {
         Ok(s) => s,
         Err(err) => return json!({"error": err}),
     };
@@ -597,5 +644,62 @@ mod tests {
             }),
         );
         assert!(blocked_store_sibling["error"].as_str().is_some());
+    }
+
+    #[test]
+    fn xlsx_write_supports_sheet_name_rows_data_and_2d_list_shorthands() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. rows + headers + sheet_name (no `sheets` key)
+        let w1 = xlsx_write(
+            dir.path(),
+            None,
+            &json!({
+                "path": "by_rows.xlsx",
+                "sheet_name": "Data",
+                "headers": ["Name", "Count"],
+                "rows": [["Alpha", 1], ["Beta", 2]],
+            }),
+        );
+        assert!(w1.get("error").is_none(), "{w1}");
+        let r1 = xlsx_read(dir.path(), None, &json!({"path": "by_rows.xlsx"}));
+        assert_eq!(r1["sheet_names"], json!(["Data"]));
+        assert_eq!(
+            r1["sheets"]["Data"],
+            json!([["Name", "Count"], ["Alpha", 1.0], ["Beta", 2.0]])
+        );
+
+        // 2. data + sheet_name
+        let w2 = xlsx_write(
+            dir.path(),
+            None,
+            &json!({
+                "path": "by_data.xlsx",
+                "sheet_name": "Summary",
+                "data": [["K", "V"], ["Total", 42]],
+            }),
+        );
+        assert!(w2.get("error").is_none(), "{w2}");
+        let r2 = xlsx_read(dir.path(), None, &json!({"path": "by_data.xlsx"}));
+        assert_eq!(r2["sheet_names"], json!(["Summary"]));
+        assert_eq!(
+            r2["sheets"]["Summary"],
+            json!([["K", "V"], ["Total", 42.0]])
+        );
+
+        // 3. 2D list passed directly in `sheets` + `sheet_name`
+        let w3 = xlsx_write(
+            dir.path(),
+            None,
+            &json!({
+                "path": "by_2d.xlsx",
+                "sheet_name": "Flat",
+                "sheets": [["X", "Y"], [3, 4]],
+            }),
+        );
+        assert!(w3.get("error").is_none(), "{w3}");
+        let r3 = xlsx_read(dir.path(), None, &json!({"path": "by_2d.xlsx"}));
+        assert_eq!(r3["sheet_names"], json!(["Flat"]));
+        assert_eq!(r3["sheets"]["Flat"], json!([["X", "Y"], [3.0, 4.0]]));
     }
 }

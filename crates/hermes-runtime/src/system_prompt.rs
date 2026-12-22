@@ -342,7 +342,8 @@ pub(crate) fn build(inputs: &Inputs<'_>) -> String {
     volatile.push(profile_line(inputs.profile));
     volatile.push(timestamp_lines(inputs));
     let rustpython_active = inputs.embedded_python && has("execute_code");
-    let environment = environment_hints(inputs.gates, inputs.profile, rustpython_active);
+    let environment =
+        environment_hints(inputs.gates, inputs.profile, inputs.root, rustpython_active);
     if !environment.is_empty() {
         volatile.push(format!(
             "{}\n\n{environment}\n\n{}",
@@ -1032,6 +1033,7 @@ Python execution (`execute_code`): embedded sandboxed RustPython 3 interpreter (
 fn environment_hints(
     gates: &PromptGates,
     profile: Option<&Path>,
+    root: &Path,
     rustpython_active: bool,
 ) -> String {
     let mut hints: Vec<String> = Vec::new();
@@ -1056,11 +1058,19 @@ fn environment_hints(
     if let Some(home) = home {
         lines.push(format!("User home directory: {home}"));
     }
-    let cwd = std::env::var("TERMINAL_CWD")
-        .ok()
-        .filter(|dir| Path::new(dir).is_absolute())
-        .map(PathBuf::from)
-        .or_else(|| std::env::current_dir().ok());
+    let cwd = if root.is_absolute() {
+        Some(root.to_path_buf())
+    } else if !root.as_os_str().is_empty() {
+        root.canonical()
+            .ok()
+            .or_else(|| std::env::current_dir().ok().map(|dir| dir.join(root)))
+    } else {
+        std::env::var("TERMINAL_CWD")
+            .ok()
+            .filter(|dir| Path::new(dir).is_absolute())
+            .map(PathBuf::from)
+            .or_else(|| std::env::current_dir().ok())
+    };
     if let Some(cwd) = cwd {
         lines.push(format!("Current working directory: {}", cwd.display()));
     }
@@ -1282,5 +1292,33 @@ mod tests {
             embedded_python: true,
         });
         assert!(!prompt_no_tool.contains(RUSTPYTHON_RUNTIME_HINT));
+    }
+
+    #[test]
+    fn environment_hints_reports_inputs_root_as_current_working_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonical().unwrap();
+        assert_ne!(ws, std::env::current_dir().unwrap());
+        let gates = PromptGates::default();
+        let tools = BTreeSet::from(["read_file".to_owned()]);
+        let prompt = build(&Inputs {
+            model: "test-model",
+            provider: "test",
+            tools: &tools,
+            gates: &gates,
+            profile: None,
+            root: &ws,
+            soul: None,
+            memory_guidance: None,
+            project_context: None,
+            skills_prompt: None,
+            pinned_skills: None,
+            memory_blocks: Vec::new(),
+            embedded_python: false,
+        });
+        assert!(
+            prompt.contains(&format!("Current working directory: {}", ws.display())),
+            "expected prompt to report inputs.root as CWD"
+        );
     }
 }
