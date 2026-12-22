@@ -126,6 +126,11 @@ pub struct TerminalSettings {
     /// that must never be passed into `terminal` or `execute_code` child environments.
     #[serde(default)]
     pub withheld_env: Vec<String>,
+    /// `code_execution.python_engine` (or profile `.env` `HERMES_PYTHON_ENGINE`):
+    /// `auto` (default), `system`/`cpython` (strict system Python, no RustPython fallback),
+    /// or `embedded`/`rustpython` (force built-in RustPython).
+    #[serde(default)]
+    pub python_engine: Option<String>,
 }
 
 impl Default for TerminalSettings {
@@ -141,6 +146,7 @@ impl Default for TerminalSettings {
             no_auto_source_bashrc: false,
             local_persistent: true,
             withheld_env: Vec::new(),
+            python_engine: None,
         }
     }
 }
@@ -340,6 +346,11 @@ impl TerminalSettings {
                 std::env::var("TERMINAL_LOCAL_PERSISTENT").ok().as_deref(),
             ),
             withheld_env,
+            python_engine: section["python_engine"]
+                .as_str()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
         }
     }
 

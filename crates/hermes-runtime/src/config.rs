@@ -1941,6 +1941,13 @@ pub fn load_chat_settings(home: Option<&Path>) -> Result<ChatSettings, String> {
     settings.clarify_timeout_secs = clarify_timeout(&config);
     settings.prompt.memory_tool = settings.tools.allows("memory");
     settings.terminal_env = crate::terminal::TerminalSettings::from_config(&config);
+    if let Some(engine) = secrets
+        .get("HERMES_PYTHON_ENGINE")
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        settings.terminal_env.python_engine = Some(engine.to_owned());
+    }
     settings.approvals =
         crate::approval_policy::ApprovalSettings::from_config(&config).with_profile_dir(home);
     settings.delegation = crate::delegation::DelegationSettings::from_config(&config, &secrets);
@@ -3672,5 +3679,34 @@ timeouts:
             Some(DEFAULT_MODEL_TIMEOUT_SECS)
         );
         assert!(settings.streaming);
+    }
+
+    #[test]
+    fn python_engine_reads_config_and_allows_profile_env_override() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.yaml"),
+            "code_execution:\n  python_engine: \" system \"\n",
+        )
+        .unwrap();
+        let settings = load_chat_settings(Some(dir.path())).unwrap();
+        assert_eq!(
+            settings.terminal_env.python_engine.as_deref(),
+            Some("system")
+        );
+
+        std::fs::write(dir.path().join(".env"), "HERMES_PYTHON_ENGINE= cpython \n").unwrap();
+        let settings = load_chat_settings(Some(dir.path())).unwrap();
+        assert_eq!(
+            settings.terminal_env.python_engine.as_deref(),
+            Some("cpython")
+        );
+
+        std::fs::write(dir.path().join(".env"), "HERMES_PYTHON_ENGINE=   \n").unwrap();
+        let settings = load_chat_settings(Some(dir.path())).unwrap();
+        assert_eq!(
+            settings.terminal_env.python_engine.as_deref(),
+            Some("system")
+        );
     }
 }

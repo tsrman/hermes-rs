@@ -797,6 +797,9 @@ async fn run_child_inner(spec: ChildRunSpec<'_>, family: &Family<'_>) -> ChildRu
                 .terminal_env
                 .map(crate::terminal::TerminalSettings::environment)
                 .as_deref(),
+            parent
+                .terminal_env
+                .and_then(|settings| settings.python_engine.as_deref()),
         );
     let prompt = child_system_prompt(workspace, child_embedded_python);
     let options = TurnOptions {

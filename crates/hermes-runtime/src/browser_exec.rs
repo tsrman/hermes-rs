@@ -19,6 +19,7 @@ use tokio::sync::oneshot;
 use crate::browser_cdp::{private_guard, redact_method_result, resolve_endpoint, BrowserSettings};
 use crate::browser_supervisor::{self, CdpSupervisor};
 use crate::browser_url_policy::{literal_targets_metadata, url_blocked, url_literals};
+use crate::paths::PathExt;
 use crate::providers::oauth::base64_encode;
 use crate::redact::redact_sensitive_text;
 
@@ -96,22 +97,51 @@ fn is_windows_store_python_stub(path: &Path) -> bool {
     lower.contains("\\microsoft\\windowsapps\\") || lower.contains("/microsoft/windowsapps/")
 }
 
-fn embedded_engine_requested() -> bool {
-    #[cfg(any(windows, feature = "embedded-python"))]
-    {
-        std::env::var("HERMES_PYTHON_ENGINE").ok().is_some_and(|v| {
-            v.eq_ignore_ascii_case("embedded") || v.eq_ignore_ascii_case("rustpython")
-        })
+fn is_same_executable(candidate: &Path, host_exe: &Path) -> bool {
+    if candidate == host_exe {
+        return true;
     }
-    #[cfg(not(any(windows, feature = "embedded-python")))]
-    {
-        false
+    match (candidate.canonical(), host_exe.canonical()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
-fn detect_system_python_bin() -> Option<PathBuf> {
-    if embedded_engine_requested() {
+fn is_runnable_browser_python(candidate: &Path, host_exe: Option<&Path>) -> bool {
+    if !candidate.is_file() || is_windows_store_python_stub(candidate) {
+        return false;
+    }
+    if host_exe.is_some_and(|host| is_same_executable(candidate, host)) {
+        return false;
+    }
+    std::process::Command::new(candidate)
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn detect_system_python_bin(policy: crate::execute_code::PythonEnginePolicy) -> Option<PathBuf> {
+    if policy == crate::execute_code::PythonEnginePolicy::Embedded {
         return None;
+    }
+    let host_exe = std::env::current_exe().ok();
+    let venv_rel_candidates: &[&str] = if cfg!(windows) {
+        &["Scripts\\python.exe", "python.exe"]
+    } else {
+        &["bin/python", "bin/python3"]
+    };
+    for name in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Some(prefix) = std::env::var_os(name) {
+            let root = Path::new(&prefix);
+            for rel in venv_rel_candidates {
+                let candidate = root.join(rel);
+                if is_runnable_browser_python(&candidate, host_exe.as_deref()) {
+                    return Some(candidate);
+                }
+            }
+        }
     }
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let names: &[&str] = if cfg!(windows) {
@@ -121,22 +151,37 @@ fn detect_system_python_bin() -> Option<PathBuf> {
     };
     for name in names {
         for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join(name);
-            if !candidate.is_file() || is_windows_store_python_stub(&candidate) {
+            if dir.as_os_str().is_empty() {
                 continue;
             }
-            if std::process::Command::new(&candidate)
-                .arg("--version")
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
-            {
+            let candidate = dir.join(name);
+            if is_runnable_browser_python(&candidate, host_exe.as_deref()) {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+fn missing_browser_python_error(
+    policy: crate::execute_code::PythonEnginePolicy,
+) -> Option<&'static str> {
+    match policy {
+        crate::execute_code::PythonEnginePolicy::System => Some(
+            "No runnable system Python interpreter was found for browser_exec. Embedded RustPython fallback is disabled by HERMES_PYTHON_ENGINE=system (or code_execution.python_engine: system).",
+        ),
+        #[cfg(not(any(windows, feature = "embedded-python")))]
+        crate::execute_code::PythonEnginePolicy::Embedded => Some(
+            "Embedded RustPython is not compiled into this binary. Unset HERMES_PYTHON_ENGINE to use system Python, or rebuild with --features embedded-python.",
+        ),
+        #[cfg(not(any(windows, feature = "embedded-python")))]
+        crate::execute_code::PythonEnginePolicy::Auto => Some(
+            "No system Python interpreter (python3/python) found for browser_exec. Install Python or use browser_cdp directly.",
+        ),
+        #[cfg(any(windows, feature = "embedded-python"))]
+        crate::execute_code::PythonEnginePolicy::Embedded
+        | crate::execute_code::PythonEnginePolicy::Auto => None,
+    }
 }
 
 fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -669,6 +714,7 @@ pub(crate) async fn call(
     settings: &BrowserSettings,
     task_id: &str,
     vision_native: bool,
+    python_engine: Option<&str>,
     arguments: &str,
 ) -> Value {
     let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
@@ -722,7 +768,11 @@ pub(crate) async fn call(
         return json!({"error": format!("Failed to prepare artifact dir: {err}")});
     }
 
-    let Some(python) = detect_system_python_bin() else {
+    let engine_policy = crate::execute_code::python_engine_policy(None, python_engine);
+    let Some(python) = detect_system_python_bin(engine_policy) else {
+        if let Some(err) = missing_browser_python_error(engine_policy) {
+            return json!({ "error": err });
+        }
         #[cfg(any(windows, feature = "embedded-python"))]
         {
             return embedded_runner::run_in_embedded_python(
@@ -1134,6 +1184,7 @@ mod tests {
             &settings,
             "exec-block-test",
             false,
+            None,
             r#"{"code": "goto_url('http://127.0.0.1:8080/admin')"}"#,
         )
         .await;
@@ -1205,6 +1256,7 @@ mod tests {
             &settings,
             "exec-mock-test",
             false,
+            None,
             r#"{"code": "info = js('document.title')\nprint('TITLE=' + str(info))\ntry:\n    cdp('Page.navigate', {'url': 'http://' + '169.254.169.254/latest'})\nexcept Exception as e:\n    print('META_BLOCKED=' + str(e))"}"#,
         )
         .await;
@@ -1336,5 +1388,15 @@ except Exception as e:
 
         browser_supervisor::stop("exec-embedded-test").await;
         server.abort();
+    }
+
+    #[test]
+    fn strict_system_python_policy_disables_embedded_fallback_in_browser_exec() {
+        assert!(
+            missing_browser_python_error(crate::execute_code::PythonEnginePolicy::System).is_some()
+        );
+        assert!(
+            detect_system_python_bin(crate::execute_code::PythonEnginePolicy::Embedded).is_none()
+        );
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "hermes-cli"
-version = "0.7.55"
+version = "0.7.56"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

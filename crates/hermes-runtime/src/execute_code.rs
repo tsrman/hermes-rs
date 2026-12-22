@@ -3,13 +3,17 @@
 //! Backends share the exact same cell protocol, persistent session globals, approvals,
 //! redaction, output limits, and `hermes_tools` API:
 //! - When a system Python (`VIRTUAL_ENV` / `CONDA_PREFIX`, or `python3` on Unix / `python.exe` on
-//!   Windows) is available and `HERMES_PYTHON_ENGINE` is not set to `embedded`/`rustpython`:
-//!   one persistent Python subprocess lives per conversation (fd-3 Unix socketpair on Unix;
-//!   token-authenticated loopback TCP + Win32 Job Object on Windows).
-//! - When no system Python is available (or when `HERMES_PYTHON_ENGINE=embedded|rustpython`),
-//!   on Windows and on Unix builds compiled with `--features embedded-python`: an embedded
-//!   **RustPython** interpreter with frozen stdlib runs with zero external dependencies. Default
-//!   Linux and macOS builds omit RustPython and use system `python3`.
+//!   Windows) is available and `HERMES_PYTHON_ENGINE` / `code_execution.python_engine` is not set
+//!   to `embedded`/`rustpython`: one persistent Python subprocess lives per conversation (fd-3
+//!   Unix socketpair on Unix; token-authenticated loopback TCP + Win32 Job Object on Windows).
+//! - When `HERMES_PYTHON_ENGINE=system|cpython` (or `code_execution.python_engine: system`),
+//!   strict mode applies: if no runnable system Python is found, `execute_code` fails closed with
+//!   an explicit error instead of falling back to embedded RustPython.
+//! - Otherwise, when no system Python is available (or when
+//!   `HERMES_PYTHON_ENGINE=embedded|rustpython`), on Windows and on Unix builds compiled with
+//!   `--features embedded-python`: an embedded **RustPython** interpreter with frozen stdlib runs
+//!   with zero external dependencies. Default Linux and macOS builds omit RustPython and use
+//!   system `python3`.
 //!
 //! All backends also expose native pure-Rust Office/Document/HTTP helpers (`xlsx_read`,
 //! `xlsx_write`, `docx_read`, `docx_write`, `pptx_read`, `pptx_write`, `pdf_read`,
@@ -132,11 +136,11 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
                 ""
             };
             text.push_str(&format!(
-                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None): pure-Rust extraction of embedded page images (JPEG/PNG) from scanned PDFs into `<profile>/cache/images/` (or workspace `out_dir`); returns `{{'status': 'ok', 'page_count': int, 'images': [{{'page': int, 'path': str, 'width': int, 'height': int, ...}}]}}` — iterate `for img in res['images']: vision_analyze(img['path'], ...)` (do NOT install `pypdf` or run `tesseract`).{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
+                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets=None, rows=None, sheet_name=None, headers=None): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (`sheets={{'Sheet1': [[...]]}}` or `[{{'name': 'Sheet1', 'headers': [...], 'rows': [[...]]}}]`, or `rows=[[...]], sheet_name='...'`; formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None): pure-Rust extraction of embedded page images (JPEG/PNG) from scanned PDFs into `<profile>/cache/images/` (or workspace `out_dir`); returns `{{'status': 'ok', 'page_count': int, 'images': [{{'page': int, 'path': str, 'width': int, 'height': int, ...}}]}}` — iterate `for img in res['images']: vision_analyze(img['path'], ...)` (do NOT install `pypdf` or run `tesseract`).{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
             ));
         } else if cfg!(windows) {
             text.push_str(
-                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images`. `pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None)` returns `{'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
+                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images`. `xlsx_write(path, sheets={'Sheet1': [[...]]})` also accepts `rows=[[...]], sheet_name='...'`. `pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None)` returns `{'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
             );
         }
         function["description"] = Value::String(text);
@@ -157,7 +161,7 @@ fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
         ("terminal", "def terminal(command, timeout=None, workdir=None):\n    return _call('terminal', {'command': command, 'timeout': timeout, 'workdir': workdir})\n"),
         ("vision_analyze", "def vision_analyze(image_url, question='Describe this image in detail.', region=None):\n    return _call('vision_analyze', {'image_url': image_url, 'question': question, 'region': region})\n"),
         ("xlsx_read", "def xlsx_read(path, sheet=None, max_rows=5000):\n    return _call('xlsx_read', {'path': path, 'sheet': sheet, 'max_rows': max_rows})\n"),
-        ("xlsx_write", "def xlsx_write(path, sheets):\n    return _call('xlsx_write', {'path': path, 'sheets': sheets})\n"),
+        ("xlsx_write", "def xlsx_write(path, sheets=None, rows=None, data=None, sheet_name=None, headers=None, autofit=True, freeze_header=True):\n    if sheets is None:\n        sheet_rows = rows if rows is not None else data\n        if sheet_rows is not None:\n            spec = {'name': sheet_name or 'Sheet1', 'rows': sheet_rows, 'autofit': autofit, 'freeze_header': freeze_header}\n            if headers is not None:\n                spec['headers'] = headers\n            sheets = [spec]\n    elif isinstance(sheets, list) and sheets and isinstance(sheets[0], list):\n        spec = {'name': sheet_name or 'Sheet1', 'rows': sheets, 'autofit': autofit, 'freeze_header': freeze_header}\n        if headers is not None:\n            spec['headers'] = headers\n        sheets = [spec]\n    return _call('xlsx_write', {'path': path, 'sheets': sheets, 'rows': rows, 'data': data, 'sheet_name': sheet_name, 'headers': headers})\n"),
         ("docx_read", "def docx_read(path, max_paragraphs=5000):\n    return _call('docx_read', {'path': path, 'max_paragraphs': max_paragraphs})\n"),
         ("docx_write", "def docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None):\n    return _call('docx_write', {'path': path, 'content': content, 'title': title, 'subtitle': subtitle, 'blocks': blocks, 'author': author})\n"),
         ("pptx_read", "def pptx_read(path, max_slides=200):\n    return _call('pptx_read', {'path': path, 'max_slides': max_slides})\n"),
@@ -597,37 +601,133 @@ async fn spawn_embedded(
     EmbeddedKernel::spawn(tools, env, profile_dir).map(SessionKernel::Embedded)
 }
 
-fn requested_embedded_engine(env: &[(String, String)]) -> bool {
-    let engine = env
-        .iter()
-        .find(|(key, _)| key.eq_ignore_ascii_case("HERMES_PYTHON_ENGINE"))
-        .map(|(_, value)| value.clone())
-        .or_else(|| std::env::var("HERMES_PYTHON_ENGINE").ok());
-    engine
-        .as_deref()
-        .is_some_and(|v| v.eq_ignore_ascii_case("embedded") || v.eq_ignore_ascii_case("rustpython"))
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PythonEnginePolicy {
+    Auto,
+    Embedded,
+    System,
+}
+
+fn parse_python_engine_policy(raw: &str) -> PythonEnginePolicy {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("embedded") || trimmed.eq_ignore_ascii_case("rustpython") {
+        PythonEnginePolicy::Embedded
+    } else if trimmed.eq_ignore_ascii_case("system") || trimmed.eq_ignore_ascii_case("cpython") {
+        PythonEnginePolicy::System
+    } else {
+        PythonEnginePolicy::Auto
+    }
+}
+
+/// Resolves the active Python engine policy with precedence:
+/// 1. Non-empty `HERMES_PYTHON_ENGINE` in `env` (when provided)
+/// 2. Non-empty `HERMES_PYTHON_ENGINE` in the process environment
+/// 3. Non-empty `configured` (`code_execution.python_engine` or profile `.env`)
+/// 4. [`PythonEnginePolicy::Auto`]
+pub(crate) fn python_engine_policy(
+    env: Option<&[(String, String)]>,
+    configured: Option<&str>,
+) -> PythonEnginePolicy {
+    let from_env = env.and_then(|vars| {
+        vars.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("HERMES_PYTHON_ENGINE"))
+            .map(|(_, value)| value.trim())
+            .filter(|value| !value.is_empty())
+    });
+    if let Some(raw) = from_env {
+        return parse_python_engine_policy(raw);
+    }
+    if let Ok(raw) = std::env::var("HERMES_PYTHON_ENGINE") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return parse_python_engine_policy(trimmed);
+        }
+    }
+    if let Some(raw) = configured.map(str::trim).filter(|value| !value.is_empty()) {
+        return parse_python_engine_policy(raw);
+    }
+    PythonEnginePolicy::Auto
+}
+
+#[cfg(windows)]
+const STRICT_SYSTEM_PYTHON_MISSING_ERROR: &str = "No runnable system Python (python.exe/python3.exe) was found on PATH or in the active VIRTUAL_ENV / CONDA_PREFIX (Microsoft Store stubs under WindowsApps are ignored). Embedded RustPython fallback is disabled by HERMES_PYTHON_ENGINE=system (or code_execution.python_engine: system).";
+#[cfg(not(windows))]
+const STRICT_SYSTEM_PYTHON_MISSING_ERROR: &str = "No runnable system Python (python3) was found on PATH or in the active VIRTUAL_ENV / CONDA_PREFIX. Embedded RustPython fallback is disabled by HERMES_PYTHON_ENGINE=system (or code_execution.python_engine: system).";
+
+#[cfg(not(any(windows, feature = "embedded-python")))]
+const EMBEDDED_NOT_COMPILED_ERROR: &str = "Embedded RustPython is not compiled into this binary. Unset HERMES_PYTHON_ENGINE to use system python3, or rebuild with --features embedded-python.";
+#[cfg(not(any(windows, feature = "embedded-python")))]
+const AUTO_SYSTEM_PYTHON_MISSING_ERROR: &str =
+    "No python3 was found on PATH (or in the active VIRTUAL_ENV / CONDA_PREFIX).";
+
+#[derive(Debug, Eq, PartialEq)]
+enum EngineSelection {
+    System(PathBuf),
+    #[cfg(any(windows, feature = "embedded-python"))]
+    Embedded,
+    Error(&'static str),
+}
+
+fn select_engine(env: &[(String, String)], configured: Option<&str>) -> EngineSelection {
+    match python_engine_policy(Some(env), configured) {
+        PythonEnginePolicy::Embedded => {
+            #[cfg(any(windows, feature = "embedded-python"))]
+            {
+                EngineSelection::Embedded
+            }
+            #[cfg(not(any(windows, feature = "embedded-python")))]
+            {
+                EngineSelection::Error(EMBEDDED_NOT_COMPILED_ERROR)
+            }
+        }
+        PythonEnginePolicy::System => match find_system_python(env) {
+            Some(python) => EngineSelection::System(python),
+            None => EngineSelection::Error(STRICT_SYSTEM_PYTHON_MISSING_ERROR),
+        },
+        PythonEnginePolicy::Auto => match find_system_python(env) {
+            Some(python) => EngineSelection::System(python),
+            None => {
+                #[cfg(any(windows, feature = "embedded-python"))]
+                {
+                    EngineSelection::Embedded
+                }
+                #[cfg(not(any(windows, feature = "embedded-python")))]
+                {
+                    EngineSelection::Error(AUTO_SYSTEM_PYTHON_MISSING_ERROR)
+                }
+            }
+        },
+    }
 }
 
 /// Whether `execute_code` will use the embedded RustPython sandbox kernel for the given
-/// environment (or the current process environment when `env` is `None`).
+/// environment (or the current process environment when `env` is `None`) and optional
+/// `code_execution.python_engine` setting.
 ///
 /// On Windows and on builds compiled with `--features embedded-python`, returns `true` when
-/// `HERMES_PYTHON_ENGINE=embedded|rustpython` or when no system Python (`VIRTUAL_ENV`/
-/// `CONDA_PREFIX`, `python3` on Unix, or `python.exe`/`python3.exe` on Windows) is found.
-/// Always `false` on builds without embedded RustPython (default Linux and macOS builds).
-pub(crate) fn uses_embedded_python(env: Option<&[(String, String)]>) -> bool {
+/// `HERMES_PYTHON_ENGINE=embedded|rustpython` or when policy is `auto` and no system Python
+/// (`VIRTUAL_ENV`/`CONDA_PREFIX`, `python3` on Unix, or `python.exe`/`python3.exe` on Windows)
+/// is found. Always `false` under strict `system`/`cpython` mode or on builds without embedded
+/// RustPython (default Linux and macOS builds).
+pub(crate) fn uses_embedded_python(
+    env: Option<&[(String, String)]>,
+    configured: Option<&str>,
+) -> bool {
     #[cfg(not(any(windows, feature = "embedded-python")))]
     {
-        let _ = env;
+        let _ = (env, configured);
         false
     }
     #[cfg(any(windows, feature = "embedded-python"))]
     {
         match env {
-            Some(env) => interpreter(env).is_none(),
+            Some(env) => matches!(select_engine(env, configured), EngineSelection::Embedded),
             None => {
                 let current: Vec<(String, String)> = std::env::vars().collect();
-                interpreter(&current).is_none()
+                matches!(
+                    select_engine(&current, configured),
+                    EngineSelection::Embedded
+                )
             }
         }
     }
@@ -668,17 +768,14 @@ fn is_runnable_system_python(candidate: &Path, host_exe: Option<&Path>) -> bool 
 }
 
 /// The system Python interpreter: the active virtual environment's, else `python3` (Unix) or
-/// `python.exe`/`python3.exe` (Windows) on `PATH`. Returns `None` when `HERMES_PYTHON_ENGINE`
-/// forces embedded RustPython or when no runnable system Python exists.
-fn interpreter(env: &[(String, String)]) -> Option<PathBuf> {
+/// `python.exe`/`python3.exe` (Windows) on `PATH`. Returns `None` when no runnable system Python
+/// exists.
+fn find_system_python(env: &[(String, String)]) -> Option<PathBuf> {
     let var = |name: &str| {
         env.iter()
             .find(|(key, _)| key.eq_ignore_ascii_case(name))
             .map(|(_, value)| value.clone())
     };
-    if requested_embedded_engine(env) {
-        return None;
-    }
     let host_exe = std::env::current_exe().ok();
     let venv_rel_candidates: &[&str] = if cfg!(windows) {
         &["Scripts\\python.exe", "python.exe"]
@@ -2117,7 +2214,7 @@ pub(crate) fn call<'a>(
         let directory = crate::terminal::session_directory(&session, &root);
         let tools = sandbox_tools(&ToolEnv::from_options(cx.options));
         let env = settings.environment();
-        let will_use_embedded = uses_embedded_python(Some(&env));
+        let will_use_embedded = uses_embedded_python(Some(&env), settings.python_engine.as_deref());
         let skip_upfront_approval = will_use_embedded
             && !crate::paths::is_broad_unsafe_workspace(&directory)
             && match cx.options.approval_policy {
@@ -2160,64 +2257,47 @@ pub(crate) fn call<'a>(
         let reused = existing.is_some();
         let mut kernel = match existing {
             Some(kernel) => kernel,
-            None => {
-                #[cfg(unix)]
-                {
-                    if let Some(python) = interpreter(&env) {
+            None => match select_engine(&env, settings.python_engine.as_deref()) {
+                EngineSelection::System(python) => {
+                    #[cfg(unix)]
+                    {
                         match spawn_unix(&python, &tools, &directory, env).await {
                             Ok(k) => SessionKernel::Unix(Box::new(k)),
                             Err(message) => {
                                 return json!({"status": "error", "error": format!("The kernel could not start: {message}"), "tool_calls_made": 0, "duration_seconds": 0});
                             }
                         }
-                    } else {
-                        #[cfg(any(windows, feature = "embedded-python"))]
-                        {
-                            let profile_dir = cx.options.profile.map(Path::to_path_buf);
-                            match spawn_embedded(&tools, &directory, env, profile_dir).await {
-                                Ok(k) => k,
-                                Err(message) => {
-                                    return json!({"status": "error", "error": format!("The embedded Python kernel could not start: {message}"), "tool_calls_made": 0, "duration_seconds": 0});
-                                }
-                            }
-                        }
-                        #[cfg(not(any(windows, feature = "embedded-python")))]
-                        {
-                            let message = if requested_embedded_engine(&env) {
-                                "Embedded RustPython is not compiled into this binary. Unset HERMES_PYTHON_ENGINE to use system python3, or rebuild with --features embedded-python."
-                            } else {
-                                "No python3 was found on PATH (or in the active VIRTUAL_ENV / CONDA_PREFIX)."
-                            };
-                            return json!({"status": "error", "error": message, "tool_calls_made": 0, "duration_seconds": 0});
-                        }
                     }
-                }
-                #[cfg(windows)]
-                {
-                    if let Some(python) = interpreter(&env) {
+                    #[cfg(windows)]
+                    {
+                        let strict_system =
+                            python_engine_policy(Some(&env), settings.python_engine.as_deref())
+                                == PythonEnginePolicy::System;
                         match spawn_tcp_python(&python, &tools, &directory, env).await {
                             Ok(k) => SessionKernel::WindowsTcp(Box::new(k)),
                             Err(message) => {
+                                let hint = if strict_system {
+                                    "Embedded RustPython fallback is disabled by HERMES_PYTHON_ENGINE=system (or code_execution.python_engine: system)."
+                                } else {
+                                    "Set HERMES_PYTHON_ENGINE=embedded to use the built-in RustPython kernel."
+                                };
                                 return json!({
                                     "status": "error",
-                                    "error": format!("The Python kernel ({}) could not start: {message}. Set HERMES_PYTHON_ENGINE=embedded to use the built-in RustPython kernel.", python.display()),
+                                    "error": format!("The Python kernel ({}) could not start: {message}. {hint}", python.display()),
                                     "tool_calls_made": 0,
                                     "duration_seconds": 0,
                                 });
                             }
                         }
-                    } else {
-                        let profile_dir = cx.options.profile.map(Path::to_path_buf);
-                        match spawn_embedded(&tools, &directory, env, profile_dir).await {
-                            Ok(k) => k,
-                            Err(message) => {
-                                return json!({"status": "error", "error": format!("The embedded Python kernel could not start: {message}"), "tool_calls_made": 0, "duration_seconds": 0});
-                            }
-                        }
+                    }
+                    #[cfg(all(not(unix), not(windows)))]
+                    {
+                        let _ = python;
+                        return json!({"status": "error", "error": "No Python kernel is available on this target without --features embedded-python.", "tool_calls_made": 0, "duration_seconds": 0});
                     }
                 }
-                #[cfg(all(not(unix), not(windows), feature = "embedded-python"))]
-                {
+                #[cfg(any(windows, feature = "embedded-python"))]
+                EngineSelection::Embedded => {
                     let profile_dir = cx.options.profile.map(Path::to_path_buf);
                     match spawn_embedded(&tools, &directory, env, profile_dir).await {
                         Ok(k) => k,
@@ -2226,11 +2306,10 @@ pub(crate) fn call<'a>(
                         }
                     }
                 }
-                #[cfg(all(not(unix), not(windows), not(feature = "embedded-python")))]
-                {
-                    return json!({"status": "error", "error": "No Python kernel is available on this target without --features embedded-python.", "tool_calls_made": 0, "duration_seconds": 0});
+                EngineSelection::Error(message) => {
+                    return json!({"status": "error", "error": message, "tool_calls_made": 0, "duration_seconds": 0});
                 }
-            }
+            },
         };
         kernel.clear_raw();
         let max_timeout = settings.code_timeout.unwrap_or(DEFAULT_TIMEOUT);
@@ -3275,20 +3354,42 @@ mod tests {
         let env_no_path: Vec<(String, String)> = Vec::new();
 
         // Explicitly requesting embedded RustPython never silently falls back to system Python.
-        assert!(interpreter(&env_embedded).is_none());
-        assert!(interpreter(&env_rustpython).is_none());
+        assert_eq!(
+            python_engine_policy(Some(&env_embedded), None),
+            PythonEnginePolicy::Embedded
+        );
+        assert_eq!(
+            python_engine_policy(Some(&env_rustpython), None),
+            PythonEnginePolicy::Embedded
+        );
 
         #[cfg(any(windows, feature = "embedded-python"))]
         {
-            assert!(uses_embedded_python(Some(&env_embedded)));
-            assert!(uses_embedded_python(Some(&env_rustpython)));
-            assert!(uses_embedded_python(Some(&env_no_path)));
+            assert_eq!(
+                select_engine(&env_embedded, None),
+                EngineSelection::Embedded
+            );
+            assert_eq!(
+                select_engine(&env_rustpython, None),
+                EngineSelection::Embedded
+            );
+            assert!(uses_embedded_python(Some(&env_embedded), None));
+            assert!(uses_embedded_python(Some(&env_rustpython), None));
+            assert!(uses_embedded_python(Some(&env_no_path), None));
         }
         #[cfg(not(any(windows, feature = "embedded-python")))]
         {
-            assert!(!uses_embedded_python(Some(&env_embedded)));
-            assert!(!uses_embedded_python(Some(&env_rustpython)));
-            assert!(!uses_embedded_python(Some(&env_no_path)));
+            assert_eq!(
+                select_engine(&env_embedded, None),
+                EngineSelection::Error(EMBEDDED_NOT_COMPILED_ERROR)
+            );
+            assert_eq!(
+                select_engine(&env_rustpython, None),
+                EngineSelection::Error(EMBEDDED_NOT_COMPILED_ERROR)
+            );
+            assert!(!uses_embedded_python(Some(&env_embedded), None));
+            assert!(!uses_embedded_python(Some(&env_rustpython), None));
+            assert!(!uses_embedded_python(Some(&env_no_path), None));
         }
 
         assert!(is_windows_store_python_stub(Path::new(
@@ -3299,12 +3400,54 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn strict_system_python_engine_fails_closed_without_embedded_fallback() {
+        let empty_env: Vec<(String, String)> = Vec::new();
+        let env_system = vec![("HERMES_PYTHON_ENGINE".to_owned(), " system ".to_owned())];
+        let env_cpython = vec![("HERMES_PYTHON_ENGINE".to_owned(), "CPython".to_owned())];
+        let env_auto = vec![("HERMES_PYTHON_ENGINE".to_owned(), "auto".to_owned())];
+
+        assert_eq!(
+            python_engine_policy(Some(&env_system), None),
+            PythonEnginePolicy::System
+        );
+        assert_eq!(
+            python_engine_policy(Some(&env_cpython), None),
+            PythonEnginePolicy::System
+        );
+        assert_eq!(
+            python_engine_policy(Some(&empty_env), Some("system")),
+            PythonEnginePolicy::System
+        );
+        assert_eq!(
+            python_engine_policy(Some(&env_auto), Some("system")),
+            PythonEnginePolicy::Auto
+        );
+
+        // Strict system mode never falls back to embedded RustPython when no system Python exists.
+        assert_eq!(
+            select_engine(&env_system, None),
+            EngineSelection::Error(STRICT_SYSTEM_PYTHON_MISSING_ERROR)
+        );
+        assert_eq!(
+            select_engine(&env_cpython, None),
+            EngineSelection::Error(STRICT_SYSTEM_PYTHON_MISSING_ERROR)
+        );
+        assert_eq!(
+            select_engine(&empty_env, Some("system")),
+            EngineSelection::Error(STRICT_SYSTEM_PYTHON_MISSING_ERROR)
+        );
+        assert!(!uses_embedded_python(Some(&env_system), None));
+        assert!(!uses_embedded_python(Some(&env_cpython), None));
+        assert!(!uses_embedded_python(Some(&empty_env), Some("system")));
+    }
+
     #[tokio::test]
     async fn tcp_python_kernel_authenticates_scrubs_token_persists_state_and_bridges_tools() {
         let current_env: Vec<(String, String)> = std::env::vars()
             .filter(|(k, _)| !k.eq_ignore_ascii_case("HERMES_PYTHON_ENGINE"))
             .collect();
-        let Some(python) = interpreter(&current_env) else {
+        let Some(python) = find_system_python(&current_env) else {
             // Host has no system Python installed; skip live CPython TCP kernel check.
             return;
         };
@@ -3690,7 +3833,7 @@ mod tests {
         let current_env: Vec<(String, String)> = std::env::vars()
             .filter(|(k, _)| !k.eq_ignore_ascii_case("HERMES_PYTHON_ENGINE"))
             .collect();
-        let Some(python) = interpreter(&current_env) else {
+        let Some(python) = find_system_python(&current_env) else {
             return;
         };
 
