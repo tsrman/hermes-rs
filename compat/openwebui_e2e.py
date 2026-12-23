@@ -1,0 +1,366 @@
+"""End-to-end check of deploy/openwebui against a real Open WebUI. Needs Docker, not part of the gate.
+
+    docker build --build-arg HSR_FEATURES=embedded-python -t hermes-rs:embedded .
+    python3 -m compat.openwebui_e2e --hsr-image hermes-rs:embedded
+
+Everything runs in a throwaway Compose project with synthetic keys and a scripted model server.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import http.client
+import json
+import pathlib
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+UPSTREAM_KEY = "UPSTREAM-CANARY-KEY"
+MODEL_SERVER = (
+    "import sys; sys.path.insert(0, '/compat'); import model_server as m; "
+    "s = m.ThreadingHTTPServer(('0.0.0.0', 9000), m.Handler); "
+    "s.scenario = 'code'; s.requests = []; s.serve_forever()"
+)
+
+
+def run(*argv: str, check: bool = True, timeout: int = 120) -> str:
+    done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    if check and done.returncode:
+        raise RuntimeError(f"{argv[:4]}: {done.stderr[-2000:]}")
+    return done.stdout
+
+
+def expect(name: str, condition: bool, detail: object = "") -> None:
+    print(("ok    " if condition else "FAIL  ") + name, "" if condition else detail, flush=True)
+    if not condition:
+        expect.failed.append(name)
+
+
+expect.failed = []
+
+
+class WebUi:
+    def __init__(self, port: int, token: str = "") -> None:
+        self.port, self.token = port, token
+
+    def call(self, method, path, body=None, data=None, kind="application/json", timeout=120):
+        headers = {"Content-Type": kind}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        if body is not None:
+            data = json.dumps(body).encode()
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}", data, headers, method=method
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as reply:
+                return reply.status, reply.read()
+        except urllib.error.HTTPError as error:
+            return error.code, error.read()
+
+    def json(self, *args, **kwargs):
+        status, body = self.call(*args, **kwargs)
+        if status != 200:
+            raise RuntimeError(f"{args[:2]} -> {status}: {body[:500]!r}")
+        return json.loads(body)
+
+    def upload(self, name: str, data: bytes) -> str:
+        edge = uuid.uuid4().hex
+        body = (
+            f'--{edge}\r\nContent-Disposition: form-data; name="file"; filename="{name}"\r\n'
+            "Content-Type: application/octet-stream\r\n\r\n"
+        ).encode() + data + f"\r\n--{edge}--\r\n".encode()
+        kind = f"multipart/form-data; boundary={edge}"
+        return self.json("POST", "/api/v1/files/?process=false", data=body, kind=kind)["id"]
+
+    def ask(self, content, files=(), timeout=120) -> str:
+        body = {
+            "model": "hsr_files",
+            "stream": False,
+            "messages": [{"role": "user", "content": content}],
+            "files": [{"type": "file", "id": i, "name": n} for i, n in files],
+        }
+        reply = self.json("POST", "/api/chat/completions", body, timeout=timeout)
+        if "choices" not in reply:
+            raise RuntimeError(reply)
+        return reply["choices"][0]["message"]["content"]
+
+    def start_chat(self, content, files=()) -> tuple[str, str]:
+        """Send a message the way the browser does: a saved chat answered by a background task."""
+        question, answer = str(uuid.uuid4()), str(uuid.uuid4())
+        attached = [{"type": "file", "id": i, "name": n} for i, n in files]
+        message = {"id": question, "role": "user", "content": content, "files": attached,
+                   "parentId": None, "childrenIds": [answer], "timestamp": int(time.time())}
+        reply = self.json("POST", "/api/chat/completions", {
+            "model": "hsr_files", "stream": True, "parent_id": None, "id": answer,
+            "session_id": uuid.uuid4().hex, "user_message": message, "files": attached,
+            "messages": [{"role": "user", "content": content}],
+        })
+        return reply["chat_id"], answer
+
+    def message(self, chat: str, answer: str) -> dict:
+        saved = self.json("GET", f"/api/v1/chats/{chat}")["chat"]
+        return saved.get("history", {}).get("messages", {}).get(answer) or {}
+
+    def wait_message(self, chat: str, answer: str, seconds: int = 40) -> dict:
+        deadline = time.monotonic() + seconds
+        while not (found := self.message(chat, answer)).get("done"):
+            if time.monotonic() > deadline:
+                break
+            time.sleep(0.5)
+        return found
+
+    def cells(self, *cells: str, **kwargs) -> str:
+        return self.ask(json.dumps({"cells": cells}), **kwargs)
+
+
+def checks(project: str, port: int) -> None:
+    admin = WebUi(port)
+    for _ in range(150):
+        try:
+            if admin.call("GET", "/health", timeout=2)[0] == 200:
+                break
+        except OSError:
+            pass
+        time.sleep(1)
+    person = {"name": "Admin", "email": "admin@example.com", "password": "synthetic-pass-1"}
+    admin.token = admin.json("POST", "/api/v1/auths/signup", person)["token"]
+    pipe = (ROOT / "deploy/openwebui/pipe.py").read_text(encoding="utf-8")
+    form = {"id": "hsr_files", "name": "Files", "content": pipe, "meta": {"description": "test"}}
+    admin.json("POST", "/api/v1/functions/create", form)
+    admin.json("POST", "/api/v1/functions/id/hsr_files/toggle", {})
+    people = []
+    for name in ("alice", "bob"):
+        form = {"name": name, "email": f"{name}@example.com", "password": "synthetic-pass-1"}
+        form["role"] = "user"
+        people.append(WebUi(port, admin.json("POST", "/api/v1/auths/add", form)["token"]))
+    alice, bob = people
+    for person in (admin, alice, bob):
+        person.json("GET", "/api/models")
+
+    def last_results() -> str:
+        script = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9000/requests').read().decode())"
+        requests = json.loads(run("docker", "exec", f"{project}-fake-1", "python", "-c", script))
+        messages = requests[-1]["messages"]
+        return "\n".join(str(m["content"]) for m in messages if m["role"] == "tool")
+
+    # An attachment goes in, results come out with links only the owner can open.
+    file_id = alice.upload("Продажи.csv", "a;b\n1;2\n".encode())
+    answer = alice.cells(
+        "import glob\nfrom hermes_tools import xlsx_write\n"
+        "text = open(glob.glob('uploads/*.csv')[0], encoding='utf-8').read()\n"
+        "rows = [r.split(';') for r in text.split()]\n"
+        "print(xlsx_write('result.xlsx', rows=rows))\n"
+        "open('Отчёт [1].txt', 'w', encoding='utf-8').write('secret of alice')",
+        files=[(file_id, "Продажи.csv")],
+    )
+    links = dict(re.findall(r"- \[(.+?)\]\((/api/v1/files/[^)]+)\)", answer))
+    expect("result files are linked", len(links) == 2 and "result.xlsx" in links, answer)
+    expect("the attachment is not returned as a result", "uploads/" not in answer, answer)
+    if len(links) == 2:
+        text_link = next(v for k, v in links.items() if k != "result.xlsx")
+        expect("owner downloads", alice.call("GET", text_link)[1] == b"secret of alice")
+        expect("xlsx is valid", alice.call("GET", links["result.xlsx"])[1][:2] == b"PK")
+        expect("another user cannot download", bob.call("GET", text_link)[0] == 404)
+
+    # Users are separated, and the provider key is not in the sandbox.
+    probe = (
+        "import glob, os\nfound = []\n"
+        "for p in glob.glob('/proc/[0-9]*/environ'):\n"
+        "    try: found.append(open(p, 'rb').read())\n"
+        "    except OSError: pass\n"
+        "print('KEY_SEEN=', any(b'UPSTREAM' in f for f in found))\n"
+        "print('FILES=', sorted(os.listdir('.')))"
+    )
+    bob.cells(probe)
+    results = last_results()
+    expect("bob sees an empty workspace", "FILES= []" in results, results)
+    expect("provider key is not readable", "KEY_SEEN= False" in results, results)
+    alice.cells(probe)
+    expect("alice's files persist", "result.xlsx" in last_results(), last_results())
+
+    script = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9000/authorizations').read().decode())"
+    seen = json.loads(run("docker", "exec", f"{project}-fake-1", "python", "-c", script))
+    expect("the provider gets the real key", set(seen) == {f"Bearer {UPSTREAM_KEY}"}, set(seen))
+
+    # Network and container limits, checked from inside a sandbox.
+    chosen = ["docker", "ps", "-q", "--filter", f"label=hsr-broker.instance={project}"]
+    boxes = run(*chosen).split()
+    expect("one sandbox per user", len(boxes) == 2, boxes)
+    details = json.loads(run("docker", "inspect", *boxes))
+    host = details[0]["HostConfig"]
+    limited = (
+        host["ReadonlyRootfs"] and host["CapDrop"] == ["ALL"] and host["Memory"] > 0
+        and host["PidsLimit"] > 0 and not host["Binds"] and not host["PortBindings"]
+    )
+    expect("the sandbox is locked down", bool(limited), host)
+    other = next(iter(details[1]["NetworkSettings"]["Networks"].values()))["IPAddress"]
+    networks = json.loads(run("docker", "inspect", f"{project}-open-webui-1"))[0]
+    webui = next(iter(networks["NetworkSettings"]["Networks"].values()))
+
+    def curl(url: str) -> str:
+        argv = ["curl", "-s", "-m", "3", "-o", "/dev/null", "-w", "%{http_code}", url]
+        return run("docker", "exec", boxes[0], *argv, check=False).strip()
+
+    expect("no internet", curl("http://1.1.1.1/") == "000")
+    expect("no other sandbox", curl(f"http://{other}:8642/health") == "000")
+    expect("no Open WebUI", curl(f"http://{webui['IPAddress']}:8080/health") == "000")
+    expect("no host", curl(f"http://{webui['Gateway']}:{port}/health") == "000")
+    expect("no broker control API", curl("http://broker:8080/v1/files") == "403")
+    expect("the model API needs a token", curl("http://broker:8081/v1/chat/completions") in ("401", "405"))
+
+    # The browser path: a saved chat, status events, a picture in the message and the Stop button.
+    ticket = alice.upload("заметка.txt", b"from the browser")
+    code = (
+        "import glob\nprint(open(glob.glob('uploads/*заметка.txt')[0]).read())\n"
+        "open('ui.txt', 'w').write('ui result')"
+    )
+    chat, reply_id = alice.start_chat(json.dumps({"cells": [code]}), [(ticket, "заметка.txt")])
+    message = alice.wait_message(chat, reply_id)
+    expect("a saved chat gets the answer and the link", "ui.txt](/api/v1/files/" in str(message.get("content")), message)
+    expect("the attachment of a saved chat arrives", "from the browser" in last_results(), last_results())
+    expect("progress is shown", "execute_code" in str(message.get("statusHistory")), message)
+
+    pixel = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
+    look = json.dumps({"cells": ["import glob\nprint('IMAGES=', len(glob.glob('uploads/*.png')))"]})
+    alice.ask([{"type": "text", "text": look}, {"type": "image_url", "image_url": {"url": pixel}}])
+    expect("a picture is saved as a file", "IMAGES= 1" in last_results(), last_results())
+
+    wait = json.dumps({"cells": ["import time\nfor _ in range(600): time.sleep(0.1)"]})
+    chat, reply_id = alice.start_chat(wait)
+    time.sleep(3)
+    expect("the run is active", "ещё выполняется" in alice.cells("print(1)"))
+    alice.json("POST", f"/api/tasks/chat/{chat}/stop", {})
+    time.sleep(4)
+    answer = alice.cells("print('AFTER', 'STOP')")
+    expect("the Stop button ends the run", "ещё выполняется" not in answer, answer)
+
+    alice.cells("import os\nos.symlink('/etc/passwd', 'link')")
+    answer = alice.ask("/get link")
+    expect("/get does not follow links", "/api/" not in answer, answer)
+
+    # Commands.
+    listing = alice.ask("/files")
+    expect("/files", "result.xlsx" in listing and "Занято" in listing, listing)
+    expect("/get", "/api/v1/files/" in alice.ask("/get result.xlsx"))
+    expect("/get refuses to leave the workspace", "/api/" not in alice.ask("/get ../etc/passwd"))
+    alice.ask("/delete result.xlsx")
+    expect("/delete", "result.xlsx" not in alice.ask("/files"))
+
+    # One run per user; a closed connection stops the run.
+    slow = json.dumps({"cells": ["import time\nfor _ in range(600): time.sleep(0.1)"]})
+    body = {"model": "hsr_files", "stream": True, "messages": [{"role": "user", "content": slow}]}
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    headers = {"Authorization": f"Bearer {alice.token}", "Content-Type": "application/json"}
+    connection.request("POST", "/api/chat/completions", json.dumps(body), headers)
+    reply = connection.getresponse()
+    time.sleep(4)
+    expect("a second run is refused", "ещё выполняется" in alice.cells("print(1)"))
+    reply.close()
+    connection.close()
+    deadline = time.monotonic() + 40
+    while "ещё выполняется" in (answer := alice.cells("print('again')")):
+        if time.monotonic() > deadline:
+            break
+        time.sleep(1)
+    expect("Stop ends the run", "ещё выполняется" not in answer and "**" not in answer, answer)
+
+    # Limits do not break the next request.
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        big = pool.submit(alice.cells, "x = [bytes(50_000_000) + b'1' for _ in range(40)]\nprint(len(x))")
+        fill = pool.submit(
+            bob.cells,
+            "import time\nwith open('big.bin', 'wb') as f:\n"
+            "    for _ in range(40): f.write(bytes(1_000_000))\n"
+            "for _ in range(200): time.sleep(0.1)",
+        )
+        big.result()
+        expect("the quota stops a run", "превысила допустимый размер" in fill.result(), fill.result())
+    alice.cells("print('ALIVE', 6 * 7)")
+    expect("works after memory exhaustion", "ALIVE 42" in last_results(), last_results())
+    expect("a full workspace is explained", "/delete" in bob.cells("print(1)"))
+    bob.ask("/delete big.bin")
+    bob.cells("print('FREE', 6 * 7)")
+    expect("works after cleaning", "FREE 42" in last_results(), last_results())
+
+    # An idle sandbox goes away and the files stay.
+    deadline = time.monotonic() + 60
+    while run(*chosen).split() and time.monotonic() < deadline:
+        time.sleep(1)
+    expect("idle sandboxes are removed", not run(*chosen).split())
+    left = run("docker", "network", "ls", "-q", "--filter", f"label=hsr-broker.instance={project}")
+    expect("their networks are removed", not left.split(), left)
+    expect("files survive", "Отчёт" in alice.ask("/files"))
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--hsr-image", required=True)
+    parser.add_argument("--webui-image", default="ghcr.io/open-webui/open-webui:v0.12.5-slim")
+    parser.add_argument("--port", type=int, default=18099)
+    args = parser.parse_args()
+    project = f"hsre2e{secrets.token_hex(3)}"
+    with tempfile.TemporaryDirectory(prefix="hsr-owui-") as directory:
+        work = pathlib.Path(directory)
+        shutil.copytree(ROOT / "deploy/openwebui", work / "hsr")
+        (work / "docker-compose.yml").write_text(json.dumps({"services": {
+            "open-webui": {
+                "image": args.webui_image,
+                "ports": [f"127.0.0.1:{args.port}:8080"],
+                "environment": {
+                    "WEBUI_SECRET_KEY": "synthetic", "OFFLINE_MODE": "true",
+                    "ENABLE_OLLAMA_API": "false", "ENABLE_OPENAI_API": "false",
+                    "BYPASS_MODEL_ACCESS_CONTROL": "true",
+                },
+            },
+            "fake": {
+                "image": "python:3.13-slim", "command": ["python", "-c", MODEL_SERVER],
+                "volumes": [f"{ROOT / 'compat'}:/compat:ro"],
+                "environment": {"PYTHONDONTWRITEBYTECODE": "1"},
+            },
+        }}))
+        (work / ".env").write_text("\n".join([
+            f"HSR_BROKER_SECRET={secrets.token_hex(32)}",
+            "HSR_UPSTREAM_BASE_URL=http://fake:9000/v1",
+            f"HSR_UPSTREAM_API_KEY={UPSTREAM_KEY}",
+            "HSR_UPSTREAM_MODEL=fixture",
+            f"HSR_IMAGE={args.hsr_image}",
+            f"HSR_INSTANCE={project}",
+            "HSR_SUBNET_POOL=10.214.77.0/24",
+            "HSR_IDLE_SECONDS=20",
+            "HSR_WORKSPACE_MB=20",
+        ]))
+        compose = [
+            "docker", "compose", "-p", project, "--project-directory", str(work),
+            "-f", str(work / "docker-compose.yml"), "-f", str(work / "hsr/compose.hsr.yaml"),
+        ]
+        try:
+            run(*compose, "up", "-d", "--build", timeout=600)
+            checks(project, args.port)
+        except Exception:
+            print(run(*compose, "logs", "--tail", "60", "open-webui", "hsr-broker", check=False))
+            raise
+        finally:
+            if expect.failed:
+                print(run(*compose, "logs", "--tail", "80", "hsr-broker", check=False))
+            run(*compose, "down", "-v", "--rmi", "local", check=False)
+            label = f"label=hsr-broker.workspace={project}"
+            volumes = run("docker", "volume", "ls", "-q", "--filter", label).split()
+            if volumes:
+                run("docker", "volume", "rm", *volumes, check=False)
+    if expect.failed:
+        raise SystemExit(f"failed: {', '.join(expect.failed)}")
+    print("all checks passed")
+
+
+if __name__ == "__main__":
+    main()

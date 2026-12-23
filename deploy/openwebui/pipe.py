@@ -1,0 +1,332 @@
+"""
+title: Работа с файлами (hsr)
+description: Runs hsr in a private sandbox of the current user and returns the files it made.
+required_open_webui_version: 0.12.0
+version: 0.1.0
+"""
+
+# Open WebUI Pipe for the hsr broker. Tested with Open WebUI 0.12.5.
+#
+# Environment of the open-webui container:
+#   HSR_BROKER_SECRET  the same value as in the broker (32+ characters). It is read from the
+#                      environment and not from a valve, so it never reaches the database.
+#   HSR_BROKER_URL     optional, http://hsr-broker:8080 by default.
+
+import base64
+import binascii
+import json
+import mimetypes
+import os
+import re
+import time
+from urllib.parse import quote
+
+import aiohttp
+import jwt
+from pydantic import BaseModel, Field
+
+HELP = (
+    "Команды: `/files` — список файлов, `/get путь` — скачать файл, "
+    "`/delete путь` — удалить файл."
+)
+INSTRUCTIONS = """You work with the user's files in the current directory, which persists between chats.
+Attachments are in `uploads/`. Do not overwrite them unless the user asks: save results as new files
+outside `uploads/`. Every file you create or change is offered to the user as a download, so do not
+invent download links; just name the files. Python runs on RustPython without pandas, numpy or
+openpyxl: use `hermes_tools` helpers for Excel, Word, PowerPoint and PDF files."""
+IMAGE_TYPES = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+}
+
+
+class PipeError(Exception):
+    """A message for the person in the chat."""
+
+
+def text_of(content) -> str:
+    if isinstance(content, str):
+        return content
+    parts = content if isinstance(content, list) else []
+    return "\n".join(
+        p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text"
+    )
+
+
+def size_of(size: int) -> str:
+    if size < 1024:
+        return f"{size} Б"
+    return f"{size / 1024:.1f} КБ" if size < 1024**2 else f"{size / 1024**2:.1f} МБ"
+
+
+def markdown_text(name: str) -> str:
+    return re.sub(r"([\\\[\]`*_<>])", r"\\\1", name)
+
+
+class Pipe:
+    class Valves(BaseModel):
+        max_result_files: int = Field(
+            default=10, description="Сколько файлов результата возвращать за один ответ"
+        )
+        history_messages: int = Field(
+            default=40, description="Сколько прошлых сообщений чата передавать модели"
+        )
+
+    def __init__(self):
+        self.valves = self.Valves()
+
+    # ---- broker ----
+
+    def _broker(self, path: str) -> str:
+        return os.environ.get("HSR_BROKER_URL", "http://hsr-broker:8080").rstrip("/") + path
+
+    def _auth(self, user_id: str) -> dict:
+        secret = os.environ.get("HSR_BROKER_SECRET", "")
+        if len(secret) < 32:
+            raise PipeError("Функция не настроена: не задан HSR_BROKER_SECRET.")
+        now = int(time.time())
+        claims = {
+            "iss": "open-webui-hsr-pipe",
+            "aud": "hsr-broker",
+            "sub": user_id,
+            "iat": now,
+            "exp": now + 60,
+        }
+        return {"Authorization": f"Bearer {jwt.encode(claims, secret, algorithm='HS256')}"}
+
+    async def _check(self, response: aiohttp.ClientResponse) -> None:
+        if response.status < 400:
+            return
+        try:
+            message = (await response.json())["error"]
+        except (ValueError, KeyError, TypeError, aiohttp.ClientError):
+            message = f"код {response.status}"
+        raise PipeError(str(message))
+
+    # ---- Open WebUI files, always with the rights of the person who asks ----
+
+    def _webui(self, path: str) -> str:
+        return f"http://127.0.0.1:{os.environ.get('PORT') or 8080}{path}"
+
+    def _webui_auth(self, request) -> dict:
+        header = request.headers.get("Authorization", "") if request else ""
+        token = header[7:] if header.startswith("Bearer ") else ""
+        if not token and request:
+            token = request.cookies.get("token", "")
+        if not token and request:
+            token = getattr(getattr(request.state, "token", None), "credentials", "") or ""
+        if not token:
+            raise PipeError("Нет данных входа: откройте чат в браузере и повторите запрос.")
+        headers = {"Authorization": f"Bearer {token}"}
+        # With sign-in through a trusted proxy header, Open WebUI checks it on every request.
+        trusted = os.environ.get("WEBUI_AUTH_TRUSTED_EMAIL_HEADER")
+        if trusted and request.headers.get(trusted):
+            headers[trusted] = request.headers[trusted]
+        return headers
+
+    async def _put(self, http, user_id: str, file_id: str, name: str, data) -> str:
+        path = f"/v1/files/{quote(file_id, safe='')}/{quote(name.replace('/', '_'), safe='')}"
+        async with http.put(self._broker(path), data=data, headers=self._auth(user_id)) as reply:
+            await self._check(reply)
+            return (await reply.json())["path"]
+
+    async def _attach(self, http, request, user_id: str, files: list) -> list[str]:
+        """Copy the chat's attachments into the workspace; the broker skips those already there."""
+        paths = []
+        for item in files:
+            if item.get("type") not in ("file", "image"):
+                continue
+            stored = item.get("file") or {}
+            file_id = item.get("id") or stored.get("id")
+            if not file_id:
+                continue
+            name = item.get("name") or stored.get("filename") or "file"
+            url = self._webui(f"/api/v1/files/{quote(str(file_id), safe='')}/content")
+            async with http.get(url, headers=self._webui_auth(request)) as source:
+                if source.status != 200:
+                    raise PipeError(f"Не удалось прочитать вложение «{name}».")
+                data = source.content.iter_chunked(256 * 1024)
+                paths.append(await self._put(http, user_id, str(file_id), name, data))
+        return paths
+
+    async def _attach_images(self, http, user_id: str, message_id: str, content) -> list[str]:
+        """Pictures come inside the message as data URIs."""
+        paths = []
+        for index, part in enumerate(content if isinstance(content, list) else [], 1):
+            url = ((part or {}).get("image_url") or {}).get("url", "")
+            head, comma, encoded = url.partition(",")
+            kind = head.removeprefix("data:").removesuffix(";base64")
+            if not comma or not head.endswith(";base64") or kind not in IMAGE_TYPES:
+                continue
+            try:
+                data = base64.b64decode(encoded, validate=True)
+            except binascii.Error:
+                continue
+            name = f"image-{index}.{IMAGE_TYPES[kind]}"
+            paths.append(await self._put(http, user_id, message_id, name, data))
+        return paths
+
+    async def _deliver(self, http, request, user_id: str, path: str) -> str:
+        """Copy one workspace file into Open WebUI and return a Markdown download link."""
+        name = path.rsplit("/", 1)[-1]
+        async with http.get(
+            self._broker("/v1/files/content"), params={"path": path}, headers=self._auth(user_id)
+        ) as source:
+            await self._check(source)
+            form = aiohttp.FormData()
+            form.add_field(
+                "file",
+                source.content,
+                filename=name,
+                content_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
+            )
+            async with http.post(
+                self._webui("/api/v1/files/"),
+                params={"process": "false"},
+                data=form,
+                headers=self._webui_auth(request),
+            ) as saved:
+                if saved.status != 200:
+                    raise PipeError(f"Open WebUI не принял файл «{name}».")
+                file_id = (await saved.json())["id"]
+        return f"[{markdown_text(path)}](/api/v1/files/{file_id}/content?attachment=true)"
+
+    # ---- chat ----
+
+    async def _command(self, http, request, user_id: str, text: str) -> str | None:
+        command, _, argument = text.strip().partition(" ")
+        argument = argument.strip().strip("`")
+        if command == "/files" and not argument:
+            async with http.get(self._broker("/v1/files"), headers=self._auth(user_id)) as reply:
+                await self._check(reply)
+                listing = await reply.json()
+            files = listing["files"]
+            used = sum(f["size"] for f in files)
+            rows = [f"- {markdown_text(f['path'])} — {size_of(f['size'])}" for f in files[:200]]
+            if len(files) > 200:
+                rows.append(f"- … и ещё {len(files) - 200}")
+            total = f"Занято {size_of(used)} из {size_of(listing['quota'])}."
+            return "\n".join([*(rows or ["Файлов нет."]), "", total, "", HELP])
+        if command == "/get" and argument:
+            return await self._deliver(http, request, user_id, argument)
+        if command == "/delete" and argument:
+            async with http.delete(
+                self._broker("/v1/files"), params={"path": argument}, headers=self._auth(user_id)
+            ) as reply:
+                await self._check(reply)
+            return f"Удалён файл {markdown_text(argument)}."
+        return HELP if command in ("/files", "/get", "/delete") else None
+
+    async def pipe(
+        self,
+        body: dict,
+        __user__: dict,
+        __request__=None,
+        __metadata__: dict = None,
+        __files__: list = None,
+        __event_emitter__=None,
+        __task__: str = None,
+    ):
+        # Titles, tags and search queries must not start a sandbox. Set a task model in
+        # Admin Settings > Interface to get real ones.
+        if __task__:
+            return ""
+        return self._answer(
+            body, __user__["id"], __request__, __metadata__ or {}, __files__ or [],
+            __event_emitter__,
+        )
+
+    async def _answer(self, body, user_id, request, metadata, files, emitter):
+        async def status(text: str, done: bool = False) -> None:
+            if emitter:
+                data = {"description": text, "done": done}
+                await emitter({"type": "status", "data": data})
+
+        turns = [m for m in body.get("messages", []) if m.get("role") in ("user", "assistant")]
+        last = next((i for i in reversed(range(len(turns))) if turns[i]["role"] == "user"), None)
+        if last is None:
+            yield "Напишите запрос."
+            return
+        # The raw prompt: with "File Context" on, the message itself also carries retrieved text.
+        prompt = metadata.get("base_user_prompt") or text_of(turns[last].get("content"))
+        history = [
+            {"role": m["role"], "content": text}
+            for m in turns[:last]
+            if (text := text_of(m.get("content")).strip())
+        ]
+        limit = self.valves.history_messages
+        history = history[-limit:] if limit > 0 else []
+
+        timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=300)
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as http:
+                answer = await self._command(http, request, user_id, prompt)
+                if answer is not None:
+                    yield answer
+                    return
+
+                await status("Готовлю рабочую папку…")
+                paths = await self._attach(http, request, user_id, files)
+                paths += await self._attach_images(
+                    http, user_id, str(metadata.get("message_id") or int(time.time())),
+                    turns[last].get("content"),
+                )
+                instructions = INSTRUCTIONS
+                system = [
+                    text_of(m.get("content"))
+                    for m in body.get("messages", []) if m.get("role") == "system"
+                ]
+                if metadata.get("base_system_prompt") or system:
+                    instructions += "\n\n" + (metadata.get("base_system_prompt") or system[0])
+                if paths:
+                    listed = "\n".join(f"- {json.dumps(p, ensure_ascii=False)}" for p in paths)
+                    instructions += f"\n\nFiles attached to this chat:\n{listed}"
+                run = {
+                    "input": prompt.strip() or "Посмотри приложенные файлы.",
+                    "chat_id": metadata.get("chat_id") or "temporary",
+                    "instructions": instructions,
+                    "history": history,
+                }
+                await status("Думаю…")
+                done = None
+                async with http.post(
+                    self._broker("/v1/runs"), json=run, headers=self._auth(user_id)
+                ) as events:
+                    await self._check(events)
+                    buffer = b""
+                    async for chunk in events.content.iter_any():
+                        *lines, buffer = (buffer + chunk).split(b"\n")
+                        for line in lines:
+                            event = json.loads(line)
+                            if event["event"] == "done":
+                                done = event
+                            elif event["event"] == "tool.started":
+                                preview = " ".join(str(event.get("preview") or "").split())[:80]
+                                await status(f"{event['tool']}: {preview}".rstrip(": "))
+                if done is None:
+                    raise PipeError("Связь с песочницей прервалась. Повторите запрос.")
+                yield done["output"]
+                if done["error"]:
+                    yield f"\n\n**{done['error']}**"
+
+                changed = done["files"]
+                shown = changed[: max(0, self.valves.max_result_files)]
+                if shown:
+                    await status("Сохраняю файлы…")
+                    yield "\n\n**Файлы:**\n"
+                    for item in shown:
+                        try:
+                            link = await self._deliver(http, request, user_id, item["path"])
+                        except PipeError as error:
+                            link = f"{markdown_text(item['path'])}: {error}"
+                        yield f"\n- {link} ({size_of(item['size'])})"
+                    if len(changed) > len(shown):
+                        yield f"\n- … и ещё {len(changed) - len(shown)}: `/files`"
+        except PipeError as error:
+            yield f"\n\n**{error}**"
+        except (aiohttp.ClientError, TimeoutError):
+            yield "\n\n**Сервис работы с файлами недоступен. Попробуйте позже.**"
+        finally:
+            await status("Готово", done=True)
