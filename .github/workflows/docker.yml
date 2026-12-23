@@ -112,7 +112,7 @@ jobs:
             --read-only --tmpfs /tmp:nosuid,nodev,size=128m \
             --cap-drop ALL --security-opt no-new-privileges:true \
             -e HERMES_API_KEY=fixture -e HERMES_PYTHON_ENGINE=embedded \
-            hsr:smoke chat --oneshot --model fixture \
+            hsr:smoke chat --oneshot --yolo --model fixture \
             --base-url http://127.0.0.1:18080/v1 -q 'docker smoke embedded python')
           echo "$answer"
           test "$answer" = 'EMBEDDED_PYTHON_OK'
