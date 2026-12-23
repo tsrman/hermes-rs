@@ -20,6 +20,10 @@ use super::{
 /// - `path`: workspace-relative or absolute `.docx` path inside the workspace
 /// - `max_paragraphs`: optional paragraph cap (default 5000, max 50000)
 pub(crate) fn docx_read(workspace_root: &Path, profile: Option<&Path>, args: &Value) -> Value {
+    crate::excel_tools::with_status(docx_read_inner(workspace_root, profile, args))
+}
+
+fn docx_read_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value) -> Value {
     let Some(path_str) = args["path"].as_str() else {
         return json!({"error": "docx_read requires a 'path' string argument"});
     };
@@ -437,6 +441,10 @@ pub(super) fn core_props_xml(title: &str, author: &str) -> String {
 /// - `subtitle`: optional document subtitle
 /// - `author`: optional author metadata (defaults to `"Hermes"`)
 pub(crate) fn docx_write(workspace_root: &Path, profile: Option<&Path>, args: &Value) -> Value {
+    crate::excel_tools::with_status(docx_write_inner(workspace_root, profile, args))
+}
+
+fn docx_write_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value) -> Value {
     let Some(path_str) = args["path"].as_str() else {
         return json!({"error": "docx_write requires a 'path' string argument"});
     };

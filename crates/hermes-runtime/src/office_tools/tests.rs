@@ -348,6 +348,7 @@ fn office_tools_reject_protected_paths_and_corrupt_or_oversized_or_zipbomb_archi
         Some(&custom_profile),
         &json!({"path": "my-custom-profile/notes.docx", "content": "x"}),
     );
+    assert_eq!(custom_docx["status"], "error");
     assert!(custom_docx["error"].as_str().is_some());
     assert!(!custom_profile.join("notes.docx").exists());
     let custom_pptx = pptx_write(
@@ -355,8 +356,14 @@ fn office_tools_reject_protected_paths_and_corrupt_or_oversized_or_zipbomb_archi
         Some(&custom_profile),
         &json!({"path": "my-custom-profile/deck.pptx", "slides": [{"title": "x"}]}),
     );
+    assert_eq!(custom_pptx["status"], "error");
     assert!(custom_pptx["error"].as_str().is_some());
     assert!(!custom_profile.join("deck.pptx").exists());
+
+    let missing_docx = docx_read(dir.path(), None, &json!({"path": "missing.docx"}));
+    assert_eq!(missing_docx["status"], "error");
+    let missing_pptx = pptx_read(dir.path(), None, &json!({"path": "missing.pptx"}));
+    assert_eq!(missing_pptx["status"], "error");
 
     // 2. Corrupt / truncated archive returns a clean error without panicking.
     let corrupt = dir.path().join("broken.docx");
