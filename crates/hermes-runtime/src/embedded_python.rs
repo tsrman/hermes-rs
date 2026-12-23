@@ -121,6 +121,15 @@ struct BridgeState {
     /// `temp_root`) may be deleted or clobbered via `os.remove`, `os.unlink`, `os.rmdir`,
     /// `shutil.rmtree`, `os.replace`, or `O_TEMPORARY`.
     created_paths: HashSet<String>,
+    limits: SandboxLimits,
+}
+
+/// What a sandbox may read and how much memory its worker process may use.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SandboxLimits {
+    /// Reads stay inside the workspace, the sandbox temp directory and the profile's skills.
+    pub(crate) workspace_reads: bool,
+    pub(crate) memory_bytes: Option<u64>,
 }
 
 impl BridgeState {
@@ -130,6 +139,7 @@ impl BridgeState {
         profile_dir: Option<PathBuf>,
         env: Vec<(String, String)>,
         abort: Arc<AbortState>,
+        limits: SandboxLimits,
     ) -> Self {
         let sqlite_abort = Arc::clone(&abort.aborted);
         Self {
@@ -144,6 +154,7 @@ impl BridgeState {
             next_fd: FIRST_SANDBOX_FD,
             sqlite: crate::embedded_sqlite::SqliteStore::new(sqlite_abort),
             created_paths: HashSet::new(),
+            limits,
         }
     }
 
@@ -606,6 +617,7 @@ fn ensure_not_profile_ancestor(
 
 fn sandbox_chdir(path: PyObjectRef, vm: &VirtualMachine) -> PyResult<()> {
     let target = resolve_py_path(path, vm)?;
+    ensure_in_read_scope(&target, ReadKind::Content, vm)?;
     if !target.is_dir() {
         return Err(io_err_to_py(
             std::io::Error::new(std::io::ErrorKind::NotFound, "directory not found"),
@@ -626,6 +638,7 @@ fn sandbox_listdir(path: OptionalArg<PyObjectRef>, vm: &VirtualMachine) -> PyRes
         Some(obj) if !vm.is_none(&obj) => resolve_py_path(obj, vm)?,
         _ => current_session_cwd(),
     };
+    ensure_in_read_scope(&dir, ReadKind::Content, vm)?;
     let rd = std::fs::read_dir(&dir)
         .map_err(|e| io_err_to_py(e, &format!("listdir {}", dir.display()), vm))?;
     let mut names: Vec<PyObjectRef> = Vec::new();
@@ -706,8 +719,10 @@ fn sandbox_stat_obj(
         .unwrap_or(default_follow_symlinks);
     let target = resolve_py_path(path, vm)?;
     let meta = if follow_symlinks {
+        ensure_in_read_scope(&target, ReadKind::Metadata, vm)?;
         std::fs::metadata(&target)
     } else {
+        ensure_link_in_read_scope(&target, vm)?;
         std::fs::symlink_metadata(&target)
     }
     .map_err(|e| io_err_to_py(e, &format!("stat {}", target.display()), vm))?;
@@ -820,7 +835,139 @@ const SANDBOX_O_SHORT_LIVED: i32 = 0x0040_0000;
 const SANDBOX_O_RANDOM: i32 = 0x0080_0000;
 const SANDBOX_O_SEQUENTIAL: i32 = 0x0100_0000;
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum ReadKind {
+    /// File content or the names in a directory.
+    Content,
+    /// `stat` and the like, which `os.path.realpath` also needs on parents of the workspace.
+    Metadata,
+}
+
+/// Kernel and device trees expose other processes (`/proc/<pid>/environ` holds the keys of the
+/// parent process), so no sandbox reads them, whatever its scope.
+#[cfg(unix)]
+fn is_kernel_tree(path: &Path) -> bool {
+    const HARMLESS: [&str; 4] = ["/dev/null", "/dev/zero", "/dev/random", "/dev/urandom"];
+    ["/proc", "/sys", "/dev"]
+        .iter()
+        .any(|dir| path.starts_with(dir))
+        && !HARMLESS.iter().any(|device| path == Path::new(device))
+}
+
+#[cfg(not(unix))]
+fn is_kernel_tree(_path: &Path) -> bool {
+    false
+}
+
+/// Refuse a read outside the sandbox's scope. `canon` has no symlinks and no `..` left.
+fn check_read_scope(canon: &Path, kind: ReadKind) -> Result<(), &'static str> {
+    if is_kernel_tree(canon) {
+        return Err("reading kernel, process and device files is disabled");
+    }
+    let (roots, workspace_reads) = BRIDGE.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(state) = borrow.as_ref() else {
+            return (Vec::new(), true);
+        };
+        let mut roots = vec![state.workspace_root.clone()];
+        roots.extend(state.temp_root.as_ref().map(|dir| dir.path().to_path_buf()));
+        roots.extend(state.profile_dir.as_ref().map(|dir| dir.join("skills")));
+        (roots, state.limits.workspace_reads)
+    });
+    let roots: Vec<PathBuf> = roots
+        .iter()
+        .filter_map(|root| std::fs::canonicalize(root).ok())
+        .collect();
+    if roots.iter().any(|root| canon.starts_with(root)) {
+        return Ok(());
+    }
+    // Sockets and runtime state of services; removable media under `/run/media` are user files.
+    if cfg!(unix) && canon.starts_with("/run") && !canon.starts_with("/run/media") {
+        return Err("reading service runtime files is disabled");
+    }
+    if !workspace_reads
+        || canon.starts_with("/usr/share/zoneinfo")
+        || (cfg!(unix) && canon.starts_with("/dev"))
+        || (kind == ReadKind::Metadata && roots.iter().any(|root| root.starts_with(canon)))
+    {
+        return Ok(());
+    }
+    Err("read access outside the workspace is disabled")
+}
+
+fn read_scope_error(target: &Path, reason: &str, vm: &VirtualMachine) -> PyBaseExceptionRef {
+    vm.new_exception(
+        vm.ctx.exceptions.permission_error.to_owned(),
+        vec![
+            vm.ctx.new_int(13i32).into(),
+            vm.ctx
+                .new_str(format!("{reason}: {}", target.display()))
+                .into(),
+        ],
+    )
+}
+
+/// `/proc/<pid>/root/etc/x` resolves to `/etc/x`, so the path as written counts too.
+fn ensure_not_through_kernel_tree(target: &Path, vm: &VirtualMachine) -> PyResult<()> {
+    let mut written = PathBuf::new();
+    for component in target.components() {
+        match component {
+            Component::ParentDir => {
+                written.pop();
+            }
+            Component::CurDir => {}
+            other => written.push(other),
+        }
+        if is_kernel_tree(&written) && written != Path::new("/dev") {
+            return Err(read_scope_error(
+                target,
+                "reading kernel, process and device files is disabled",
+                vm,
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_in_read_scope(target: &Path, kind: ReadKind, vm: &VirtualMachine) -> PyResult<()> {
+    ensure_not_through_kernel_tree(target, vm)?;
+    let canon = normalize_for_scope_check(target)
+        .map_err(|e| io_err_to_py(e, &target.display().to_string(), vm))?;
+    check_read_scope(&canon, kind).map_err(|reason| read_scope_error(target, reason, vm))
+}
+
+/// `lstat` and `readlink` describe the link itself, so its place counts and not its target.
+fn ensure_link_in_read_scope(target: &Path, vm: &VirtualMachine) -> PyResult<()> {
+    let (Some(parent), Some(name)) = (target.parent(), target.file_name()) else {
+        return ensure_in_read_scope(target, ReadKind::Metadata, vm);
+    };
+    ensure_not_through_kernel_tree(target, vm)?;
+    let canon = normalize_for_scope_check(parent)
+        .map_err(|e| io_err_to_py(e, &target.display().to_string(), vm))?
+        .join(name);
+    check_read_scope(&canon, ReadKind::Metadata)
+        .map_err(|reason| read_scope_error(target, reason, vm))
+}
+
+/// Check the file that was really opened: a link swapped after the path check changes nothing.
+#[cfg(target_os = "linux")]
+fn ensure_opened_in_scope(file: &File, target: &Path, vm: &VirtualMachine) -> PyResult<()> {
+    use std::os::fd::AsRawFd;
+    match std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())) {
+        Ok(real) => check_read_scope(&real, ReadKind::Content)
+            .map_err(|reason| read_scope_error(target, reason, vm)),
+        // No `/proc` here: the path check stands alone, as on other systems.
+        Err(_) => Ok(()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_opened_in_scope(_file: &File, _target: &Path, _vm: &VirtualMachine) -> PyResult<()> {
+    Ok(())
+}
+
 fn ensure_read_allowed(target: &Path, vm: &VirtualMachine) -> PyResult<()> {
+    ensure_in_read_scope(target, ReadKind::Content, vm)?;
     let profile = current_profile_dir();
     crate::file_tools::check_protected_read_path(target, profile.as_deref()).map_err(|msg| {
         vm.new_exception(
@@ -877,6 +1024,7 @@ fn sandbox_open(
     let file = opts
         .open(&target)
         .map_err(|e| io_err_to_py(e, &format!("open {}", target.display()), vm))?;
+    ensure_opened_in_scope(&file, &target, vm)?;
 
     if !existed_before && canon_for_mutation.is_some() {
         record_created_path(&target);
@@ -1114,6 +1262,7 @@ fn sandbox_rename(
 
 fn sandbox_readlink(path: PyObjectRef, _kwargs: KwArgs, vm: &VirtualMachine) -> PyResult<String> {
     let target = resolve_py_path(path, vm)?;
+    ensure_link_in_read_scope(&target, vm)?;
     let linked = std::fs::read_link(&target)
         .map_err(|e| io_err_to_py(e, &format!("readlink {}", target.display()), vm))?;
     Ok(linked.display().to_string())
@@ -1126,6 +1275,9 @@ fn sandbox_access(
     vm: &VirtualMachine,
 ) -> PyResult<bool> {
     let target = resolve_py_path(path, vm)?;
+    if ensure_in_read_scope(&target, ReadKind::Metadata, vm).is_err() {
+        return Ok(false);
+    }
     let Ok(meta) = std::fs::metadata(&target) else {
         return Ok(false);
     };
@@ -1183,6 +1335,7 @@ fn sandbox_scandir_raw(path: OptionalArg<PyObjectRef>, vm: &VirtualMachine) -> P
         Some(obj) if !vm.is_none(&obj) => resolve_py_path(obj, vm)?,
         _ => current_session_cwd(),
     };
+    ensure_in_read_scope(&dir, ReadKind::Content, vm)?;
     let rd = std::fs::read_dir(&dir)
         .map_err(|e| io_err_to_py(e, &format!("scandir {}", dir.display()), vm))?;
     let mut rows: Vec<PyObjectRef> = Vec::new();
@@ -1192,8 +1345,13 @@ fn sandbox_scandir_raw(path: OptionalArg<PyObjectRef>, vm: &VirtualMachine) -> P
         };
         let full = entry.path();
         let lmeta = std::fs::symlink_metadata(&full).ok();
-        let meta = std::fs::metadata(&full).ok();
         let is_symlink = lmeta.as_ref().is_some_and(|m| m.is_symlink());
+        // A link that leaves the scope is listed, but what it points to is not described.
+        let meta = if is_symlink && ensure_in_read_scope(&full, ReadKind::Metadata, vm).is_err() {
+            None
+        } else {
+            std::fs::metadata(&full).ok()
+        };
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
         let is_file = meta.as_ref().is_some_and(|m| m.is_file());
         let lstat_obj: PyObjectRef = lmeta
@@ -3776,10 +3934,21 @@ pub(crate) enum EmbeddedEvent {
 }
 
 impl EmbeddedKernel {
+    #[cfg(test)]
     pub(crate) fn spawn(
         tools: &[&'static str],
         env: Vec<(String, String)>,
         profile_dir: Option<PathBuf>,
+    ) -> Result<Self, String> {
+        Self::spawn_limited(tools, env, profile_dir, SandboxLimits::default())
+    }
+
+    /// The in-process kernel shares this process's memory, so only the read scope applies.
+    pub(crate) fn spawn_limited(
+        tools: &[&'static str],
+        env: Vec<(String, String)>,
+        profile_dir: Option<PathBuf>,
+        limits: SandboxLimits,
     ) -> Result<Self, String> {
         let (cell_tx, cell_rx) = std_mpsc::channel::<HostCell>();
         let (reply_tx, reply_rx) = std_mpsc::channel::<String>();
@@ -3806,6 +3975,7 @@ impl EmbeddedKernel {
                         profile_dir,
                         env,
                         Arc::clone(&abort_worker),
+                        limits,
                     ));
                 });
 
@@ -4052,9 +4222,17 @@ fn run_stdio_worker_inner() -> Result<u8, String> {
         env: Vec<(String, String)>,
         #[serde(default)]
         profile_dir: Option<PathBuf>,
+        #[serde(default)]
+        workspace_reads: bool,
+        #[serde(default)]
+        memory_bytes: Option<u64>,
     }
     let init: InitFrame = serde_json::from_str(&init_line)
         .map_err(|e| format!("invalid embedded worker init frame: {e}"))?;
+    if let Some(bytes) = init.memory_bytes {
+        crate::harden::limit_own_memory(bytes)
+            .map_err(|e| format!("cannot limit the memory of the Python worker: {e}"))?;
+    }
     let tool_refs: Vec<&str> = init.tools.iter().map(String::as_str).collect();
     let boot_src = bootstrap_source(&tool_refs, &init.env);
     let abort = Arc::new(AbortState::new());
@@ -4068,6 +4246,10 @@ fn run_stdio_worker_inner() -> Result<u8, String> {
             init.profile_dir,
             init.env,
             abort,
+            SandboxLimits {
+                workspace_reads: init.workspace_reads,
+                memory_bytes: init.memory_bytes,
+            },
         ));
     });
 
@@ -4187,6 +4369,7 @@ fn run_stdio_worker_inner() -> Result<u8, String> {
 /// Returns `None` on clean completion or `Some(error_message)` on compilation/runtime exception.
 pub(crate) fn run_one_shot_sandboxed(
     cwd: PathBuf,
+    limits: SandboxLimits,
     source: &str,
     extra_module: impl FnOnce(&rustpython_vm::Context) -> &'static rustpython_vm::builtins::PyModuleDef,
 ) -> Option<String> {
@@ -4199,6 +4382,7 @@ pub(crate) fn run_one_shot_sandboxed(
             None,
             Vec::new(),
             Arc::clone(&abort),
+            limits,
         ));
     });
 
@@ -4255,6 +4439,10 @@ pub(crate) struct EmbeddedSubprocessKernel {
     pub(crate) child: tokio::process::Child,
     #[cfg(unix)]
     pub(crate) pgid: i32,
+    /// Holds the memory limit and ends the worker when dropped.
+    #[cfg(windows)]
+    _job: crate::terminal::JobObject,
+    pub(crate) memory_bytes: Option<u64>,
     reader: tokio::io::BufReader<tokio::process::ChildStdout>,
     writer: tokio::process::ChildStdin,
     pub(crate) tools: Vec<&'static str>,
@@ -4275,6 +4463,7 @@ impl EmbeddedSubprocessKernel {
         directory: &Path,
         env: Vec<(String, String)>,
         profile_dir: Option<PathBuf>,
+        limits: SandboxLimits,
     ) -> Result<Self, String> {
         use std::process::Stdio;
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -4310,6 +4499,20 @@ impl EmbeddedSubprocessKernel {
         command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
 
         let mut child = command.spawn().map_err(|e| e.to_string())?;
+        #[cfg(windows)]
+        let job = {
+            let memory = limits
+                .memory_bytes
+                .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
+            let job = crate::terminal::JobObject::create_limited(memory)
+                .map_err(|e| format!("cannot create a job for the Python worker: {e}"))?;
+            let handle = child
+                .raw_handle()
+                .ok_or("embedded Python worker did not start")?;
+            job.assign(handle.cast())
+                .map_err(|e| format!("cannot limit the Python worker: {e}"))?;
+            job
+        };
         #[cfg(unix)]
         let pgid = child
             .id()
@@ -4330,6 +4533,8 @@ impl EmbeddedSubprocessKernel {
             "tools": tools,
             "env": env,
             "profile_dir": profile_dir,
+            "workspace_reads": limits.workspace_reads,
+            "memory_bytes": limits.memory_bytes,
         });
         writer
             .write_all(format!("{init}\n").as_bytes())
@@ -4362,6 +4567,9 @@ impl EmbeddedSubprocessKernel {
             child,
             #[cfg(unix)]
             pgid,
+            #[cfg(windows)]
+            _job: job,
+            memory_bytes: limits.memory_bytes,
             reader,
             writer,
             tools: tools.to_vec(),
@@ -5324,6 +5532,85 @@ print("STDLIB_AND_NTFS_OK")
             "{payload}"
         );
         kernel.shutdown();
+    }
+
+    /// Issue #98: reads stay in the workspace, and `/proc` is closed in every scope.
+    #[tokio::test]
+    async fn embedded_rustpython_reads_only_its_scope() {
+        let outer = tempfile::tempdir().unwrap();
+        let work = outer.path().join("work");
+        let profile = outer.path().join("profile");
+        std::fs::create_dir_all(profile.join("skills").join("demo")).unwrap();
+        std::fs::create_dir_all(work.join("sub")).unwrap();
+        std::fs::write(outer.path().join("other.txt"), "other user").unwrap();
+        std::fs::write(profile.join("skills").join("demo").join("a.txt"), "skill").unwrap();
+        std::fs::write(work.join("mine.txt"), "mine").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(outer.path().join("other.txt"), work.join("link")).unwrap();
+        let outer_json = serde_json::to_string(&outer.path().to_string_lossy()).unwrap();
+        for workspace_reads in [true, false] {
+            let limits = SandboxLimits {
+                workspace_reads,
+                memory_bytes: None,
+            };
+            let mut kernel =
+                EmbeddedKernel::spawn_limited(&[], Vec::new(), Some(profile.clone()), limits)
+                    .expect("spawn kernel");
+            let code = format!(
+                r#"
+import os, tempfile, mimetypes, sqlite3, zipfile, glob
+outer = {outer_json}
+strict = {strict}
+def refused(call, *args):
+    try:
+        call(*args)
+    except (PermissionError, sqlite3.Error):
+        return True
+    return False
+assert open("mine.txt").read() == "mine"
+assert open(os.path.realpath("mine.txt")).read() == "mine"
+assert open(os.path.join(outer, "profile", "skills", "demo", "a.txt")).read() == "skill"
+with tempfile.TemporaryDirectory() as d:
+    with open(os.path.join(d, "t"), "w") as f: f.write("t")
+    assert os.listdir(d) == ["t"]
+assert mimetypes.guess_type("a.pdf")[0] == "application/pdf"
+names = sorted(e.name for e in os.scandir("."))
+assert "mine.txt" in names, names
+other = os.path.join(outer, "other.txt")
+for call in (open, os.stat, os.lstat, sqlite3.connect if strict else open):
+    assert refused(call, other) == strict, (call, strict)
+for call in (os.listdir, os.scandir, os.chdir):
+    assert refused(call, outer) == strict, (call, strict)
+os.chdir(os.path.join(outer, "work"))
+assert refused(open, "../other.txt") == strict
+assert os.path.exists(other) == (not strict)
+if os.name == "posix":
+    assert refused(open, "link") == strict
+    assert os.path.islink("link")
+    for path in ("/proc/self/environ", "/proc/{pid}/environ", "/proc/1/cmdline",
+                 "/proc/self/root/etc/hostname", "/sys/kernel", "/dev/../proc/self/environ"):
+        assert refused(open, path), path
+        assert refused(os.stat, path), path
+    for path in ("/proc", "/sys", "/dev"):
+        assert refused(os.listdir, path), path
+    open("/dev/null").close()
+    assert refused(open, "/etc/passwd") == strict
+print("SCOPE_OK")
+"#,
+                strict = if workspace_reads { "True" } else { "False" },
+                pid = std::process::id(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(60);
+            let payload = run_test_cell(&mut kernel, &code, &work, deadline).await;
+            assert!(
+                payload["stdout"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("SCOPE_OK"),
+                "workspace_reads={workspace_reads}: {payload}"
+            );
+            kernel.shutdown();
+        }
     }
 
     #[test]

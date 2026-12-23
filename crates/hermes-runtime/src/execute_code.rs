@@ -48,7 +48,7 @@ use tokio::sync::Mutex;
 
 #[cfg(any(windows, feature = "embedded-python"))]
 use crate::embedded_python::{
-    use_subprocess_worker, EmbeddedEvent, EmbeddedKernel, EmbeddedSubprocessKernel,
+    use_subprocess_worker, EmbeddedEvent, EmbeddedKernel, EmbeddedSubprocessKernel, SandboxLimits,
 };
 use crate::excel_tools;
 use crate::file_tools::{
@@ -681,6 +681,15 @@ impl SessionKernel {
         }
     }
 
+    /// The memory limit this kernel runs under, in MB.
+    fn memory_limit_mb(&self) -> Option<u64> {
+        match self {
+            #[cfg(any(windows, feature = "embedded-python"))]
+            Self::EmbeddedProcess(k) => k.memory_bytes.map(|bytes| bytes / (1024 * 1024)),
+            _ => None,
+        }
+    }
+
     fn increment_cells(&mut self) -> u64 {
         match self {
             #[cfg(unix)]
@@ -847,11 +856,13 @@ async fn spawn_embedded(
     directory: &Path,
     env: Vec<(String, String)>,
     profile_dir: Option<PathBuf>,
+    limits: SandboxLimits,
 ) -> Result<SessionKernel, String> {
     if use_subprocess_worker() {
         if let Ok(exe) = std::env::current_exe() {
             let kernel =
-                EmbeddedSubprocessKernel::spawn(&exe, tools, directory, env, profile_dir).await?;
+                EmbeddedSubprocessKernel::spawn(&exe, tools, directory, env, profile_dir, limits)
+                    .await?;
             #[cfg(unix)]
             if let Ok(mut groups) = GROUPS.lock() {
                 groups.insert(kernel.pgid);
@@ -859,7 +870,21 @@ async fn spawn_embedded(
             return Ok(SessionKernel::EmbeddedProcess(Box::new(kernel)));
         }
     }
-    EmbeddedKernel::spawn(tools, env, profile_dir).map(SessionKernel::Embedded)
+    EmbeddedKernel::spawn_limited(tools, env, profile_dir, limits).map(SessionKernel::Embedded)
+}
+
+/// Memory of the embedded worker when `code_execution.max_memory_mb` is not set.
+#[cfg(any(windows, feature = "embedded-python"))]
+const DEFAULT_MAX_MEMORY_MB: u64 = 2048;
+
+#[cfg(any(windows, feature = "embedded-python"))]
+fn sandbox_limits(settings: &crate::terminal::TerminalSettings) -> SandboxLimits {
+    let memory_mb = settings.code_max_memory_mb.unwrap_or(DEFAULT_MAX_MEMORY_MB);
+    SandboxLimits {
+        workspace_reads: settings.code_read_scope
+            == Some(crate::terminal::CodeReadScope::Workspace),
+        memory_bytes: (memory_mb > 0).then(|| memory_mb.saturating_mul(1024 * 1024)),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2618,7 +2643,15 @@ pub(crate) fn call<'a>(
                 #[cfg(any(windows, feature = "embedded-python"))]
                 EngineSelection::Embedded => {
                     let profile_dir = cx.options.profile.map(Path::to_path_buf);
-                    match spawn_embedded(&tools, &directory, env, profile_dir).await {
+                    match spawn_embedded(
+                        &tools,
+                        &directory,
+                        env,
+                        profile_dir,
+                        sandbox_limits(settings),
+                    )
+                    .await
+                    {
                         Ok(k) => k,
                         Err(message) => {
                             return json!({"status": "error", "error": format!("The embedded Python kernel could not start: {message}"), "tool_calls_made": 0, "duration_seconds": 0});
@@ -2789,6 +2822,7 @@ pub(crate) fn call<'a>(
             }
             Cell::Died => {
                 let detail = clean(raw_text.trim());
+                let limit = kernel.memory_limit_mb();
                 discard_and_reap(kernel).await;
                 result.insert("status".into(), json!("error"));
                 result.insert("output".into(), json!(""));
@@ -2799,12 +2833,15 @@ pub(crate) fn call<'a>(
                 result.insert(
                     "error".into(),
                     json!(format!(
-                        "The session kernel died while running the cell{}",
+                        "The session kernel died while running the cell{}{}",
                         if detail.is_empty() {
                             ".".to_owned()
                         } else {
                             format!(": {detail}")
-                        }
+                        },
+                        limit.map_or_else(String::new, |mb| format!(
+                            " It may have reached its memory limit of {mb} MB: process large data in parts. The next cell starts a new kernel without the earlier variables."
+                        ))
                     )),
                 );
             }
@@ -2871,6 +2908,7 @@ mod tests {
             state_scope: None,
             approval_policy: None,
             image_input_mode_text: false,
+            user_images: &[],
         }
     }
 

@@ -133,6 +133,7 @@ pub fn run_cli() -> ExitCode {
             }
         };
     }
+    hermes_runtime::harden::hide_process_from_peers();
     #[cfg(any(windows, feature = "embedded-python"))]
     hermes_runtime::embedded_python::enable_subprocess_worker();
 
@@ -235,6 +236,7 @@ fn run_embedded_skills() -> ExitCode {
 }
 
 fn run_embedded_owner() -> ExitCode {
+    hermes_runtime::harden::hide_process_from_peers();
     #[cfg(any(windows, feature = "embedded-python"))]
     hermes_runtime::embedded_python::enable_subprocess_worker();
 

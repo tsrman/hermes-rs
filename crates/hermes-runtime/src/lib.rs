@@ -26,6 +26,7 @@ mod excel_tools;
 pub mod execute_code;
 mod file_tools;
 mod fuzzy;
+pub mod harden;
 pub mod image_gen;
 pub mod journal;
 pub mod local_owner;

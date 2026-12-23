@@ -58,6 +58,12 @@ jobs:
         run: |
           cargo clippy -p hermes-runtime -p hermes-cli --all-targets --locked --features hermes-runtime/embedded-python,hermes-cli/embedded-python -- -D warnings
           cargo test -p hermes-runtime -p hermes-cli --locked --features hermes-runtime/embedded-python,hermes-cli/embedded-python
+      - name: Check the limits of embedded Python in the gateway
+        env:
+          HSR_EMBEDDED_TESTS: "1"
+        run: |
+          cargo build --locked -p hermes-cli --features embedded-python
+          python3 -m unittest discover -s compat -p test_gateway.py -k embedded_python -v
 
   cli-windows:
     name: CLI & runtime (Windows)

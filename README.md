@@ -169,6 +169,19 @@ code_execution:
 
 Use `embedded` (or `rustpython`) to force the built-in RustPython engine (fails closed on builds without `--features embedded-python`).
 
+The embedded engine has two limits of its own:
+
+```yaml
+code_execution:
+  read_scope: workspace # workspace | system
+  max_memory_mb: 2048   # 0 removes the limit
+```
+
+- `read_scope: workspace` lets the code read only the workspace, its temporary directory and the profile's skills. It is the default for the HTTP API (`platforms.api_server`); elsewhere the default is `system`, which allows every file that is not protected. `/proc`, `/sys`, `/dev` and `/run` are closed in both.
+- `max_memory_mb` limits the worker process on Linux and Windows. Code that exceeds it ends its kernel, and the next cell starts a new one. macOS has no such limit.
+
+Neither setting applies to system Python or `terminal`, which can read whatever the `hsr` user can.
+
 ## CLI Commands
 
 | Command | Description |

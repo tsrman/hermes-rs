@@ -630,6 +630,7 @@ async fn deferred_mcp_tools_work_through_tool_search_and_per_server_approval() {
         state_scope: None,
         approval_policy: Some(&approval_policy),
         image_input_mode_text: false,
+        user_images: &[],
     };
     let outcome = run_turn(
         &route,

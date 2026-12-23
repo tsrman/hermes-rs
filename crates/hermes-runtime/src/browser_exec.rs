@@ -715,6 +715,7 @@ pub(crate) async fn call(
     task_id: &str,
     vision_native: bool,
     python_engine: Option<&str>,
+    workspace_reads: bool,
     arguments: &str,
 ) -> Value {
     let args: Value = serde_json::from_str(arguments).unwrap_or(Value::Null);
@@ -782,11 +783,13 @@ pub(crate) async fn call(
                 settings.allow_private_urls,
                 timeout_secs,
                 vision_native,
+                workspace_reads,
             )
             .await;
         }
         #[cfg(not(any(windows, feature = "embedded-python")))]
         {
+            let _ = workspace_reads;
             return json!({
                 "error": "No system Python interpreter (python3/python) found for browser_exec. Install Python or use browser_cdp directly."
             });
@@ -1065,6 +1068,7 @@ _hermes_browser_bridge.finish(_exit_code, _stdout_buf.getvalue(), _stderr_buf.ge
         allow_private_urls: bool,
         timeout_secs: f64,
         vision_native: bool,
+        workspace_reads: bool,
     ) -> Value {
         let started = Instant::now();
         let abort = Arc::new(AtomicBool::new(false));
@@ -1101,6 +1105,10 @@ _hermes_browser_bridge.finish(_exit_code, _stdout_buf.getvalue(), _stderr_buf.ge
 
                     let run_err = crate::embedded_python::run_one_shot_sandboxed(
                         artifact_owned,
+                        crate::embedded_python::SandboxLimits {
+                            workspace_reads,
+                            memory_bytes: None,
+                        },
                         &full_source,
                         _hermes_browser_bridge::module_def,
                     );
@@ -1185,6 +1193,7 @@ mod tests {
             "exec-block-test",
             false,
             None,
+            false,
             r#"{"code": "goto_url('http://127.0.0.1:8080/admin')"}"#,
         )
         .await;
@@ -1257,6 +1266,7 @@ mod tests {
             "exec-mock-test",
             false,
             None,
+            false,
             r#"{"code": "info = js('document.title')\nprint('TITLE=' + str(info))\ntry:\n    cdp('Page.navigate', {'url': 'http://' + '169.254.169.254/latest'})\nexcept Exception as e:\n    print('META_BLOCKED=' + str(e))"}"#,
         )
         .await;
@@ -1368,9 +1378,16 @@ try:
 except Exception as e:
     print('META_BLOCKED=' + str(e))
 "#;
-        let out =
-            embedded_runner::run_in_embedded_python(script, &artifact_dir, sup, true, 30.0, true)
-                .await;
+        let out = embedded_runner::run_in_embedded_python(
+            script,
+            &artifact_dir,
+            sup,
+            true,
+            30.0,
+            true,
+            false,
+        )
+        .await;
         assert_eq!(out["success"], json!(true), "out was: {out}");
         let stdout = out["stdout"].as_str().unwrap();
         assert!(stdout.contains("TITLE=RustPython CDP Title"), "{stdout}");
