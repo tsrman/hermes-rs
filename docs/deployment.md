@@ -84,6 +84,10 @@ API_SERVER_MODEL_NAME=hermes-agent
 
 API server поддерживает OpenAI-совместимые клиенты (`GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses` с заголовком `X-Hermes-Session-Key` и `previous_response_id`), Runs API (`/v1/runs`, `/events`, `/stop`, `/clarify`, `/approval`) и встроенный **Web Dashboard** на `http://127.0.0.1:8642/` (чат, просмотр сессий SQLite, статус платформ, MCP и cron).
 
+### Open WebUI с отдельной песочницей на пользователя
+
+Pipe и брокер для Open WebUI, которые запускают отдельный контейнер `hsr` на каждого пользователя, описаны в [deploy/openwebui](../deploy/openwebui/README.md).
+
 ### Подключение Telegram, Discord, Slack и голосового ввода (STT)
 
 `hsr gateway run` может запускать HTTP API, Web Dashboard, Telegram, Discord и Slack одновременно (или выборочно через `--only api|telegram|discord|slack`). По умолчанию доступ во всех мессенджерах **fail-closed** (узнать свой ID можно командой `/whoami` или `!whoami`):

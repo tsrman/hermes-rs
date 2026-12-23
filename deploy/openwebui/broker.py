@@ -1,0 +1,927 @@
+"""Broker between an Open WebUI Pipe and one disposable `hsr` container per user.
+
+Control API (port 8080, called by the Pipe with a short-lived signed JWT):
+    PUT    /v1/files/{file_id}/{name}   store an attachment as uploads/<file_id>-<name>
+    GET    /v1/files                    list workspace files
+    GET    /v1/files/content?path=...   download one workspace file
+    DELETE /v1/files?path=...           delete one workspace file
+    POST   /v1/runs                     run one turn, answer with NDJSON events
+
+Model API (port 8081, called by the sandboxes with their own random token):
+    POST   /v1/chat/completions         forwarded to the real provider
+
+The provider key stays in this process. A sandbox only reaches this broker: each user has a separate
+internal Docker network. State is in memory, so run exactly one broker per Docker host and
+`HSR_INSTANCE`; a restart removes the containers and keeps the workspaces.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import io
+import ipaddress
+import json
+import logging
+import os
+import re
+import secrets
+import signal
+import socket
+import tarfile
+import tempfile
+import time
+from contextlib import suppress
+from dataclasses import dataclass, field
+
+import aiohttp
+import jwt
+from aiohttp import web
+
+log = logging.getLogger("hsr-broker")
+
+SANDBOX_UID = 10001
+WORKSPACE = "/workspace"
+MAX_LISTED_FILES = 20_000
+MAX_LISTING_BYTES = 8 * 1024 * 1024
+TERMINAL_EVENTS = {"run.completed", "run.cancelled", "run.interrupted", "run.failed"}
+JWT_ISSUER = "open-webui-hsr-pipe"
+JWT_AUDIENCE = "hsr-broker"
+JWT_MAX_LIFETIME = 120
+MB = 1024 * 1024
+
+
+def env_int(name: str, default: int) -> int:
+    return int(os.environ.get(name) or default)
+
+
+class Settings:
+    def __init__(self) -> None:
+        self.secret = os.environ.get("HSR_BROKER_SECRET", "")
+        if len(self.secret) < 32:
+            raise SystemExit("HSR_BROKER_SECRET must have at least 32 characters")
+        self.upstream_url = os.environ.get("UPSTREAM_BASE_URL", "").rstrip("/")
+        self.upstream_key = os.environ.get("UPSTREAM_API_KEY", "")
+        self.upstream_model = os.environ.get("UPSTREAM_MODEL", "")
+        if not self.upstream_url or not self.upstream_model:
+            raise SystemExit("UPSTREAM_BASE_URL and UPSTREAM_MODEL are required")
+        self.context_length = env_int("UPSTREAM_CONTEXT_LENGTH", 0)
+        self.image = os.environ.get("HSR_IMAGE") or "ghcr.io/tsrman/hermes-rs:latest-embedded"
+        self.runtime = os.environ.get("HSR_RUNTIME", "")
+        self.instance = os.environ.get("HSR_INSTANCE") or "hsr"
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,20}", self.instance):
+            raise SystemExit("HSR_INSTANCE must match [a-z0-9][a-z0-9-]{0,20}")
+        self.subnet_pool = ipaddress.ip_network(
+            os.environ.get("HSR_SUBNET_POOL") or "10.213.0.0/16"
+        )
+        self.max_containers = env_int("HSR_MAX_CONTAINERS", 30)
+        self.idle_seconds = env_int("HSR_IDLE_SECONDS", 900)
+        self.run_seconds = env_int("HSR_RUN_SECONDS", 900)
+        self.max_model_calls = env_int("HSR_MAX_MODEL_CALLS_PER_RUN", 60)
+        self.memory_mb = env_int("HSR_MEMORY_MB", 512)
+        self.cpus = float(os.environ.get("HSR_CPUS") or 1)
+        self.pids = env_int("HSR_PIDS", 128)
+        self.quota_bytes = env_int("HSR_WORKSPACE_MB", 1024) * MB
+        self.max_file_bytes = env_int("HSR_MAX_FILE_MB", 100) * MB
+        self.docker_socket = os.environ.get("DOCKER_SOCKET") or "/var/run/docker.sock"
+
+
+class DockerError(Exception):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(f"Docker API {status}: {message}")
+        self.status = status
+
+
+class Docker:
+    """The few Docker Engine API calls the broker needs."""
+
+    def __init__(self, socket_path: str) -> None:
+        self.socket_path = socket_path
+        self.http: aiohttp.ClientSession | None = None
+
+    async def open(self) -> None:
+        self.http = aiohttp.ClientSession(
+            connector=aiohttp.UnixConnector(path=self.socket_path, limit=0),
+            timeout=aiohttp.ClientTimeout(total=120),
+        )
+
+    async def close(self) -> None:
+        if self.http:
+            await self.http.close()
+
+    def request(self, method: str, path: str, **kwargs):
+        assert self.http is not None
+        return self.http.request(method, f"http://docker{path}", **kwargs)
+
+    @staticmethod
+    async def check(response: aiohttp.ClientResponse) -> None:
+        if response.status >= 400:
+            text = await response.text()
+            with suppress(ValueError):
+                text = json.loads(text).get("message", text)
+            raise DockerError(response.status, text[:500])
+
+    async def call(self, method: str, path: str, **kwargs):
+        async with self.request(method, path, **kwargs) as response:
+            await self.check(response)
+            body = await response.read()
+            return json.loads(body) if body.strip() else None
+
+    async def remove(self, path: str) -> None:
+        try:
+            await self.call("DELETE", path)
+        except DockerError as error:
+            if error.status != 404:
+                raise
+
+    async def exec(self, container: str, argv: list[str], limit: int) -> tuple[int, bytes, bool]:
+        """Run argv in the container: exit code, stdout, and whether stdout was cut at `limit`."""
+        created = await self.call(
+            "POST",
+            f"/containers/{container}/exec",
+            json={
+                "Cmd": argv,
+                "AttachStdout": True,
+                "AttachStderr": False,
+                "User": f"{SANDBOX_UID}:{SANDBOX_UID}",
+            },
+        )
+        out = bytearray()
+        async with self.request(
+            "POST", f"/exec/{created['Id']}/start", json={"Detach": False, "Tty": False}
+        ) as response:
+            await self.check(response)
+            while True:
+                try:
+                    header = await response.content.readexactly(8)
+                    out += await response.content.readexactly(int.from_bytes(header[4:], "big"))
+                except asyncio.IncompleteReadError:
+                    break
+                if len(out) > limit:
+                    return -1, bytes(out[:limit]), True
+        state = await self.call("GET", f"/exec/{created['Id']}/json")
+        code = state["ExitCode"]
+        return (-1 if code is None else code), bytes(out), False
+
+
+@dataclass
+class Sandbox:
+    container: str
+    network: str
+    subnet: str
+    url: str
+    api_key: str
+    model_token: str
+
+
+@dataclass
+class User:
+    key: str
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    sandbox: Sandbox | None = None
+    running: bool = False
+    model_calls: int = 0
+    last_used: float = field(default_factory=time.monotonic)
+
+
+class Refused(Exception):
+    """A problem the person can act on; the Pipe shows the message."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def user_key(instance: str, subject: str) -> str:
+    return hashlib.sha256(f"{instance}\0{subject}".encode()).hexdigest()[:32]
+
+
+def workspace_path(raw: str) -> str:
+    """A relative path inside the workspace, or a refusal."""
+    parts = raw.split("/")
+    if not raw or len(raw) > 1000 or "\0" in raw or any(p in ("", ".", "..") for p in parts):
+        raise Refused(400, "invalid file path")
+    return raw
+
+
+def upload_name(file_id: str, name: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", file_id):
+        raise Refused(400, "invalid file id")
+    name = re.sub(r"[\x00-\x1f\x7f/\\]", "_", name).strip() or "file"
+    stem, dot, ext = name.rpartition(".")
+    if not dot or len(ext.encode()) > 16:
+        stem, dot, ext = name, "", ""
+    stem = stem.encode()[:150].decode("utf-8", "ignore")
+    return f"{file_id}-{stem}{dot}{ext}"
+
+
+def parse_listing(raw: bytes) -> dict[str, tuple[int, str]]:
+    files: dict[str, tuple[int, str]] = {}
+    for row in raw.split(b"\0"):
+        size, _, rest = row.partition(b"\t")
+        mtime, _, path = rest.partition(b"\t")
+        if path:
+            files[path.decode("utf-8", "replace")] = (int(size), mtime.decode())
+    return files
+
+
+class Broker:
+    def __init__(self, settings: Settings) -> None:
+        self.settings = settings
+        self.docker = Docker(settings.docker_socket)
+        self.http: aiohttp.ClientSession | None = None
+        self.users: dict[str, User] = {}
+        self.tokens: dict[str, User] = {}
+        self.subnets: set[str] = set()
+        self.capacity_lock = asyncio.Lock()
+        self.starting: set[str] = set()
+        self.self_id = ""
+        self.isolated_gateway = False
+        self.background: set[asyncio.Task] = set()
+
+    # ---- lifecycle ----
+
+    async def start(self) -> None:
+        await self.docker.open()
+        self.http = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(total=None, connect=10, sock_read=600),
+            auto_decompress=False,
+        )
+        version = await self.docker.call("GET", "/version")
+        # Docker 28+: without this, a sandbox can still reach services on the host's bridge address.
+        self.isolated_gateway = int(version["Version"].split(".")[0]) >= 28
+        if not self.isolated_gateway:
+            log.warning("Docker older than 28: sandboxes can reach services listening on the host")
+        me = await self.docker.call("GET", f"/containers/{socket.gethostname()}/json")
+        self.self_id = me["Id"]
+        await self.clean_leftovers()
+        try:
+            await self.docker.call("GET", f"/images/{self.settings.image}/json")
+        except DockerError as error:
+            if error.status != 404:
+                raise
+            log.info("pulling %s", self.settings.image)
+            async with self.docker.request(
+                "POST",
+                "/images/create",
+                params={"fromImage": self.settings.image},
+                timeout=aiohttp.ClientTimeout(total=1800),
+            ) as response:
+                await self.docker.check(response)
+                await response.read()
+            await self.docker.call("GET", f"/images/{self.settings.image}/json")
+        self.spawn(self.reap_idle())
+
+    async def stop(self) -> None:
+        for task in list(self.background):
+            task.cancel()
+        await asyncio.gather(*self.background, return_exceptions=True)
+        await asyncio.gather(
+            *(self.destroy(user) for user in self.users.values()), return_exceptions=True
+        )
+        if self.http:
+            await self.http.close()
+        await self.docker.close()
+
+    def spawn(self, coroutine) -> asyncio.Task:
+        task = asyncio.create_task(coroutine)
+        self.background.add(task)
+        task.add_done_callback(self.background.discard)
+        return task
+
+    def labels(self) -> dict[str, str]:
+        return {"hsr-broker.instance": self.settings.instance}
+
+    async def clean_leftovers(self) -> None:
+        """Remove what an earlier broker process of this instance left; workspaces stay."""
+        chosen = json.dumps({"label": [f"hsr-broker.instance={self.settings.instance}"]})
+        for item in await self.docker.call(
+            "GET", "/containers/json", params={"all": "1", "filters": chosen}
+        ):
+            await self.docker.remove(f"/containers/{item['Id']}?force=1&v=1")
+        for item in await self.docker.call("GET", "/networks", params={"filters": chosen}):
+            await self.remove_network(item["Id"])
+
+    async def remove_network(self, network: str) -> None:
+        with suppress(DockerError):
+            await self.docker.call(
+                "POST",
+                f"/networks/{network}/disconnect",
+                json={"Container": self.self_id, "Force": True},
+            )
+        await self.docker.remove(f"/networks/{network}")
+
+    async def reap_idle(self) -> None:
+        while True:
+            await asyncio.sleep(min(30, max(1, self.settings.idle_seconds / 4)))
+            for user in list(self.users.values()):
+                idle = time.monotonic() - user.last_used
+                busy = user.running or user.lock.locked()
+                if not user.sandbox or busy or idle < self.settings.idle_seconds:
+                    continue
+                async with user.lock:
+                    try:
+                        await self.destroy(user)
+                    except Exception:
+                        log.exception("removing an idle sandbox failed")
+
+    # ---- sandboxes ----
+
+    def user(self, subject: str) -> User:
+        key = user_key(self.settings.instance, subject)
+        user = self.users.setdefault(key, User(key))
+        user.last_used = time.monotonic()
+        return user
+
+    async def ensure(self, user: User) -> Sandbox:
+        """The user's running sandbox. The caller holds `user.lock`."""
+        if user.sandbox:
+            with suppress(DockerError):
+                state = await self.docker.call("GET", f"/containers/{user.sandbox.container}/json")
+                if state["State"]["Running"]:
+                    return user.sandbox
+            await self.destroy(user)
+        async with self.capacity_lock:
+            await self.make_room()
+            self.starting.add(user.key)
+        try:
+            user.sandbox = await self.create(user)
+        finally:
+            self.starting.discard(user.key)
+        self.tokens[user.sandbox.model_token] = user
+        return user.sandbox
+
+    async def make_room(self) -> None:
+        active = [u for u in self.users.values() if u.sandbox]
+        if len(active) + len(self.starting) < self.settings.max_containers:
+            return
+        idle = [u for u in active if not u.running and not u.lock.locked()]
+        if not idle:
+            raise Refused(503, "Все места заняты. Повторите запрос через несколько минут.")
+        oldest = min(idle, key=lambda u: u.last_used)
+        async with oldest.lock:
+            await self.destroy(oldest)
+
+    async def create_network(self, name: str) -> tuple[str, str]:
+        options = {}
+        if self.isolated_gateway:
+            options["com.docker.network.bridge.gateway_mode_ipv4"] = "isolated"
+        for subnet in self.settings.subnet_pool.subnets(new_prefix=29):
+            text = str(subnet)
+            if text in self.subnets:
+                continue
+            self.subnets.add(text)
+            try:
+                made = await self.docker.call(
+                    "POST",
+                    "/networks/create",
+                    json={
+                        "Name": name,
+                        "Driver": "bridge",
+                        "Internal": True,
+                        "IPAM": {"Config": [{"Subnet": text}]},
+                        "Options": options,
+                        "Labels": self.labels(),
+                    },
+                )
+                return made["Id"], text
+            except DockerError as error:
+                # An overlapping subnet belongs to someone else: leave it marked and go on.
+                if "overlap" not in str(error).lower():
+                    self.subnets.discard(text)
+                    raise
+        raise Refused(503, "Нет свободных подсетей для новой песочницы.")
+
+    async def create(self, user: User) -> Sandbox:
+        s = self.settings
+        name = f"{s.instance}-{user.key}"
+        volume = f"{s.instance}-ws-{user.key}"
+        api_key, model_token = secrets.token_hex(32), secrets.token_hex(32)
+        network, subnet = await self.create_network(name)
+        container = ""
+        try:
+            await self.docker.call(
+                "POST",
+                f"/networks/{network}/connect",
+                json={"Container": self.self_id, "EndpointConfig": {"Aliases": ["broker"]}},
+            )
+            await self.docker.call(
+                "POST",
+                "/volumes/create",
+                json={"Name": volume, "Labels": {"hsr-broker.workspace": s.instance}},
+            )
+            host = {
+                "NetworkMode": network,
+                "Mounts": [{"Type": "volume", "Source": volume, "Target": WORKSPACE}],
+                "Tmpfs": {"/tmp": "nosuid,nodev,noexec,size=128m"},
+                "ReadonlyRootfs": True,
+                "Init": True,
+                "CapDrop": ["ALL"],
+                "SecurityOpt": ["no-new-privileges:true"],
+                "Memory": s.memory_mb * MB,
+                "MemorySwap": s.memory_mb * MB,
+                "NanoCpus": int(s.cpus * 1_000_000_000),
+                "PidsLimit": s.pids,
+                "LogConfig": {
+                    "Type": "json-file",
+                    "Config": {"max-size": "5m", "max-file": "1"},
+                },
+            }
+            if s.runtime:
+                host["Runtime"] = s.runtime
+            made = await self.docker.call(
+                "POST",
+                "/containers/create",
+                params={"name": name},
+                json={
+                    "Image": s.image,
+                    "Cmd": ["gateway", "run", "--only", "api", "--host", "0.0.0.0"],
+                    # Code in the sandbox can read this key: it is useless outside this sandbox.
+                    "Env": [
+                        f"API_SERVER_KEY={api_key}",
+                        "HERMES_PYTHON_ENGINE=embedded",
+                    ],
+                    "Labels": self.labels(),
+                    "HostConfig": host,
+                },
+            )
+            container = made["Id"]
+            await self.put_config(container, model_token)
+            await self.docker.call("POST", f"/containers/{container}/start")
+            state = await self.docker.call("GET", f"/containers/{container}/json")
+            address = next(iter(state["NetworkSettings"]["Networks"].values()))["IPAddress"]
+            sandbox = Sandbox(
+                container, network, subnet, f"http://{address}:8642", api_key, model_token
+            )
+            await self.wait_healthy(sandbox)
+            log.info(json.dumps({"event": "sandbox.started", "user": user.key}))
+            return sandbox
+        except BaseException:
+            await asyncio.shield(self.spawn(self.discard(container, network, subnet)))
+            raise
+
+    async def put_config(self, container: str, model_token: str) -> None:
+        """Write config.yaml (JSON is valid YAML) into the container's own profile volume."""
+        model = {
+            "default": "hsr",
+            "base_url": "http://broker:8081/v1",
+            "api_key": model_token,
+        }
+        if self.settings.context_length:
+            model["context_length"] = self.settings.context_length
+        config = {
+            "model": model,
+            "platform_toolsets": {"api_server": ["file", "code_execution"]},
+            "code_execution": {"python_engine": "embedded"},
+            "approvals": {"edits": "off"},
+        }
+        data = json.dumps(config, indent=2).encode()
+        out = io.BytesIO()
+        with tarfile.open(fileobj=out, mode="w") as tar:
+            info = tarfile.TarInfo("config.yaml")
+            info.size, info.mode = len(data), 0o600
+            info.uid = info.gid = SANDBOX_UID
+            tar.addfile(info, io.BytesIO(data))
+        await self.docker.call(
+            "PUT",
+            f"/containers/{container}/archive",
+            params={"path": "/data/profile"},
+            data=out.getvalue(),
+        )
+
+    async def wait_healthy(self, sandbox: Sandbox) -> None:
+        assert self.http is not None
+        for _ in range(100):
+            with suppress(aiohttp.ClientError, asyncio.TimeoutError):
+                async with self.http.get(
+                    f"{sandbox.url}/health", timeout=aiohttp.ClientTimeout(total=2)
+                ) as response:
+                    if response.status == 200:
+                        return
+            await asyncio.sleep(0.2)
+        raise Refused(503, "Песочница не запустилась. Обратитесь к администратору.")
+
+    async def discard(self, container: str, network: str, subnet: str) -> None:
+        if container:
+            await self.docker.remove(f"/containers/{container}?force=1&v=1")
+        await self.remove_network(network)
+        self.subnets.discard(subnet)
+
+    async def destroy(self, user: User) -> None:
+        sandbox, user.sandbox = user.sandbox, None
+        if sandbox:
+            self.tokens.pop(sandbox.model_token, None)
+            await self.discard(sandbox.container, sandbox.network, sandbox.subnet)
+            log.info(json.dumps({"event": "sandbox.removed", "user": user.key}))
+
+    # ---- workspace ----
+
+    async def listing(self, sandbox: Sandbox) -> dict[str, tuple[int, str]]:
+        argv = ["find", WORKSPACE, "-xdev", "-type", "f", "-printf", r"%s\t%T@\t%P\0"]
+        _, raw, cut = await self.docker.exec(sandbox.container, argv, MAX_LISTING_BYTES)
+        files = parse_listing(raw)
+        if cut or len(files) > MAX_LISTED_FILES:
+            raise Refused(507, "В рабочей папке слишком много файлов.")
+        return files
+
+    def over_quota(self, files: dict[str, tuple[int, str]]) -> bool:
+        return sum(size for size, _ in files.values()) > self.settings.quota_bytes
+
+    async def watch_quota(self, sandbox: Sandbox) -> str:
+        """Return a message once the workspace is over its limit during a run."""
+        while True:
+            await asyncio.sleep(5)
+            try:
+                if self.over_quota(await self.listing(sandbox)):
+                    return "Рабочая папка превысила допустимый размер, запуск остановлен."
+            except Refused as refused:
+                return str(refused)
+            except (DockerError, aiohttp.ClientError):
+                continue
+
+
+broker_key: web.AppKey[Broker] = web.AppKey("broker", Broker)
+
+
+@web.middleware
+async def errors(request: web.Request, handler):
+    try:
+        return await handler(request)
+    except Refused as refused:
+        return web.json_response({"error": str(refused)}, status=refused.status)
+    except (DockerError, aiohttp.ClientError):
+        log.exception("request failed")
+        return web.json_response({"error": "Внутренняя ошибка песочницы."}, status=502)
+
+
+@web.middleware
+async def authenticate(request: web.Request, handler):
+    if request.path == "/health":
+        return await handler(request)
+    broker = request.app[broker_key]
+    peer = ipaddress.ip_address(request.remote or "0.0.0.0")
+    if peer in broker.settings.subnet_pool:
+        raise Refused(403, "not available from a sandbox")
+    scheme, _, token = request.headers.get("Authorization", "").partition(" ")
+    try:
+        claims = jwt.decode(
+            token if scheme == "Bearer" else "",
+            broker.settings.secret,
+            algorithms=["HS256"],
+            issuer=JWT_ISSUER,
+            audience=JWT_AUDIENCE,
+            leeway=5,
+            options={"require": ["sub", "iat", "exp"]},
+        )
+    except jwt.PyJWTError as error:
+        raise Refused(401, "unauthorized") from error
+    if claims["exp"] - claims["iat"] > JWT_MAX_LIFETIME or not claims["sub"]:
+        raise Refused(401, "unauthorized")
+    request["user"] = broker.user(claims["sub"])
+    return await handler(request)
+
+
+async def health(_: web.Request) -> web.Response:
+    return web.json_response({"status": "ok"})
+
+
+async def put_file(request: web.Request) -> web.Response:
+    broker, user = request.app[broker_key], request["user"]
+    name = upload_name(request.match_info["file_id"], request.match_info["name"])
+    path = f"uploads/{name}"
+    limit = broker.settings.max_file_bytes
+    with tempfile.TemporaryFile() as body:
+        size = 0
+        async for chunk in request.content.iter_chunked(256 * 1024):
+            size += len(chunk)
+            if size > limit:
+                raise Refused(413, f"Файл больше {limit // MB} МБ.")
+            await asyncio.to_thread(body.write, chunk)
+        body.seek(0)
+        async with user.lock:
+            sandbox = await broker.ensure(user)
+            files = await broker.listing(sandbox)
+            # An attachment comes with every turn of a chat: keep the copy already in place, which
+            # the person or the model may have changed.
+            if path in files:
+                return web.json_response({"path": path, "stored": False})
+            if sum(s for s, _ in files.values()) + size > broker.settings.quota_bytes:
+                raise Refused(507, "Рабочая папка заполнена. Удалите лишнее: /files, /delete путь")
+
+            async def tar_stream():
+                folder = tarfile.TarInfo("uploads")
+                folder.type, folder.mode = tarfile.DIRTYPE, 0o755
+                info = tarfile.TarInfo(path)
+                info.size, info.mode, info.mtime = size, 0o644, int(time.time())
+                for item in (folder, info):
+                    item.uid = item.gid = SANDBOX_UID
+                    yield item.tobuf(tarfile.GNU_FORMAT)
+                while chunk := await asyncio.to_thread(body.read, 256 * 1024):
+                    yield chunk
+                yield b"\0" * (-size % 512 + 1024)
+
+            await broker.docker.call(
+                "PUT",
+                f"/containers/{sandbox.container}/archive",
+                params={"path": WORKSPACE},
+                data=tar_stream(),
+            )
+    user.last_used = time.monotonic()
+    return web.json_response({"path": path, "stored": True})
+
+
+async def list_files(request: web.Request) -> web.Response:
+    broker, user = request.app[broker_key], request["user"]
+    async with user.lock:
+        files = await broker.listing(await broker.ensure(user))
+    return web.json_response(
+        {
+            "files": [{"path": p, "size": size} for p, (size, _) in sorted(files.items())],
+            "quota": broker.settings.quota_bytes,
+        }
+    )
+
+
+async def get_file(request: web.Request) -> web.StreamResponse:
+    broker, user = request.app[broker_key], request["user"]
+    path = workspace_path(request.query.get("path", ""))
+    limit = broker.settings.max_file_bytes
+    with tempfile.TemporaryFile() as spool:
+        async with user.lock:
+            sandbox = await broker.ensure(user)
+            async with broker.docker.request(
+                "GET",
+                f"/containers/{sandbox.container}/archive",
+                params={"path": f"{WORKSPACE}/{path}"},
+            ) as source:
+                if source.status == 404:
+                    raise Refused(404, "Файл не найден.")
+                await broker.docker.check(source)
+                total = 0
+                async for chunk in source.content.iter_chunked(256 * 1024):
+                    total += len(chunk)
+                    if total > limit + MB:
+                        raise Refused(413, f"Файл больше {limit // MB} МБ.")
+                    await asyncio.to_thread(spool.write, chunk)
+        spool.seek(0)
+        with tarfile.open(fileobj=spool, mode="r:") as tar:
+            member = tar.next()
+            # A symlink or a directory is never followed.
+            if member is None or not member.isreg():
+                raise Refused(404, "Файл не найден.")
+            data = tar.extractfile(member)
+            assert data is not None
+            response = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
+            response.content_length = member.size
+            await response.prepare(request)
+            while chunk := await asyncio.to_thread(data.read, 256 * 1024):
+                await response.write(chunk)
+            await response.write_eof()
+    return response
+
+
+async def delete_file(request: web.Request) -> web.Response:
+    broker, user = request.app[broker_key], request["user"]
+    path = workspace_path(request.query.get("path", ""))
+    if user.running:
+        raise Refused(409, "Дождитесь окончания текущего запуска.")
+    async with user.lock:
+        sandbox = await broker.ensure(user)
+        code, _, _ = await broker.docker.exec(
+            sandbox.container, ["rm", "--", f"{WORKSPACE}/{path}"], 1024
+        )
+    if code != 0:
+        raise Refused(404, "Файл не найден.")
+    return web.json_response({"deleted": path})
+
+
+async def create_run(request: web.Request) -> web.StreamResponse:
+    broker, user = request.app[broker_key], request["user"]
+    try:
+        body = await request.json()
+        turn = {
+            "input": body["input"],
+            "session_id": str(body["chat_id"]),
+            "instructions": body.get("instructions") or None,
+            "conversation_history": body.get("history") or None,
+        }
+    except (ValueError, KeyError, TypeError) as error:
+        raise Refused(400, "invalid run request") from error
+    # Changed files are found by comparing the workspace, so one user has one run at a time.
+    if user.running:
+        raise Refused(409, "Предыдущий запрос ещё выполняется. Дождитесь его окончания.")
+    user.running, user.model_calls = True, 0
+    try:
+        async with user.lock:
+            sandbox = await broker.ensure(user)
+            before = await broker.listing(sandbox)
+            if broker.over_quota(before):
+                raise Refused(507, "Рабочая папка заполнена. Удалите лишнее: /files, /delete путь")
+        response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
+        await response.prepare(request)
+        await stream_run(broker, user, sandbox, turn, before, response)
+        return response
+    finally:
+        user.running, user.last_used = False, time.monotonic()
+
+
+async def stream_run(broker, user, sandbox, turn, before, response) -> None:
+    async def send(event: dict) -> None:
+        await response.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
+
+    headers = {"Authorization": f"Bearer {sandbox.api_key}"}
+    started = time.monotonic()
+    run_url, final, problem = "", None, ""
+    quota = asyncio.create_task(broker.watch_quota(sandbox))
+    try:
+        async with asyncio.timeout(broker.settings.run_seconds):
+            async with broker.http.post(
+                f"{sandbox.url}/v1/runs", json=turn, headers=headers
+            ) as made:
+                if made.status >= 300:
+                    detail = (await made.text())[:300]
+                    log.error("run was not accepted: %s %s", made.status, detail)
+                    raise Refused(502, "Песочница не приняла запрос.")
+                run_url = f"{sandbox.url}/v1/runs/{(await made.json())['run_id']}"
+            async with broker.http.get(f"{run_url}/events", headers=headers) as events:
+                events.raise_for_status()
+                buffer = b""
+                chunks = events.content.iter_any().__aiter__()
+                while final is None:
+                    step = asyncio.ensure_future(chunks.__anext__())
+                    done, _ = await asyncio.wait(
+                        {step, quota}, return_when=asyncio.FIRST_COMPLETED
+                    )
+                    if quota in done:
+                        step.cancel()
+                        problem = quota.result()
+                        break
+                    try:
+                        buffer += step.result()
+                    except StopAsyncIteration:
+                        break
+                    *lines, buffer = buffer.split(b"\n")
+                    if not lines:
+                        continue
+                    for line in lines:
+                        if not line.startswith(b"data:"):
+                            # Pass keepalives on: writing also notices a client that has gone.
+                            if line.startswith(b":"):
+                                await send({"event": "keepalive"})
+                            continue
+                        event = json.loads(line[5:])
+                        if event["event"] in TERMINAL_EVENTS:
+                            final = event
+                        elif event["event"].startswith("tool."):
+                            await send(
+                                {
+                                    k: event[k]
+                                    for k in ("event", "tool", "call_id", "preview", "is_error")
+                                    if k in event
+                                }
+                            )
+    except TimeoutError:
+        problem = "Превышено время выполнения, запуск остановлен."
+    except Refused as refused:
+        problem = str(refused)
+    except aiohttp.ClientError:
+        log.exception("sandbox connection lost")
+        problem = "Песочница прервала работу (возможно, не хватило памяти)."
+    finally:
+        quota.cancel()
+        if final is None:
+            # Also reached when the person pressed Stop and this handler was cancelled.
+            await asyncio.shield(broker.spawn(halt(broker, user, run_url, headers)))
+        log.info(
+            json.dumps(
+                {
+                    "event": "run.finished",
+                    "user": user.key,
+                    "chat": turn["session_id"],
+                    "status": (final or {}).get("event", "stopped"),
+                    "seconds": round(time.monotonic() - started, 1),
+                    "model_calls": user.model_calls,
+                    "usage": (final or {}).get("usage"),
+                }
+            )
+        )
+
+    changed: list[dict] = []
+    if final is not None:
+        try:
+            after = await broker.listing(sandbox)
+            changed = [
+                {"path": path, "size": state[0]}
+                for path, state in sorted(after.items())
+                if before.get(path) != state
+            ]
+        except (Refused, DockerError) as error:
+            log.warning("changed files are unknown: %s", error)
+        if final["event"] == "run.failed":
+            log.error("run failed: %s", str(final.get("error"))[:500])
+            problem = "Модель или инструмент вернули ошибку. Попробуйте ещё раз."
+    elif not problem:
+        problem = "Песочница прервала работу (возможно, не хватило памяти)."
+    await send(
+        {
+            "event": "done",
+            "output": (final or {}).get("output") or "",
+            "error": problem or None,
+            "files": changed,
+        }
+    )
+    await response.write_eof()
+
+
+async def halt(broker: Broker, user: User, run_url: str, headers: dict) -> None:
+    """Stop a run; a sandbox that does not stop in time is removed."""
+    timeout = aiohttp.ClientTimeout(total=5)
+    with suppress(aiohttp.ClientError, asyncio.TimeoutError, KeyError):
+        if run_url:
+            async with broker.http.post(f"{run_url}/stop", headers=headers, timeout=timeout):
+                pass
+            for _ in range(20):
+                async with broker.http.get(run_url, headers=headers, timeout=timeout) as response:
+                    if (await response.json())["status"] in (
+                        "completed", "failed", "cancelled", "interrupted",
+                    ):
+                        return
+                await asyncio.sleep(0.25)
+    async with user.lock:
+        await broker.destroy(user)
+
+
+async def model_completions(request: web.Request) -> web.StreamResponse:
+    """Forward a sandbox's model request with the real key and the configured model."""
+    broker = request.app[broker_key]
+    s = broker.settings
+    token = request.headers.get("Authorization", "").removeprefix("Bearer ")
+    user = broker.tokens.get(token)
+    if user is None or not user.running:
+        return web.json_response({"error": {"message": "unauthorized"}}, status=401)
+    user.model_calls += 1
+    if user.model_calls > s.max_model_calls:
+        return web.json_response(
+            {"error": {"message": "model call limit of this run is reached"}}, status=403
+        )
+    try:
+        body = await request.json()
+        body["model"] = s.upstream_model
+    except (ValueError, TypeError):
+        return web.json_response({"error": {"message": "invalid JSON"}}, status=400)
+    headers = {"Authorization": f"Bearer {s.upstream_key}"} if s.upstream_key else {}
+    async with broker.http.post(
+        f"{s.upstream_url}/chat/completions", json=body, headers=headers
+    ) as upstream:
+        kept = {
+            k: upstream.headers[k]
+            for k in ("Content-Type", "Content-Encoding", "Retry-After")
+            if k in upstream.headers
+        }
+        response = web.StreamResponse(status=upstream.status, headers=kept)
+        await response.prepare(request)
+        async for chunk in upstream.content.iter_any():
+            await response.write(chunk)
+        await response.write_eof()
+        return response
+
+
+async def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    broker = Broker(Settings())
+
+    control = web.Application(middlewares=[errors, authenticate], client_max_size=8 * MB)
+    control[broker_key] = broker
+    control.router.add_get("/health", health)
+    control.router.add_put("/v1/files/{file_id}/{name}", put_file)
+    control.router.add_get("/v1/files", list_files)
+    control.router.add_get("/v1/files/content", get_file)
+    control.router.add_delete("/v1/files", delete_file)
+    control.router.add_post("/v1/runs", create_run)
+
+    models = web.Application(middlewares=[errors], client_max_size=64 * MB)
+    models[broker_key] = broker
+    models.router.add_post("/v1/chat/completions", model_completions)
+
+    stopping = asyncio.Event()
+    for name in ("SIGTERM", "SIGINT"):
+        asyncio.get_running_loop().add_signal_handler(getattr(signal, name), stopping.set)
+    runners = []
+    try:
+        await broker.start()
+        for app, port in ((control, 8080), (models, 8081)):
+            # Cancel a handler when its client goes away, so Stop in the chat stops the run.
+            runner = web.AppRunner(app, handler_cancellation=True, access_log=None)
+            await runner.setup()
+            runners.append(runner)
+            await web.TCPSite(runner, "0.0.0.0", port, shutdown_timeout=3).start()
+        log.info("ready")
+        await stopping.wait()
+    finally:
+        for runner in runners:
+            await runner.cleanup()
+        await broker.stop()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

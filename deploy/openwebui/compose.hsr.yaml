@@ -1,0 +1,41 @@
+# Add to an existing Open WebUI installation:
+#   docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml up -d
+# Paths are relative to the first file, so copy this directory next to it as `hsr/`.
+services:
+  open-webui:
+    environment:
+      HSR_BROKER_URL: http://hsr-broker:8080
+      HSR_BROKER_SECRET: ${HSR_BROKER_SECRET:?set HSR_BROKER_SECRET in .env}
+
+  hsr-broker:
+    build: ./hsr
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:nosuid,nodev,noexec,size=1g
+    stop_grace_period: 60s
+    # No published ports: only services on this Compose network reach the broker.
+    environment:
+      HSR_BROKER_SECRET: ${HSR_BROKER_SECRET:?set HSR_BROKER_SECRET in .env}
+      UPSTREAM_BASE_URL: ${HSR_UPSTREAM_BASE_URL:?OpenAI-compatible address ending in /v1}
+      UPSTREAM_API_KEY: ${HSR_UPSTREAM_API_KEY:-}
+      UPSTREAM_MODEL: ${HSR_UPSTREAM_MODEL:?model name at the provider}
+      UPSTREAM_CONTEXT_LENGTH: ${HSR_UPSTREAM_CONTEXT_LENGTH:-}
+      HSR_IMAGE: ${HSR_IMAGE:-ghcr.io/tsrman/hermes-rs:latest-embedded}
+      HSR_INSTANCE: ${HSR_INSTANCE:-hsr}
+      HSR_RUNTIME: ${HSR_RUNTIME:-}
+      HSR_SUBNET_POOL: ${HSR_SUBNET_POOL:-10.213.0.0/16}
+      HSR_MAX_CONTAINERS: ${HSR_MAX_CONTAINERS:-30}
+      HSR_IDLE_SECONDS: ${HSR_IDLE_SECONDS:-900}
+      HSR_RUN_SECONDS: ${HSR_RUN_SECONDS:-900}
+      HSR_MAX_MODEL_CALLS_PER_RUN: ${HSR_MAX_MODEL_CALLS_PER_RUN:-60}
+      HSR_MEMORY_MB: ${HSR_MEMORY_MB:-512}
+      HSR_CPUS: ${HSR_CPUS:-1}
+      HSR_PIDS: ${HSR_PIDS:-128}
+      HSR_WORKSPACE_MB: ${HSR_WORKSPACE_MB:-1024}
+      HSR_MAX_FILE_MB: ${HSR_MAX_FILE_MB:-100}
+    volumes:
+      # This is root access to the host: keep the broker unreachable from outside.
+      - /var/run/docker.sock:/var/run/docker.sock
