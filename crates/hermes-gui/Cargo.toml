@@ -1,6 +1,6 @@
 [package]
 name = "hermes-gui"
-version = "0.7.58"
+version = "0.7.59"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true

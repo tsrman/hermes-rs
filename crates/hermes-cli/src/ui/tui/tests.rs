@@ -2003,3 +2003,38 @@ async fn bracketed_paste_data_image_uri_attaches_instead_of_dumping_base64() {
     handle_slash_command(&mut app, &mut state, Some(profile.path()), "detach").await;
     assert!(app.pending_images.is_empty());
 }
+
+#[test]
+fn tui_renders_cyrillic_markdown_table_with_aligned_box_borders() {
+    let mut state = sample_state();
+    state.feed_entries.clear();
+    state.feed_entries.push(FeedEntry::Assistant(
+        "\
+| сценарий | Проектный | Капекс | АУП | Операционный | Σ частей | Итог H02 | Δ |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| факт | 2,138 | 1,721 | 2,827 | 14,502 | 21,188 | 21,185453 | +0,003 |
+| план | 1,981 | 1,536 | 2,827 | 14,352 | 20,696 | 20,696118 | −0,0001 |"
+            .to_owned(),
+    ));
+    let app = TuiApp::new();
+    let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+    terminal.draw(|f| render_frame(f, &app, &state)).unwrap();
+    let screen = buffer_text(&terminal);
+    let table_lines: Vec<&str> = screen
+        .lines()
+        .filter(|line| {
+            let t = line.trim_start();
+            t.starts_with('┌') || t.starts_with('├') || t.starts_with('└') || t.starts_with('│')
+        })
+        .collect();
+    assert!(table_lines.len() >= 5, "missing box table:\n{screen}");
+    let width0 = table_lines[0].trim_end().chars().count();
+    assert!(width0 <= 80, "table overflowed viewport:\n{screen}");
+    for line in &table_lines {
+        assert_eq!(
+            line.trim_end().chars().count(),
+            width0,
+            "misaligned table row:\n{screen}"
+        );
+    }
+}
