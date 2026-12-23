@@ -8,6 +8,8 @@ services:
       HSR_BROKER_SECRET: ${HSR_BROKER_SECRET:?set HSR_BROKER_SECRET in .env}
 
   hsr-broker:
+    # Published with every release. `up --build` builds it from this directory instead.
+    image: ${HSR_BROKER_IMAGE:-ghcr.io/tsrman/hermes-rs:latest-broker}
     build: ./hsr
     restart: unless-stopped
     read_only: true

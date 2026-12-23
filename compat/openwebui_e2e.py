@@ -147,10 +147,12 @@ def checks(project: str, port: int) -> None:
     for person in (admin, alice, bob):
         person.json("GET", "/api/models")
 
-    def last_results() -> str:
+    def last_request() -> dict:
         script = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9000/requests').read().decode())"
-        requests = json.loads(run("docker", "exec", f"{project}-fake-1", "python", "-c", script))
-        messages = requests[-1]["messages"]
+        return json.loads(run("docker", "exec", f"{project}-fake-1", "python", "-c", script))[-1]
+
+    def last_results() -> str:
+        messages = last_request()["messages"]
         return "\n".join(str(m["content"]) for m in messages if m["role"] == "tool")
 
     # An attachment goes in, results come out with links only the owner can open.
@@ -187,6 +189,8 @@ def checks(project: str, port: int) -> None:
     expect("provider key is not readable", "KEY_SEEN= False" in results, results)
     alice.cells(probe)
     expect("alice's files persist", "result.xlsx" in last_results(), last_results())
+    asked = [m for m in last_request()["messages"] if m["role"] == "user"]
+    expect("a new conversation starts without the previous one", len(asked) == 1, asked)
 
     script = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9000/authorizations').read().decode())"
     seen = json.loads(run("docker", "exec", f"{project}-fake-1", "python", "-c", script))
@@ -335,6 +339,7 @@ def main() -> None:
             f"HSR_UPSTREAM_API_KEY={UPSTREAM_KEY}",
             "HSR_UPSTREAM_MODEL=fixture",
             f"HSR_IMAGE={args.hsr_image}",
+            f"HSR_BROKER_IMAGE={project}-broker",
             f"HSR_INSTANCE={project}",
             "HSR_SUBNET_POOL=10.214.77.0/24",
             "HSR_IDLE_SECONDS=20",
@@ -354,6 +359,7 @@ def main() -> None:
             if expect.failed:
                 print(run(*compose, "logs", "--tail", "80", "hsr-broker", check=False))
             run(*compose, "down", "-v", "--rmi", "local", check=False)
+            run("docker", "image", "rm", f"{project}-broker", check=False)
             label = f"label=hsr-broker.workspace={project}"
             volumes = run("docker", "volume", "ls", "-q", "--filter", label).split()
             if volumes:

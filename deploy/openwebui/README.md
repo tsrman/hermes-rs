@@ -1,6 +1,6 @@
 # Работа с файлами в Open WebUI через `hsr`
 
-Каждый пользователь Open WebUI получает собственный контейнер `hsr` со встроенным RustPython и собственную рабочую папку. Проверено с Open WebUI 0.12.5 и Docker 29.
+Каждый пользователь Open WebUI получает собственный контейнер `hsr` со встроенным RustPython и собственную рабочую папку. Проверено с Open WebUI 0.12.5, Docker 29 и настоящим провайдером модели.
 
 ```
 Open WebUI ─ pipe.py ─► broker.py ─► контейнер hsr пользователя ─► том /workspace
@@ -15,10 +15,10 @@ Open WebUI ─ pipe.py ─► broker.py ─► контейнер hsr польз
 ## Установка
 
 1. Скопируйте этот каталог под именем `hsr` рядом с `docker-compose.yml` Open WebUI. Сервис Open WebUI должен называться `open-webui`; иначе поправьте имя в `compose.hsr.yaml`.
-2. Нужен образ `hsr` с RustPython. Теги `*-embedded` публикуются в релизах после `v0.7.59`. До этого соберите образ в корне репозитория и укажите `HSR_IMAGE=hermes-rs:embedded`:
+2. Образы скачаются сами: `ghcr.io/tsrman/hermes-rs:latest-embedded` для песочниц и `ghcr.io/tsrman/hermes-rs:latest-broker` для брокера (публикуется в релизах после `v0.7.61`). Чтобы закрепить версию, укажите в `.env` одинаковую для обоих: `HSR_IMAGE=…:X.Y.Z-embedded` и `HSR_BROKER_IMAGE=…:X.Y.Z-broker`. Свой брокер собирается из этого каталога командой `up -d --build`, свой образ `hsr` — в корне репозитория:
 
    ```bash
-   docker build --build-arg HSR_FEATURES=embedded-python -t hermes-rs:embedded .
+   docker build --build-arg HSR_FEATURES=embedded-python -t hermes-rs:embedded .   # HSR_IMAGE=hermes-rs:embedded
    ```
 3. Добавьте в `.env` рядом с `docker-compose.yml`:
 
@@ -31,7 +31,7 @@ Open WebUI ─ pipe.py ─► broker.py ─► контейнер hsr польз
 4. Запустите (контейнер Open WebUI будет пересоздан, предупредите пользователей):
 
    ```bash
-   docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml up -d --build
+   docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml up -d
    docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml logs hsr-broker   # ждём "ready"
    ```
 5. В Open WebUI: **Admin Panel → Functions → New Function**, вставьте `pipe.py`, сохраните и включите.
@@ -39,6 +39,16 @@ Open WebUI ─ pipe.py ─► broker.py ─► контейнер hsr польз
    - выдайте доступ нужной группе;
    - выключите возможность **File Context**, иначе Open WebUI будет дополнительно искать по вложениям и тратить на это запросы.
 7. В **Admin Panel → Settings → Interface** выберите обычную модель для служебных задач. Для заголовков и тегов песочница не запускается.
+
+### Обновление
+
+Образы с тегом `latest-*` сами не обновляются. Скачайте новые, пересоздайте брокер и вставьте в Open WebUI новый `pipe.py`:
+
+```bash
+docker pull ghcr.io/tsrman/hermes-rs:latest-embedded
+docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml pull hsr-broker
+docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml up -d
+```
 
 ## Как пользоваться
 

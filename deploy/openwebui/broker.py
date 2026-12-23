@@ -245,7 +245,6 @@ class Broker:
         await self.docker.open()
         self.http = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=None, connect=10, sock_read=600),
-            auto_decompress=False,
         )
         version = await self.docker.call("GET", "/version")
         # Docker 28+: without this, a sandbox can still reach services on the host's bridge address.
@@ -704,11 +703,15 @@ async def create_run(request: web.Request) -> web.StreamResponse:
     broker, user = request.app[broker_key], request["user"]
     try:
         body = await request.json()
+        history = body.get("history") or None
+        chat = str(body["chat_id"])
         turn = {
             "input": body["input"],
-            "session_id": str(body["chat_id"]),
+            # Without a history `hsr` continues the stored session, and a first message must not:
+            # chats that are not saved share one id, and a first message can be edited.
+            "session_id": chat if history else f"{chat}-{secrets.token_hex(8)}",
             "instructions": body.get("instructions") or None,
-            "conversation_history": body.get("history") or None,
+            "conversation_history": history,
         }
     except (ValueError, KeyError, TypeError) as error:
         raise Refused(400, "invalid run request") from error
@@ -736,7 +739,7 @@ async def stream_run(broker, user, sandbox, turn, before, response) -> None:
 
     headers = {"Authorization": f"Bearer {sandbox.api_key}"}
     started = time.monotonic()
-    run_url, final, problem = "", None, ""
+    run_url, final, problem, step = "", None, "", None
     quota = asyncio.create_task(broker.watch_quota(sandbox))
     try:
         async with asyncio.timeout(broker.settings.run_seconds):
@@ -796,6 +799,8 @@ async def stream_run(broker, user, sandbox, turn, before, response) -> None:
         problem = "Песочница прервала работу (возможно, не хватило памяти)."
     finally:
         quota.cancel()
+        if step:
+            step.cancel()
         if final is None:
             # Also reached when the person pressed Stop and this handler was cancelled.
             await asyncio.shield(broker.spawn(halt(broker, user, run_url, headers)))
@@ -876,13 +881,17 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
         body["model"] = s.upstream_model
     except (ValueError, TypeError):
         return web.json_response({"error": {"message": "invalid JSON"}}, status=400)
-    headers = {"Authorization": f"Bearer {s.upstream_key}"} if s.upstream_key else {}
+    # `hsr` reads only plain text. A provider that compresses anyway is unpacked by aiohttp, so
+    # Content-Encoding is not forwarded.
+    headers = {"Accept-Encoding": "identity"}
+    if s.upstream_key:
+        headers["Authorization"] = f"Bearer {s.upstream_key}"
     async with broker.http.post(
         f"{s.upstream_url}/chat/completions", json=body, headers=headers
     ) as upstream:
         kept = {
             k: upstream.headers[k]
-            for k in ("Content-Type", "Content-Encoding", "Retry-After")
+            for k in ("Content-Type", "Retry-After")
             if k in upstream.headers
         }
         response = web.StreamResponse(status=upstream.status, headers=kept)
