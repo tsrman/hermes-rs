@@ -2144,43 +2144,11 @@ fn resolve_system_python_executable(
 }
 
 fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
-    const STUBS: [(&str, &str); 17] = [
-        ("web_search", "def web_search(query, limit=5):\n    return _call('web_search', {'query': query, 'limit': limit})\n"),
-        ("web_extract", "def web_extract(urls, char_limit=None):\n    return _call('web_extract', {'urls': urls, 'char_limit': char_limit})\n"),
-        ("read_file", "def read_file(path, offset=1, limit=2000):\n    return _call('read_file', {'path': path, 'offset': offset, 'limit': limit})\n"),
-        ("write_file", "def write_file(path, content):\n    return _call('write_file', {'path': path, 'content': content})\n"),
-        ("search_files", "def search_files(pattern, target='content', path='.', file_glob=None, limit=50, offset=0, output_mode='content', context=0, order='discovery'):\n    return _call('search_files', {'pattern': pattern, 'target': target, 'path': path, 'file_glob': file_glob, 'limit': limit, 'offset': offset, 'output_mode': output_mode, 'context': context, 'order': order})\n"),
-        ("patch", "def patch(path=None, old_string=None, new_string=None, replace_all=False, mode='replace'):\n    return _call('patch', {'path': path, 'old_string': old_string, 'new_string': new_string, 'replace_all': replace_all, 'mode': mode})\n"),
-        ("terminal", "def terminal(command, timeout=None, workdir=None):\n    return _call('terminal', {'command': command, 'timeout': timeout, 'workdir': workdir})\n"),
-        ("vision_analyze", "def vision_analyze(image_url, question='Describe this image in detail.', region=None):\n    return _call('vision_analyze', {'image_url': image_url, 'question': question, 'region': region})\n"),
-        ("xlsx_read", "def xlsx_read(path, sheet=None, max_rows=5000):\n    return _call('xlsx_read', {'path': path, 'sheet': sheet, 'max_rows': max_rows})\n"),
-        ("xlsx_write", "def xlsx_write(path, sheets=None, rows=None, data=None, sheet_name=None, headers=None, autofit=True, freeze_header=True):\n    if sheets is None:\n        sheet_rows = rows if rows is not None else data\n        if sheet_rows is not None:\n            spec = {'name': sheet_name or 'Sheet1', 'rows': sheet_rows, 'autofit': autofit, 'freeze_header': freeze_header}\n            if headers is not None:\n                spec['headers'] = headers\n            sheets = [spec]\n    elif isinstance(sheets, list) and sheets and isinstance(sheets[0], list):\n        spec = {'name': sheet_name or 'Sheet1', 'rows': sheets, 'autofit': autofit, 'freeze_header': freeze_header}\n        if headers is not None:\n            spec['headers'] = headers\n        sheets = [spec]\n    return _call('xlsx_write', {'path': path, 'sheets': sheets, 'rows': rows, 'data': data, 'sheet_name': sheet_name, 'headers': headers})\n"),
-        ("docx_read", "def docx_read(path, max_paragraphs=5000):\n    return _call('docx_read', {'path': path, 'max_paragraphs': max_paragraphs})\n"),
-        ("docx_write", "def docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None):\n    return _call('docx_write', {'path': path, 'content': content, 'title': title, 'subtitle': subtitle, 'blocks': blocks, 'author': author})\n"),
-        ("pptx_read", "def pptx_read(path, max_slides=200):\n    return _call('pptx_read', {'path': path, 'max_slides': max_slides})\n"),
-        ("pptx_write", "def pptx_write(path, slides, title=None, author=None, theme=None):\n    return _call('pptx_write', {'path': path, 'slides': slides, 'title': title, 'author': author, 'theme': theme})\n"),
-        ("pdf_read", "def pdf_read(path, max_chars=100000):\n    return _call('pdf_read', {'path': path, 'max_chars': max_chars})\n"),
-        ("pdf_extract_images", "def pdf_extract_images(path, pages=None, max_images=30, out_dir=None, output_dir=None, first_page=None, last_page=None, start_page=None, end_page=None):\n    if pages is None:\n        lo = first_page if first_page is not None else start_page\n        hi = last_page if last_page is not None else end_page\n        if lo is not None or hi is not None:\n            lo = int(lo) if lo is not None else 1\n            hi = int(hi) if hi is not None else lo + int(max_images) - 1\n            pages = list(range(lo, hi + 1))\n    elif isinstance(pages, range):\n        pages = list(pages)\n    return _call('pdf_extract_images', {'path': path, 'pages': pages, 'max_images': max_images, 'out_dir': out_dir or output_dir})\n"),
-        ("http_request", "def http_request(url, method='GET', headers=None, body=None, body_b64=None, timeout=30):\n    return _call('http_request', {'url': url, 'method': method, 'headers': headers, 'body': body, 'body_b64': body_b64, 'timeout': timeout})\n"),
-    ];
-    let stubs: String = STUBS
-        .iter()
-        .filter(|(name, _)| {
-            matches!(
-                *name,
-                "xlsx_read"
-                    | "xlsx_write"
-                    | "docx_read"
-                    | "docx_write"
-                    | "pptx_read"
-                    | "pptx_write"
-                    | "pdf_read"
-                    | "pdf_extract_images"
-                    | "http_request"
-            ) || tools.contains(name)
-        })
-        .map(|(_, src)| *src)
-        .collect();
+    let tools_src = crate::execute_code::hermes_tools_source(tools);
+    let tools_src_json =
+        serde_json::to_string(&tools_src).expect("serialize hermes_tools Python source");
+    let tools_file_json = serde_json::to_string(crate::execute_code::HERMES_TOOLS_FILE)
+        .expect("serialize hermes_tools filename");
     let mut export_names: Vec<&str> = vec![
         "json_parse",
         "shell_quote",
@@ -2652,34 +2620,29 @@ def _call(tool, args, _fn=_BRIDGE_CALL_TOOL):
             raise RuntimeError("invalid tool bridge reply for " + str(tool) + ": " + str(err) + " (" + repr(preview) + ")")
         return parsed["value"]
 
-def json_parse(text):
-    if isinstance(text, str) and text.startswith("\ufeff"):
-        text = text[1:]
-    return json.loads(text, strict=False)
-
-def shell_quote(s):
-    return shlex.quote(s)
-
-def retry(fn, max_attempts=3, delay=2):
-    last_err = None
-    for attempt in range(max_attempts):
-        try:
-            return fn()
-        except Exception as e:
-            last_err = e
-            if attempt < max_attempts - 1:
-                time.sleep(delay * (2 ** attempt))
-    raise last_err
-
-{stubs}
+_HERMES_TOOLS_FILE = {tools_file_json}
+_HERMES_TOOLS_SRC = {tools_src_json}
+try:
+    import linecache as _linecache
+    _linecache.cache[_HERMES_TOOLS_FILE] = (len(_HERMES_TOOLS_SRC), None, _HERMES_TOOLS_SRC.splitlines(True), _HERMES_TOOLS_FILE)
+except Exception:
+    pass
+exec(compile(_HERMES_TOOLS_SRC, _HERMES_TOOLS_FILE, "exec"), globals())
 _EXPORTS = [{exports}]
 _TERMINAL_ENABLED = {terminal_enabled}
 # Never leave `sys.executable` pointing at the host `hsr` / `hsr-gui` binary: code doing
 # `subprocess.run([sys.executable, ...])` would otherwise spawn a second `hsr-gui` window.
 sys.executable = {sys_executable_json}
-_module = types.ModuleType("hermes_tools")
+_module = types.ModuleType("hermes_tools", "Built-in Hermes tools and Office/PDF/HTTP helpers for execute_code.")
+_module.__file__ = _HERMES_TOOLS_FILE
 for _name in _EXPORTS:
-    setattr(_module, _name, globals()[_name])
+    _obj = globals()[_name]
+    if hasattr(_obj, "__module__"):
+        try:
+            _obj.__module__ = "hermes_tools"
+        except Exception:
+            pass
+    setattr(_module, _name, _obj)
 sys.modules["hermes_tools"] = _module
 {shims}
 GLOBALS = {{"__name__": "__main__", "__builtins__": __builtins__}}
@@ -5810,6 +5773,64 @@ print("RUSTPYTHON_OCR_OK", imgs["images"][0]["mime_type"])
                 .as_str()
                 .unwrap_or("")
                 .contains("RUSTPYTHON_OCR_OK image/jpeg"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hermes_tools_expose_docstrings_and_inspect_source_in_embedded_python() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut kernel =
+            EmbeddedKernel::spawn(&["read_file"], Vec::new(), None).expect("spawn embedded kernel");
+        let script = r#"
+import inspect
+import hermes_tools
+
+assert isinstance(hermes_tools.__doc__, str) and len(hermes_tools.__doc__) > 0
+for name in [
+    "pptx_write",
+    "pptx_read",
+    "docx_write",
+    "docx_read",
+    "xlsx_write",
+    "xlsx_read",
+    "pdf_read",
+    "pdf_extract_images",
+    "http_request",
+    "read_file",
+    "json_parse",
+    "shell_quote",
+    "retry",
+]:
+    fn = getattr(hermes_tools, name)
+    assert isinstance(fn.__doc__, str) and len(fn.__doc__) > 0, name
+    assert len(fn.__doc__[:20]) > 0, name
+    doc = inspect.getdoc(fn)
+    assert isinstance(doc, str) and len(doc) > 0, name
+    sig = str(inspect.signature(fn))
+    assert sig.startswith("(") and sig.endswith(")"), (name, sig)
+    src = inspect.getsource(fn)
+    assert src.startswith(f"def {name}("), (name, src[:60])
+
+pptx_doc = hermes_tools.pptx_write.__doc__
+for kw in ("slides", "bullets", "table", "theme"):
+    assert kw in pptx_doc, (kw, pptx_doc)
+print("RUSTPYTHON_INSPECT_OK")
+"#;
+        let out = run_test_cell(
+            &mut kernel,
+            script,
+            tmp.path(),
+            Instant::now() + Duration::from_secs(15),
+        )
+        .await;
+        kernel.shutdown();
+        assert_eq!(out["status"], "ok", "{out}");
+        assert!(
+            out["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("RUSTPYTHON_INSPECT_OK"),
             "{out}"
         );
     }
