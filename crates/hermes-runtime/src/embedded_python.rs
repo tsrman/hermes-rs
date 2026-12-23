@@ -4445,7 +4445,7 @@ pub(crate) struct EmbeddedSubprocessKernel {
     pub(crate) pgid: i32,
     /// Holds the memory limit and ends the worker when dropped.
     #[cfg(windows)]
-    _job: crate::terminal::JobObject,
+    _job: crate::terminal::windows_shell::JobObject,
     pub(crate) memory_bytes: Option<u64>,
     reader: tokio::io::BufReader<tokio::process::ChildStdout>,
     writer: tokio::process::ChildStdin,
@@ -4508,12 +4508,12 @@ impl EmbeddedSubprocessKernel {
             let memory = limits
                 .memory_bytes
                 .map(|bytes| usize::try_from(bytes).unwrap_or(usize::MAX));
-            let job = crate::terminal::JobObject::create_limited(memory)
+            let job = crate::terminal::windows_shell::JobObject::create_limited(memory)
                 .map_err(|e| format!("cannot create a job for the Python worker: {e}"))?;
             let handle = child
                 .raw_handle()
                 .ok_or("embedded Python worker did not start")?;
-            job.assign(handle.cast())
+            job.assign(handle)
                 .map_err(|e| format!("cannot limit the Python worker: {e}"))?;
             job
         };
