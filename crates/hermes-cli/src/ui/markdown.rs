@@ -63,9 +63,12 @@ struct SyntaxToken {
 /// lists, tables, and inline spans render cleanly.
 pub struct StreamMarkdown {
     color: bool,
+    max_width: Option<usize>,
     in_code_fence: bool,
     code_lang: String,
     pending_line: String,
+    /// Buffered contiguous Markdown table lines (header candidate, separator, body rows).
+    table_lines: Vec<String>,
     /// Whether `pending_line` might contain Markdown syntax; if false and not in a code block,
     /// we can stream chunks immediately without waiting for `\n`!
     buffered_for_md: bool,
@@ -73,12 +76,46 @@ pub struct StreamMarkdown {
 
 impl StreamMarkdown {
     pub fn new(color: bool) -> Self {
+        let max_width = if color {
+            crossterm::terminal::size()
+                .ok()
+                .map(|(w, _)| w as usize)
+                .filter(|&w| w > 0)
+        } else {
+            None
+        };
+        Self::with_max_width(color, max_width)
+    }
+
+    pub fn with_max_width(color: bool, max_width: Option<usize>) -> Self {
         Self {
             color,
+            max_width,
             in_code_fence: false,
             code_lang: String::new(),
             pending_line: String::new(),
+            table_lines: Vec::new(),
             buffered_for_md: false,
+        }
+    }
+
+    fn flush_table(&mut self, trailing_newline: bool, out: &mut String) {
+        if self.table_lines.is_empty() {
+            return;
+        }
+        let lines = std::mem::take(&mut self.table_lines);
+        if lines.len() >= 2 && is_table_separator(lines[1].trim()) {
+            out.push_str(&render_ansi_table(&lines, self.max_width));
+            if trailing_newline {
+                out.push('\n');
+            }
+        } else {
+            for (idx, line) in lines.iter().enumerate() {
+                out.push_str(&render_ansi_markdown_line(line));
+                if trailing_newline || idx + 1 < lines.len() {
+                    out.push('\n');
+                }
+            }
         }
     }
 
@@ -90,20 +127,46 @@ impl StreamMarkdown {
         let mut out = String::new();
         for ch in chunk.chars() {
             if ch == '\n' {
-                if self.buffered_for_md || self.in_code_fence {
-                    let line = std::mem::take(&mut self.pending_line);
+                let line = std::mem::take(&mut self.pending_line);
+                let was_md = self.buffered_for_md;
+                self.buffered_for_md = false;
+                let trimmed = line.trim_start();
+                if self.in_code_fence || trimmed.starts_with("```") {
+                    self.flush_table(true, &mut out);
                     out.push_str(&self.render_ansi_line(&line));
                     out.push('\n');
-                    self.buffered_for_md = false;
-                } else {
-                    if !self.pending_line.is_empty() {
-                        out.push_str(&std::mem::take(&mut self.pending_line));
+                } else if !self.table_lines.is_empty() {
+                    let is_cont = if self.table_lines.len() == 1 {
+                        is_table_separator(trimmed)
+                    } else {
+                        is_table_row_line(trimmed)
+                    };
+                    if is_cont {
+                        self.table_lines.push(line);
+                    } else {
+                        self.flush_table(true, &mut out);
+                        if is_table_header_candidate(trimmed) {
+                            self.table_lines.push(line);
+                        } else if was_md || line_needs_markdown(&line) {
+                            out.push_str(&self.render_ansi_line(&line));
+                            out.push('\n');
+                        } else {
+                            out.push_str(&line);
+                            out.push('\n');
+                        }
                     }
+                } else if is_table_header_candidate(trimmed) {
+                    self.table_lines.push(line);
+                } else if was_md {
+                    out.push_str(&self.render_ansi_line(&line));
+                    out.push('\n');
+                } else {
+                    out.push_str(&line);
                     out.push('\n');
                 }
             } else {
                 self.pending_line.push(ch);
-                if !self.buffered_for_md && !self.in_code_fence {
+                if !self.buffered_for_md && !self.in_code_fence && self.table_lines.is_empty() {
                     if line_needs_markdown(&self.pending_line) {
                         self.buffered_for_md = true;
                     } else if self.pending_line.len() > 4
@@ -126,11 +189,34 @@ impl StreamMarkdown {
         let mut out = String::new();
         if !self.pending_line.is_empty() {
             let line = std::mem::take(&mut self.pending_line);
-            if self.buffered_for_md || self.in_code_fence || line_needs_markdown(&line) {
-                out.push_str(&self.render_ansi_line(&line));
+            let trimmed = line.trim_start();
+            if !self.in_code_fence && !self.table_lines.is_empty() {
+                let is_cont = if self.table_lines.len() == 1 {
+                    is_table_separator(trimmed)
+                } else {
+                    is_table_row_line(trimmed)
+                };
+                if is_cont {
+                    self.table_lines.push(line);
+                    self.flush_table(false, &mut out);
+                } else {
+                    self.flush_table(true, &mut out);
+                    if self.buffered_for_md || line_needs_markdown(&line) {
+                        out.push_str(&self.render_ansi_line(&line));
+                    } else {
+                        out.push_str(&line);
+                    }
+                }
             } else {
-                out.push_str(&line);
+                self.flush_table(true, &mut out);
+                if self.buffered_for_md || self.in_code_fence || line_needs_markdown(&line) {
+                    out.push_str(&self.render_ansi_line(&line));
+                } else {
+                    out.push_str(&line);
+                }
             }
+        } else if !self.table_lines.is_empty() {
+            self.flush_table(true, &mut out);
         }
         if self.in_code_fence {
             out.push_str(RESET);
@@ -241,12 +327,680 @@ fn is_ordered_list_prefix(trimmed: &str) -> Option<(&str, &str)> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
+
+fn char_display_width(ch: char) -> usize {
+    if ch.is_control() {
+        return 0;
+    }
+    let cp = ch as u32;
+    if matches!(
+        cp,
+        0x0300..=0x036F
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200D
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+    ) {
+        return 0;
+    }
+    if matches!(
+        cp,
+        0x1100..=0x115F
+            | 0x2E80..=0x303E
+            | 0x3041..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F300..=0x1FAFF
+            | 0x20000..=0x3FFFD
+    ) {
+        return 2;
+    }
+    1
+}
+
+fn str_display_width(text: &str) -> usize {
+    text.chars().map(char_display_width).sum()
+}
+
+fn chars_display_width(chars: &[(char, InlineKind)]) -> usize {
+    chars.iter().map(|(ch, _)| char_display_width(*ch)).sum()
+}
+
 fn is_table_separator(trimmed: &str) -> bool {
-    trimmed.starts_with('|')
-        && trimmed.contains('-')
-        && trimmed
-            .chars()
-            .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+    if !trimmed.contains('|') || !trimmed.contains('-') {
+        return false;
+    }
+    if !trimmed
+        .chars()
+        .all(|c| matches!(c, '|' | '-' | ':' | ' ' | '\t'))
+    {
+        return false;
+    }
+    let cells = split_table_cells(trimmed);
+    !cells.is_empty()
+        && cells.iter().all(|cell| {
+            let core = cell.strip_prefix(':').unwrap_or(cell);
+            let core = core.strip_suffix(':').unwrap_or(core);
+            !core.is_empty() && core.chars().all(|c| c == '-')
+        })
+}
+
+fn is_table_header_candidate(trimmed: &str) -> bool {
+    trimmed.starts_with('|') && trimmed.len() >= 2 && trimmed[1..].contains('|')
+}
+
+fn is_table_row_line(trimmed: &str) -> bool {
+    !trimmed.is_empty() && !trimmed.starts_with("```") && trimmed.contains('|')
+}
+
+fn split_table_cells(trimmed: &str) -> Vec<String> {
+    let inner = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let inner = inner.strip_suffix('|').unwrap_or(inner);
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut in_code = false;
+    let mut chars = inner.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(&next) = chars.peek() {
+                if next == '|' {
+                    cur.push('|');
+                    chars.next();
+                    continue;
+                }
+            }
+            cur.push(ch);
+        } else if ch == '`' {
+            in_code = !in_code;
+            cur.push(ch);
+        } else if ch == '|' && !in_code {
+            cells.push(cur.trim().to_owned());
+            cur.clear();
+        } else {
+            cur.push(ch);
+        }
+    }
+    cells.push(cur.trim().to_owned());
+    cells
+}
+
+fn parse_table_alignments(sep_trimmed: &str) -> Vec<TableAlign> {
+    split_table_cells(sep_trimmed)
+        .into_iter()
+        .map(|cell| {
+            let left = cell.starts_with(':');
+            let right = cell.ends_with(':');
+            match (left, right) {
+                (true, true) => TableAlign::Center,
+                (false, true) => TableAlign::Right,
+                _ => TableAlign::Left,
+            }
+        })
+        .collect()
+}
+
+fn styled_cell_chars(raw: &str) -> Vec<(char, InlineKind)> {
+    let mut out = Vec::new();
+    for seg in parse_inline_segments(raw) {
+        let text = match seg.kind {
+            InlineKind::Code => format!(" {} ", seg.text),
+            InlineKind::LinkUrl => format!(" ({})", seg.text),
+            _ => seg.text,
+        };
+        for ch in text.chars() {
+            out.push((ch, seg.kind));
+        }
+    }
+    out
+}
+
+fn trim_trailing_spaces(mut chars: Vec<(char, InlineKind)>) -> Vec<(char, InlineKind)> {
+    while chars
+        .last()
+        .is_some_and(|(ch, kind)| ch.is_whitespace() && !matches!(kind, InlineKind::Code))
+    {
+        chars.pop();
+    }
+    chars
+}
+
+fn wrap_cell_chars(chars: &[(char, InlineKind)], col_width: usize) -> Vec<Vec<(char, InlineKind)>> {
+    let max_w = col_width.max(1);
+    if chars.is_empty() {
+        return vec![Vec::new()];
+    }
+    let mut lines: Vec<Vec<(char, InlineKind)>> = Vec::new();
+    let mut row: Vec<(char, InlineKind)> = Vec::new();
+    let mut row_w = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i].0.is_whitespace() && !matches!(chars[i].1, InlineKind::Code) {
+            if !row.is_empty() {
+                let cw = char_display_width(chars[i].0);
+                if row_w + cw <= max_w {
+                    row.push(chars[i]);
+                    row_w += cw;
+                } else {
+                    lines.push(trim_trailing_spaces(std::mem::take(&mut row)));
+                    row_w = 0;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < chars.len()
+            && !(chars[i].0.is_whitespace() && !matches!(chars[i].1, InlineKind::Code))
+        {
+            i += 1;
+        }
+        let word = &chars[start..i];
+        let word_w = chars_display_width(word);
+        if !row.is_empty() && row_w + word_w > max_w {
+            lines.push(trim_trailing_spaces(std::mem::take(&mut row)));
+            row_w = 0;
+        }
+        for &item in word {
+            let cw = char_display_width(item.0);
+            if !row.is_empty() && row_w + cw > max_w {
+                lines.push(trim_trailing_spaces(std::mem::take(&mut row)));
+                row_w = 0;
+            }
+            row.push(item);
+            row_w += cw;
+        }
+    }
+    if !row.is_empty() {
+        lines.push(trim_trailing_spaces(row));
+    }
+    if lines.is_empty() {
+        vec![Vec::new()]
+    } else {
+        lines
+    }
+}
+
+fn compute_column_widths(
+    natural: &[usize],
+    indent_width: usize,
+    max_width: Option<usize>,
+) -> (Vec<usize>, usize) {
+    let ncols = natural.len();
+    if ncols == 0 {
+        return (Vec::new(), 1);
+    }
+    let mut widths: Vec<usize> = natural.iter().map(|&w| w.max(1)).collect();
+    let Some(max_w) = max_width else {
+        return (widths, 1);
+    };
+    let avail = max_w.saturating_sub(indent_width);
+    let padded_overhead = 3 * ncols + 1;
+    let total: usize = widths.iter().sum();
+    if total + padded_overhead <= avail {
+        return (widths, 1);
+    }
+    let (cell_pad, overhead) = if avail > 4 * ncols {
+        (1, padded_overhead)
+    } else if avail > 2 * ncols {
+        (0, ncols + 1)
+    } else {
+        return (vec![1; ncols], 0);
+    };
+    let budget = avail.saturating_sub(overhead);
+    let mut cur_sum = total;
+    while cur_sum > budget {
+        let pick = widths
+            .iter()
+            .enumerate()
+            .filter(|(_, &w)| w > 4)
+            .max_by_key(|(_, &w)| w)
+            .or_else(|| {
+                widths
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, &w)| w > 1)
+                    .max_by_key(|(_, &w)| w)
+            })
+            .map(|(idx, _)| idx);
+        let Some(idx) = pick else {
+            break;
+        };
+        widths[idx] -= 1;
+        cur_sum -= 1;
+    }
+    (widths, cell_pad)
+}
+
+struct TableLayout {
+    indent: String,
+    col_widths: Vec<usize>,
+    cell_pad: usize,
+    aligns: Vec<TableAlign>,
+    header: Vec<Vec<(char, InlineKind)>>,
+    rows: Vec<Vec<Vec<(char, InlineKind)>>>,
+}
+
+fn build_table_layout(lines: &[&str], max_width: Option<usize>) -> Option<TableLayout> {
+    if lines.len() < 2 {
+        return None;
+    }
+    let first = lines[0];
+    let indent_len = first.len() - first.trim_start().len();
+    let indent = first[..indent_len].to_owned();
+    let indent_width = str_display_width(&indent);
+
+    let header_raw = split_table_cells(first[indent_len..].trim());
+    let mut aligns = parse_table_alignments(lines[1].trim());
+    let mut body_raw = Vec::new();
+    let mut ncols = header_raw.len().max(aligns.len());
+    for line in &lines[2..] {
+        let cells = split_table_cells(line.trim());
+        ncols = ncols.max(cells.len());
+        body_raw.push(cells);
+    }
+    if ncols == 0 {
+        return None;
+    }
+    aligns.resize(ncols, TableAlign::Left);
+
+    let mut header = Vec::with_capacity(ncols);
+    for c in 0..ncols {
+        header.push(
+            header_raw
+                .get(c)
+                .map(|s| styled_cell_chars(s))
+                .unwrap_or_default(),
+        );
+    }
+    let mut rows = Vec::with_capacity(body_raw.len());
+    for raw_row in &body_raw {
+        let mut row = Vec::with_capacity(ncols);
+        for c in 0..ncols {
+            row.push(
+                raw_row
+                    .get(c)
+                    .map(|s| styled_cell_chars(s))
+                    .unwrap_or_default(),
+            );
+        }
+        rows.push(row);
+    }
+
+    let mut natural = vec![1usize; ncols];
+    for (c, cell) in header.iter().enumerate() {
+        natural[c] = natural[c].max(chars_display_width(cell));
+    }
+    for row in &rows {
+        for (c, cell) in row.iter().enumerate() {
+            natural[c] = natural[c].max(chars_display_width(cell));
+        }
+    }
+    let (col_widths, cell_pad) = compute_column_widths(&natural, indent_width, max_width);
+    Some(TableLayout {
+        indent,
+        col_widths,
+        cell_pad,
+        aligns,
+        header,
+        rows,
+    })
+}
+
+fn table_border_line(
+    indent: &str,
+    col_widths: &[usize],
+    cell_pad: usize,
+    left: char,
+    mid: char,
+    right: char,
+) -> String {
+    let mut out = String::from(indent);
+    out.push(left);
+    for (idx, &w) in col_widths.iter().enumerate() {
+        if idx > 0 {
+            out.push(mid);
+        }
+        for _ in 0..(w + cell_pad * 2) {
+            out.push('─');
+        }
+    }
+    out.push(right);
+    out
+}
+
+fn cell_alignment_pads(content_w: usize, col_w: usize, align: TableAlign) -> (usize, usize) {
+    let rem = col_w.saturating_sub(content_w);
+    match align {
+        TableAlign::Left => (0, rem),
+        TableAlign::Right => (rem, 0),
+        TableAlign::Center => {
+            let l = rem / 2;
+            (l, rem - l)
+        }
+    }
+}
+
+fn group_styled_runs(chars: &[(char, InlineKind)]) -> Vec<(String, InlineKind)> {
+    let mut runs: Vec<(String, InlineKind)> = Vec::new();
+    for &(ch, kind) in chars {
+        if let Some((buf, cur_kind)) = runs.last_mut() {
+            if *cur_kind == kind {
+                buf.push(ch);
+                continue;
+            }
+        }
+        let mut buf = String::new();
+        buf.push(ch);
+        runs.push((buf, kind));
+    }
+    runs
+}
+
+fn push_ansi_styled_run(out: &mut String, text: &str, kind: InlineKind, force_bold: bool) {
+    match kind {
+        InlineKind::Plain => {
+            if force_bold {
+                out.push_str(BOLD);
+                out.push_str(text);
+                out.push_str(RESET);
+            } else {
+                out.push_str(text);
+            }
+        }
+        InlineKind::Bold => {
+            out.push_str(BOLD);
+            out.push_str(text);
+            out.push_str(RESET);
+        }
+        InlineKind::Italic => {
+            if force_bold {
+                out.push_str(BOLD);
+            }
+            out.push_str(ITALIC);
+            out.push_str(text);
+            out.push_str(RESET);
+        }
+        InlineKind::BoldItalic => {
+            out.push_str(BOLD);
+            out.push_str(ITALIC);
+            out.push_str(text);
+            out.push_str(RESET);
+        }
+        InlineKind::Strike => {
+            if force_bold {
+                out.push_str(BOLD);
+            }
+            out.push_str(STRIKE);
+            out.push_str(DIM);
+            out.push_str(text);
+            out.push_str(RESET);
+        }
+        InlineKind::Code => {
+            if force_bold {
+                out.push_str(BOLD);
+            }
+            out.push_str(BG_CODE);
+            out.push_str(FG_YELLOW);
+            out.push_str(text);
+            out.push_str(RESET);
+        }
+        InlineKind::LinkText => {
+            if force_bold {
+                out.push_str(BOLD);
+            }
+            out.push_str(UNDERLINE);
+            out.push_str(FG_CYAN);
+            out.push_str(text);
+            out.push_str(RESET);
+        }
+        InlineKind::LinkUrl => {
+            if force_bold {
+                out.push_str(BOLD);
+            }
+            out.push_str(DIM);
+            out.push_str(text);
+            out.push_str(RESET);
+        }
+    }
+}
+
+fn push_ratatui_styled_run(
+    out: &mut Vec<Span<'static>>,
+    text: String,
+    kind: InlineKind,
+    base_mod: Modifier,
+) {
+    let base = Style::default().add_modifier(base_mod);
+    let span = match kind {
+        InlineKind::Plain => Span::styled(text, base),
+        InlineKind::Bold => Span::styled(text, base.add_modifier(Modifier::BOLD)),
+        InlineKind::Italic => Span::styled(text, base.add_modifier(Modifier::ITALIC)),
+        InlineKind::BoldItalic => {
+            Span::styled(text, base.add_modifier(Modifier::BOLD | Modifier::ITALIC))
+        }
+        InlineKind::Strike => Span::styled(
+            text,
+            base.fg(Color::DarkGray).add_modifier(Modifier::CROSSED_OUT),
+        ),
+        InlineKind::Code => Span::styled(
+            text,
+            Style::default()
+                .fg(Color::Yellow)
+                .bg(Color::DarkGray)
+                .add_modifier(base_mod),
+        ),
+        InlineKind::LinkText => Span::styled(
+            text,
+            base.fg(Color::Cyan).add_modifier(Modifier::UNDERLINED),
+        ),
+        InlineKind::LinkUrl => Span::styled(
+            text,
+            Style::default().fg(Color::DarkGray).add_modifier(base_mod),
+        ),
+    };
+    out.push(span);
+}
+
+fn render_ansi_table_row(
+    layout: &TableLayout,
+    row: &[Vec<(char, InlineKind)>],
+    force_bold: bool,
+    out: &mut Vec<String>,
+) {
+    let wrapped: Vec<Vec<Vec<(char, InlineKind)>>> = row
+        .iter()
+        .enumerate()
+        .map(|(c, cell)| wrap_cell_chars(cell, layout.col_widths[c]))
+        .collect();
+    let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+    let pad_str = " ".repeat(layout.cell_pad);
+    for sub in 0..height {
+        let mut line = format!("{}{FG_GRAY}│{RESET}", layout.indent);
+        for (c, col_lines) in wrapped.iter().enumerate() {
+            let empty = Vec::new();
+            let segs = col_lines.get(sub).unwrap_or(&empty);
+            let content_w = chars_display_width(segs);
+            let (left_pad, right_pad) =
+                cell_alignment_pads(content_w, layout.col_widths[c], layout.aligns[c]);
+            line.push_str(&pad_str);
+            for _ in 0..left_pad {
+                line.push(' ');
+            }
+            for (text, kind) in group_styled_runs(segs) {
+                push_ansi_styled_run(&mut line, &text, kind, force_bold);
+            }
+            for _ in 0..right_pad {
+                line.push(' ');
+            }
+            line.push_str(&pad_str);
+            line.push_str(&format!("{FG_GRAY}│{RESET}"));
+        }
+        out.push(line);
+    }
+}
+
+fn render_ansi_table(lines: &[String], max_width: Option<usize>) -> String {
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let Some(layout) = build_table_layout(&refs, max_width) else {
+        return lines
+            .iter()
+            .map(|l| render_ansi_markdown_line(l))
+            .collect::<Vec<_>>()
+            .join("\n");
+    };
+    let mut out = Vec::with_capacity(layout.rows.len() + 4);
+    out.push(format!(
+        "{FG_GRAY}{}{RESET}",
+        table_border_line(
+            &layout.indent,
+            &layout.col_widths,
+            layout.cell_pad,
+            '┌',
+            '┬',
+            '┐'
+        )
+    ));
+    render_ansi_table_row(&layout, &layout.header, true, &mut out);
+    out.push(format!(
+        "{FG_GRAY}{}{RESET}",
+        table_border_line(
+            &layout.indent,
+            &layout.col_widths,
+            layout.cell_pad,
+            '├',
+            '┼',
+            '┤'
+        )
+    ));
+    for row in &layout.rows {
+        render_ansi_table_row(&layout, row, false, &mut out);
+    }
+    out.push(format!(
+        "{FG_GRAY}{}{RESET}",
+        table_border_line(
+            &layout.indent,
+            &layout.col_widths,
+            layout.cell_pad,
+            '└',
+            '┴',
+            '┘'
+        )
+    ));
+    out.join("\n")
+}
+
+fn render_ratatui_table_row(
+    layout: &TableLayout,
+    row: &[Vec<(char, InlineKind)>],
+    base_mod: Modifier,
+    out: &mut Vec<Line<'static>>,
+) {
+    let wrapped: Vec<Vec<Vec<(char, InlineKind)>>> = row
+        .iter()
+        .enumerate()
+        .map(|(c, cell)| wrap_cell_chars(cell, layout.col_widths[c]))
+        .collect();
+    let height = wrapped.iter().map(Vec::len).max().unwrap_or(1);
+    let pad_str = " ".repeat(layout.cell_pad);
+    let border_style = Style::default().fg(Color::DarkGray);
+    for sub in 0..height {
+        let mut spans = vec![
+            Span::raw(layout.indent.clone()),
+            Span::styled("│", border_style),
+        ];
+        for (c, col_lines) in wrapped.iter().enumerate() {
+            let empty = Vec::new();
+            let segs = col_lines.get(sub).unwrap_or(&empty);
+            let content_w = chars_display_width(segs);
+            let (left_pad, right_pad) =
+                cell_alignment_pads(content_w, layout.col_widths[c], layout.aligns[c]);
+            let lead = if left_pad > 0 || layout.cell_pad > 0 {
+                " ".repeat(layout.cell_pad + left_pad)
+            } else {
+                String::new()
+            };
+            if !lead.is_empty() {
+                spans.push(Span::raw(lead));
+            }
+            for (text, kind) in group_styled_runs(segs) {
+                push_ratatui_styled_run(&mut spans, text, kind, base_mod);
+            }
+            let trail = if right_pad > 0 || layout.cell_pad > 0 {
+                format!("{}{}", pad_str, " ".repeat(right_pad))
+            } else {
+                String::new()
+            };
+            if !trail.is_empty() {
+                spans.push(Span::raw(trail));
+            }
+            spans.push(Span::styled("│", border_style));
+        }
+        out.push(Line::from(spans));
+    }
+}
+
+fn render_ratatui_table(lines: &[&str], max_width: Option<usize>) -> Vec<Line<'static>> {
+    let Some(layout) = build_table_layout(lines, max_width) else {
+        return lines
+            .iter()
+            .map(|l| render_ratatui_markdown_line(l))
+            .collect();
+    };
+    let border_style = Style::default().fg(Color::DarkGray);
+    let mut out = Vec::with_capacity(layout.rows.len() + 4);
+    out.push(Line::from(Span::styled(
+        table_border_line(
+            &layout.indent,
+            &layout.col_widths,
+            layout.cell_pad,
+            '┌',
+            '┬',
+            '┐',
+        ),
+        border_style,
+    )));
+    render_ratatui_table_row(&layout, &layout.header, Modifier::BOLD, &mut out);
+    out.push(Line::from(Span::styled(
+        table_border_line(
+            &layout.indent,
+            &layout.col_widths,
+            layout.cell_pad,
+            '├',
+            '┼',
+            '┤',
+        ),
+        border_style,
+    )));
+    for row in &layout.rows {
+        render_ratatui_table_row(&layout, row, Modifier::empty(), &mut out);
+    }
+    out.push(Line::from(Span::styled(
+        table_border_line(
+            &layout.indent,
+            &layout.col_widths,
+            layout.cell_pad,
+            '└',
+            '┴',
+            '┘',
+        ),
+        border_style,
+    )));
+    out
 }
 
 fn render_ansi_markdown_line(line: &str) -> String {
@@ -375,14 +1129,28 @@ fn render_inline_ansi(text: &str) -> String {
 }
 
 /// Render a full Markdown document into `ratatui` styled `Line<'static>`s for the Fullscreen TUI.
+#[cfg(test)]
 pub fn render_markdown_lines(text: &str, color: bool) -> Vec<Line<'static>> {
+    render_markdown_lines_with_width(text, color, None)
+}
+
+/// Render a full Markdown document into `ratatui` styled `Line<'static>`s, wrapping and sizing
+/// Markdown tables to fit `max_width` terminal columns when provided.
+pub fn render_markdown_lines_with_width(
+    text: &str,
+    color: bool,
+    max_width: Option<usize>,
+) -> Vec<Line<'static>> {
     if !color {
         return text.lines().map(|l| Line::from(l.to_owned())).collect();
     }
+    let raw_lines: Vec<&str> = text.lines().collect();
     let mut out = Vec::new();
     let mut in_code = false;
     let mut lang = String::new();
-    for line in text.lines() {
+    let mut i = 0usize;
+    while i < raw_lines.len() {
+        let line = raw_lines[i];
         let trimmed = line.trim_start();
         if let Some(rest) = trimmed.strip_prefix("```") {
             if in_code {
@@ -414,6 +1182,7 @@ pub fn render_markdown_lines(text: &str, color: bool) -> Vec<Line<'static>> {
                     ),
                 ]));
             }
+            i += 1;
             continue;
         }
         if in_code {
@@ -422,9 +1191,23 @@ pub fn render_markdown_lines(text: &str, color: bool) -> Vec<Line<'static>> {
                 spans.push(syntax_token_to_span(tok));
             }
             out.push(Line::from(spans));
+            i += 1;
+            continue;
+        }
+        if i + 1 < raw_lines.len()
+            && is_table_row_line(trimmed)
+            && is_table_separator(raw_lines[i + 1].trim())
+        {
+            let mut end = i + 2;
+            while end < raw_lines.len() && is_table_row_line(raw_lines[end].trim_start()) {
+                end += 1;
+            }
+            out.extend(render_ratatui_table(&raw_lines[i..end], max_width));
+            i = end;
             continue;
         }
         out.push(render_ratatui_markdown_line(line));
+        i += 1;
     }
     if text.is_empty() {
         out.push(Line::from(""));
@@ -989,5 +1772,141 @@ mod tests {
         assert!(text.contains("• First item"));
         assert!(text.contains("python"));
         assert!(text.contains("def f(): return \"ok\""));
+    }
+
+    fn strip_ansi(input: &str) -> String {
+        let mut out = String::new();
+        let mut chars = input.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch == '\x1b' && chars.peek() == Some(&'[') {
+                chars.next();
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn border_positions(line: &str) -> Vec<usize> {
+        let mut pos = Vec::new();
+        let mut col = 0usize;
+        for ch in line.chars() {
+            if matches!(
+                ch,
+                '┌' | '┬' | '┐' | '├' | '┼' | '┤' | '└' | '┴' | '┘' | '│'
+            ) {
+                pos.push(col);
+            }
+            col += char_display_width(ch);
+        }
+        pos
+    }
+
+    #[test]
+    fn ratatui_table_aligns_cyrillic_symbols_bold_and_wraps_narrow_viewports() {
+        let table = "\
+| сценарий | Проектный | Капекс | АУП | Операционный | Σ частей | Итог H02 | Δ |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| факт | 2,138 | 1,721 | 2,827 | 14,502 | 21,188 | **21,185453** | +0,003 |
+| план | 1,981 | 1,536 | 2,827 | 14,352 | 20,696 | 20,696118 | −0,0001 |
+| факт_пред | 1,509 | 1,269 | 2,621 | 13,371 | 18,769 | 18,769290 | +0,0007 |";
+
+        let wide: Vec<String> = render_markdown_lines_with_width(table, true, Some(120))
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(wide.len() == 7, "unexpected row count: {wide:#?}");
+        assert!(wide[0].starts_with('┌') && wide[0].ends_with('┐'));
+        assert!(wide[2].starts_with('├') && wide[2].ends_with('┤'));
+        assert!(wide[6].starts_with('└') && wide[6].ends_with('┘'));
+        let expected_borders = border_positions(&wide[0]);
+        let expected_w = str_display_width(&wide[0]);
+        assert!(expected_w <= 120, "width {expected_w} > 120");
+        for line in &wide {
+            assert_eq!(str_display_width(line), expected_w, "{wide:#?}");
+            assert_eq!(border_positions(line), expected_borders, "{wide:#?}");
+        }
+        // Right-aligned column pads on the left; left-aligned pads on the right.
+        assert!(wide[3].contains("│ факт      │"), "{}", wide[3]);
+        assert!(wide[3].contains("│     2,138 │"), "{}", wide[3]);
+
+        // Narrow terminal wraps cells inside borders instead of breaking alignment.
+        let narrow: Vec<String> = render_markdown_lines_with_width(table, true, Some(60))
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect();
+        assert!(narrow.len() > 7, "expected wrapped rows: {narrow:#?}");
+        let narrow_borders = border_positions(&narrow[0]);
+        let narrow_w = str_display_width(&narrow[0]);
+        assert!(
+            narrow_w <= 60,
+            "narrow width {narrow_w} > 60:\n{}",
+            narrow.join("\n")
+        );
+        for line in &narrow {
+            assert_eq!(str_display_width(line), narrow_w, "{narrow:#?}");
+            assert_eq!(border_positions(line), narrow_borders, "{narrow:#?}");
+        }
+    }
+
+    #[test]
+    fn stream_markdown_renders_aligned_tables_across_chunk_boundaries() {
+        let input = "\
+Intro line.
+| сценарий | сейчас | должно стать |
+| --- | ---: | ---: |
+| факт | 14,155 | **14,111666666667** |
+| факт_пред | 13,371471268123 | 13,371463219736 |
+After table.";
+        let mut md = StreamMarkdown::with_max_width(true, Some(80));
+        let mut raw = String::new();
+        // Split strictly on char boundaries while simulating small streaming chunks.
+        let chars: Vec<char> = input.chars().collect();
+        for chunk in chars.chunks(7) {
+            let s: String = chunk.iter().collect();
+            raw.push_str(&md.push(&s));
+        }
+        raw.push_str(&md.finish());
+        let plain = strip_ansi(&raw);
+        let lines: Vec<&str> = plain.lines().collect();
+        assert_eq!(lines[0], "Intro line.");
+        assert_eq!(*lines.last().unwrap(), "After table.");
+        let tbl = &lines[1..lines.len() - 1];
+        assert!(tbl[0].starts_with('┌') && tbl[0].ends_with('┐'), "{plain}");
+        assert!(tbl[2].starts_with('├') && tbl[2].ends_with('┤'), "{plain}");
+        assert!(
+            tbl.last().unwrap().starts_with('└') && tbl.last().unwrap().ends_with('┘'),
+            "{plain}"
+        );
+        let expected_borders = border_positions(tbl[0]);
+        let expected_w = str_display_width(tbl[0]);
+        assert!(expected_w <= 80, "{plain}");
+        for line in tbl {
+            assert_eq!(str_display_width(line), expected_w, "{plain}");
+            assert_eq!(border_positions(line), expected_borders, "{plain}");
+        }
+
+        // Table at EOF without trailing newline must not add a stray newline.
+        let eof_table = "| A | B |\n| --- | --- |\n| 1 | 2 |";
+        let mut md2 = StreamMarkdown::with_max_width(true, Some(40));
+        let out2 = strip_ansi(&format!("{}{}", md2.push(eof_table), md2.finish()));
+        assert!(!out2.ends_with('\n'), "{out2:?}");
+        assert!(out2.contains('└') && out2.contains('┴') && out2.contains('┘'));
+
+        // Standalone pipe line not followed by a separator flushes cleanly before prose.
+        let mut md3 = StreamMarkdown::with_max_width(true, Some(40));
+        let out3 = strip_ansi(&format!(
+            "{}{}",
+            md3.push("| not a table |\nPlain text follows."),
+            md3.finish()
+        ));
+        assert!(out3.contains("not a table"), "{out3:?}");
+        assert!(out3.contains("Plain text follows."), "{out3:?}");
+        assert!(!out3.contains('┌'), "{out3:?}");
     }
 }

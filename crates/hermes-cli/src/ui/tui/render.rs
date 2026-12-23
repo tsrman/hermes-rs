@@ -11,7 +11,7 @@ use ratatui::Frame;
 use hermes_runtime::turn::ApprovalAction;
 
 use crate::approval;
-use crate::ui::markdown::render_markdown_lines;
+use crate::ui::markdown::render_markdown_lines_with_width;
 use crate::ui::{
     build_context_bar, format_context_length, format_duration_ms, format_running_elapsed,
     format_tokens_compact, short_model_label, FeedEntry, NoticeKind, ReplState, ToolStatus,
@@ -184,6 +184,7 @@ impl FeedRenderCache {
             render_feed_entry(
                 entry,
                 prev_ended_non_empty,
+                width,
                 color,
                 spinner_glyph,
                 app,
@@ -511,6 +512,7 @@ pub(super) fn render_header(frame: &mut Frame<'_>, area: Rect, state: &ReplState
 fn render_feed_entry(
     entry: &FeedEntry,
     prev_ended_non_empty: bool,
+    width: usize,
     color: bool,
     spinner_glyph: &'static str,
     app: &TuiApp,
@@ -546,7 +548,11 @@ fn render_feed_entry(
                     .add_modifier(Modifier::BOLD),
             )));
             let cleaned = text.trim_start_matches(['\r', '\n']);
-            lines.extend(render_markdown_lines(cleaned, color));
+            lines.extend(render_markdown_lines_with_width(
+                cleaned,
+                color,
+                Some(width),
+            ));
             lines.push(Line::from(""));
         }
         FeedEntry::Tool {
@@ -710,6 +716,7 @@ pub(super) fn render_feed(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, state
             render_feed_entry(
                 entry,
                 prev_ended_non_empty,
+                inner_width,
                 state.color,
                 spinner_glyph,
                 app,
@@ -764,7 +771,11 @@ pub(super) fn render_feed(frame: &mut Frame<'_>, area: Rect, app: &TuiApp, state
                 Span::styled(spinner_glyph, Style::default().fg(Color::Cyan)),
             ]));
             let cleaned = visible_stream.trim_start_matches(['\r', '\n']);
-            dynamic_lines.extend(render_markdown_lines(cleaned, state.color));
+            dynamic_lines.extend(render_markdown_lines_with_width(
+                cleaned,
+                state.color,
+                Some(inner_width),
+            ));
             if let Some(prep) = preparing_label {
                 dynamic_lines.push(Line::from(vec![
                     Span::styled(spinner_glyph, Style::default().fg(Color::Cyan)),
