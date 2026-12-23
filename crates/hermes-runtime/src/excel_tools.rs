@@ -219,6 +219,22 @@ fn cell_to_json(cell: &Data) -> Value {
     }
 }
 
+/// Ensure an office/document helper JSON response always includes a `"status"` field
+/// (`"error"` when `"error"` is present, otherwise `"ok"`).
+pub(crate) fn with_status(mut val: Value) -> Value {
+    if let Some(obj) = val.as_object_mut() {
+        if !obj.contains_key("status") {
+            let status = if obj.contains_key("error") {
+                "error"
+            } else {
+                "ok"
+            };
+            obj.insert("status".to_owned(), Value::String(status.to_owned()));
+        }
+    }
+    val
+}
+
 /// Read an Excel / ODS spreadsheet (`.xlsx`, `.xls`, `.xlsb`, `.ods`) into structured JSON rows.
 ///
 /// Arguments:
@@ -226,6 +242,10 @@ fn cell_to_json(cell: &Data) -> Value {
 /// - `sheet`: optional sheet name (reads all sheets when omitted)
 /// - `max_rows`: optional row cap per sheet (default 5000, max 50000)
 pub(crate) fn xlsx_read(workspace_root: &Path, profile: Option<&Path>, args: &Value) -> Value {
+    with_status(xlsx_read_inner(workspace_root, profile, args))
+}
+
+fn xlsx_read_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value) -> Value {
     let Some(path_str) = args["path"].as_str() else {
         return json!({"error": "xlsx_read requires a 'path' string argument"});
     };
@@ -449,6 +469,10 @@ fn write_cell(
 /// - `path`: workspace-relative or absolute `.xlsx` path inside the workspace
 /// - `sheets`: dict `{"Sheet1": [[...], ...]}` or list `[{"name": "...", "headers": [...], "rows": [[...]], "autofit": true}]`
 pub(crate) fn xlsx_write(workspace_root: &Path, profile: Option<&Path>, args: &Value) -> Value {
+    with_status(xlsx_write_inner(workspace_root, profile, args))
+}
+
+fn xlsx_write_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value) -> Value {
     let Some(path_str) = args["path"].as_str() else {
         return json!({"error": "xlsx_write requires a 'path' string argument"});
     };
@@ -699,7 +723,16 @@ mod tests {
         );
         assert!(w3.get("error").is_none(), "{w3}");
         let r3 = xlsx_read(dir.path(), None, &json!({"path": "by_2d.xlsx"}));
+        assert_eq!(r3["status"], json!("ok"));
         assert_eq!(r3["sheet_names"], json!(["Flat"]));
         assert_eq!(r3["sheets"]["Flat"], json!([["X", "Y"], [3.0, 4.0]]));
+
+        let missing = xlsx_read(dir.path(), None, &json!({"path": "missing.xlsx"}));
+        assert_eq!(missing["status"], json!("error"));
+        assert!(missing["error"].as_str().is_some());
+
+        let bad_write = xlsx_write(dir.path(), None, &json!({"path": "../escape.xlsx"}));
+        assert_eq!(bad_write["status"], json!("error"));
+        assert!(bad_write["error"].as_str().is_some());
     }
 }

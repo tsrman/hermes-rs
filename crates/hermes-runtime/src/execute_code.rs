@@ -136,11 +136,11 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
                 ""
             };
             text.push_str(&format!(
-                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets=None, rows=None, sheet_name=None, headers=None): read .xlsx/.xls/.xlsb/.ods sheets or write .xlsx workbooks (`sheets={{'Sheet1': [[...]]}}` or `[{{'name': 'Sheet1', 'headers': [...], 'rows': [[...]]}}]`, or `rows=[[...]], sheet_name='...'`; formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): read .docx paragraphs & tables or create formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): read .pptx slides/tables/notes or create formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000): extract text from a workspace .pdf file.\n- pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None): pure-Rust extraction of embedded page images (JPEG/PNG) from scanned PDFs into `<profile>/cache/images/` (or workspace `out_dir`); returns `{{'status': 'ok', 'page_count': int, 'images': [{{'page': int, 'path': str, 'width': int, 'height': int, ...}}]}}` — iterate `for img in res['images']: vision_analyze(img['path'], ...)` (do NOT install `pypdf` or run `tesseract`).{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
+                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets=None, rows=None, sheet_name=None, headers=None): `xlsx_read` returns `{{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {{name: [[...]]}}, 'truncated': bool}}` (no `'content'` key); `xlsx_write` writes .xlsx workbooks (`sheets={{'Sheet1': [[...]]}}` or `[{{'name': 'Sheet1', 'headers': [...], 'rows': [[...]]}}]`, or `rows=[[...]], sheet_name='...'`; formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): `docx_read` returns `{{'status': 'ok', 'path': str, 'paragraphs': [...], 'tables': [...], 'paragraph_count': int, 'table_count': int, 'truncated': bool}}`; `docx_write` creates formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): `pptx_read` returns `{{'status': 'ok', 'path': str, 'slide_count': int, 'slides': [...], 'truncated': bool}}`; `pptx_write` creates formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None): extract text from a workspace .pdf file (optional `pages` list/`range`/`'1-5'` or `first_page`/`last_page`); returns `{{'status': 'ok', 'path': str, 'page_count': int, 'text': str, 'chars': int, 'truncated': bool}}` (plus `needs_ocr=True` and `hint` for scanned PDFs).\n- pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None): pure-Rust extraction of embedded page images (JPEG/PNG) from scanned PDFs into `<profile>/cache/images/` (or workspace `out_dir`); returns `{{'status': 'ok', 'page_count': int, 'images': [{{'page': int, 'path': str, 'width': int, 'height': int, ...}}]}}` — iterate `for img in res['images']: vision_analyze(img['path'], ...)` (do NOT install `pypdf` or run `tesseract`). All Office/PDF helpers return `{{'status': 'error', 'error': str}}` on failure.{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
             ));
         } else if cfg!(windows) {
             text.push_str(
-                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images`. `xlsx_write(path, sheets={'Sheet1': [[...]]})` also accepts `rows=[[...]], sheet_name='...'`. `docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None)` accepts Markdown `content` or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break). `pptx_write(path, slides, title=None, author=None, theme='corporate')` takes `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, paragraphs, table, left/right, notes; themes: 'corporate', 'dark', 'minimal'). `pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None)` returns `{'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}`. Every helper exposes `__doc__` and works with `inspect.getdoc`/`inspect.getsource`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
+                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images`. `xlsx_read` returns `{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {name: [[...]]}, 'truncated': bool}` (no `'content'` key); `xlsx_write(path, sheets={'Sheet1': [[...]]})` also accepts `rows=[[...]], sheet_name='...'`. `docx_read` returns `{'status': 'ok', 'paragraphs': [...], 'tables': [...]}`; `docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None)` accepts Markdown `content` or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break). `pptx_read` returns `{'status': 'ok', 'slide_count': int, 'slides': [...]}`; `pptx_write(path, slides, title=None, author=None, theme='corporate')` takes `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, paragraphs, table, left/right, notes; themes: 'corporate', 'dark', 'minimal'). `pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None)` returns `{'status': 'ok', 'page_count': int, 'text': str, ...}`. `pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None)` returns `{'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}`. All Office/PDF helpers return `{'status': 'error', 'error': str}` on failure. Every helper exposes `__doc__` and works with `inspect.getdoc`/`inspect.getsource`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
             );
         }
         function["description"] = Value::String(text);
@@ -263,7 +263,8 @@ def retry(fn, max_attempts=3, delay=2):
             r#"def xlsx_read(path, sheet=None, max_rows=5000):
     """Read sheets from an .xlsx/.xls/.xlsb/.ods workbook inside the workspace.
 
-    Returns {'sheet_names': [str], 'sheets': {name: [[cell, ...], ...]}, ...}.
+    Returns {'status': 'ok', 'path': str, 'sheet_names': [str], 'sheets': {name: [[cell, ...], ...]}, 'truncated': bool}
+    (no 'content' key), or {'status': 'error', 'error': str} on failure.
     """
     return _call('xlsx_read', {'path': path, 'sheet': sheet, 'max_rows': max_rows})
 
@@ -310,7 +311,8 @@ def retry(fn, max_attempts=3, delay=2):
             r#"def docx_read(path, max_paragraphs=5000):
     """Read paragraphs and tables from a .docx Word document inside the workspace.
 
-    Returns {'path': str, 'paragraphs': [str], ...}.
+    Returns {'status': 'ok', 'path': str, 'paragraphs': [str], 'tables': [...], 'paragraph_count': int,
+    'table_count': int, 'truncated': bool}, or {'status': 'error', 'error': str} on failure.
     """
     return _call('docx_read', {'path': path, 'max_paragraphs': max_paragraphs})
 
@@ -343,7 +345,8 @@ def retry(fn, max_attempts=3, delay=2):
             r#"def pptx_read(path, max_slides=200):
     """Read slide text, tables, and speaker notes from a .pptx file inside the workspace.
 
-    Returns {'path': str, 'slide_count': int, 'slides': [...]}.
+    Returns {'status': 'ok', 'path': str, 'slide_count': int, 'slides': [...], 'truncated': bool},
+    or {'status': 'error', 'error': str} on failure.
     """
     return _call('pptx_read', {'path': path, 'max_slides': max_slides})
 
@@ -376,12 +379,25 @@ def retry(fn, max_attempts=3, delay=2):
         ),
         (
             "pdf_read",
-            r#"def pdf_read(path, max_chars=100000):
+            r#"def pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None, start_page=None, end_page=None):
     """Extract text from a .pdf file inside the workspace.
 
-    Returns a dict with extracted text; scanned PDFs include needs_ocr=True and hint.
+    Optional page filtering: pass pages as a list of 1-based page numbers, range(...),
+    or string range like '1-5' / '1,3,5-7', or first_page/last_page (start_page/end_page).
+    Returns {'status': 'ok', 'path': str, 'page_count': int, 'text': str, 'chars': int,
+    'truncated': bool} (plus needs_ocr=True and hint for scanned PDFs), or
+    {'status': 'error', 'error': str} on failure.
     """
-    return _call('pdf_read', {'path': path, 'max_chars': max_chars})
+    if pages is None:
+        lo = first_page if first_page is not None else start_page
+        hi = last_page if last_page is not None else end_page
+        if lo is not None or hi is not None:
+            lo = int(lo) if lo is not None else 1
+            hi = int(hi) if hi is not None else lo + 49
+            pages = list(range(lo, hi + 1))
+    elif isinstance(pages, range):
+        pages = list(pages)
+    return _call('pdf_read', {'path': path, 'max_chars': max_chars, 'pages': pages, 'first_page': first_page, 'last_page': last_page, 'start_page': start_page, 'end_page': end_page})
 
 
 "#,
@@ -393,7 +409,8 @@ def retry(fn, max_attempts=3, delay=2):
 
     Supports pages as a list of 1-based page numbers, range(...), or string range like '1-5',
     or alias kwargs first_page/last_page and start_page/end_page.
-    Returns {'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, 'width': int, 'height': int, ...}]}.
+    Returns {'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, 'width': int, 'height': int, ...}]},
+    or {'status': 'error', 'error': str} on failure.
     """
     if pages is None:
         lo = first_page if first_page is not None else start_page
@@ -1387,8 +1404,93 @@ fn decode_http_b64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn parse_pages_filter(args: &Value, default_span: usize) -> Result<Option<Vec<usize>>, String> {
+    match args.get("pages") {
+        None | Some(Value::Null) => {
+            let lo = args
+                .get("first_page")
+                .or_else(|| args.get("start_page"))
+                .and_then(Value::as_u64);
+            let hi = args
+                .get("last_page")
+                .or_else(|| args.get("end_page"))
+                .and_then(Value::as_u64);
+            if lo.is_some() || hi.is_some() {
+                let start = lo.unwrap_or(1);
+                let end =
+                    hi.unwrap_or_else(|| start.saturating_add(default_span.max(1) as u64 - 1));
+                if start == 0 || end < start {
+                    return Err("first_page/last_page must be positive 1-based page numbers with last_page >= first_page".to_owned());
+                }
+                let count = end.saturating_sub(start).saturating_add(1).min(500) as usize;
+                Ok(Some((0..count).map(|i| start as usize + i).collect()))
+            } else {
+                Ok(None)
+            }
+        }
+        Some(Value::Number(n)) => match n.as_u64().filter(|&v| v > 0) {
+            Some(v) => Ok(Some(vec![v as usize])),
+            None => Err("pages must contain positive 1-based page numbers".to_owned()),
+        },
+        Some(Value::String(spec)) => {
+            let mut parsed = Vec::new();
+            for part in spec.split(',') {
+                let token = part.trim();
+                if token.is_empty() {
+                    continue;
+                }
+                if let Some((a, b)) = token.split_once('-') {
+                    let (Ok(start), Ok(end)) =
+                        (a.trim().parse::<usize>(), b.trim().parse::<usize>())
+                    else {
+                        return Err(
+                            "pages range string must look like '1-5' or '1,3,5-7'".to_owned()
+                        );
+                    };
+                    if start == 0 || end < start {
+                        return Err(
+                            "pages must contain positive 1-based page numbers with end >= start"
+                                .to_owned(),
+                        );
+                    }
+                    let count = end.saturating_sub(start).saturating_add(1).min(500);
+                    for p in start..start + count {
+                        parsed.push(p);
+                    }
+                } else {
+                    let Ok(p) = token.parse::<usize>() else {
+                        return Err(
+                            "pages range string must look like '1-5' or '1,3,5-7'".to_owned()
+                        );
+                    };
+                    if p == 0 {
+                        return Err("pages must contain positive 1-based page numbers".to_owned());
+                    }
+                    parsed.push(p);
+                }
+            }
+            Ok((!parsed.is_empty()).then_some(parsed))
+        }
+        Some(Value::Array(arr)) => {
+            let mut parsed = Vec::with_capacity(arr.len());
+            for item in arr {
+                let Some(v) = item.as_u64().filter(|&v| v > 0) else {
+                    return Err("pages must contain positive 1-based page numbers".to_owned());
+                };
+                parsed.push(v as usize);
+            }
+            Ok(Some(parsed))
+        }
+        Some(_) => Err("pages must be a list of positive 1-based page numbers".to_owned()),
+    }
+}
+
 /// Extract text from a PDF inside `workspace_root` using `doc_extract`.
 pub(crate) fn pdf_read_tool(workspace_root: &Path, profile: Option<&Path>, args: &Value) -> Value {
+    excel_tools::with_status(pdf_read_tool_inner(workspace_root, profile, args))
+}
+
+fn pdf_read_tool_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value) -> Value {
     let Some(raw_path) = args.get("path").and_then(Value::as_str) else {
         return json!({"error": "pdf_read requires a 'path' string argument"});
     };
@@ -1397,6 +1499,10 @@ pub(crate) fn pdf_read_tool(workspace_root: &Path, profile: Option<&Path>, args:
             Ok(p) => p,
             Err(err) => return json!({"error": err}),
         };
+    let pages_filter = match parse_pages_filter(args, 50) {
+        Ok(filter) => filter,
+        Err(err) => return json!({"error": err}),
+    };
     let max_chars = args
         .get("max_chars")
         .and_then(Value::as_u64)
@@ -1419,8 +1525,20 @@ pub(crate) fn pdf_read_tool(workspace_root: &Path, profile: Option<&Path>, args:
         Ok(bytes) => bytes,
         Err(err) => return json!({"error": format!("failed reading {raw_path}: {err}")}),
     };
-    match crate::doc_extract::extract_document_bytes(&data, &resolved, raw_path) {
-        Ok(mut text) => {
+    let is_pdf = data.starts_with(b"%PDF-")
+        || resolved
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"));
+    let extracted = if is_pdf {
+        crate::doc_extract::extract_pdf_with_pages(&data, raw_path, pages_filter.as_deref())
+            .map(|(text, page_count)| (text, Some(page_count)))
+    } else {
+        crate::doc_extract::extract_document_bytes(&data, &resolved, raw_path)
+            .map(|text| (text, None))
+    };
+    match extracted {
+        Ok((mut text, page_count)) => {
             let total_chars = text.chars().count();
             let truncated = total_chars > max_chars;
             if truncated {
@@ -1434,10 +1552,13 @@ pub(crate) fn pdf_read_tool(workspace_root: &Path, profile: Option<&Path>, args:
                 "chars": total_chars,
                 "truncated": truncated,
             });
+            if let Some(count) = page_count {
+                result["page_count"] = json!(count);
+            }
             if needs_ocr {
                 result["needs_ocr"] = json!(true);
                 result["hint"] = json!(
-                    "This PDF appears to be scanned (no selectable text layer). Do NOT import pypdf or run tesseract — call pdf_extract_images(path, first_page=1, last_page=30) (returns {'page_count': int, 'images': [{'page': int, 'path': str, ...}]}) and vision_analyze(img['path'], question='...') directly inside execute_code."
+                    "This PDF appears to be scanned (no selectable text layer). Do NOT import pypdf or run tesseract — call pdf_extract_images(path, first_page=1, last_page=30) (returns {'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}) and vision_analyze(img['path'], question='...') directly inside execute_code."
                 );
             }
             result
@@ -1450,6 +1571,14 @@ pub(crate) fn pdf_read_tool(workspace_root: &Path, profile: Option<&Path>, args:
 /// pure Rust, saving them into `<profile>/cache/images/pdf_<hash>/` (or an explicit workspace
 /// `out_dir`) so they can be passed directly to `vision_analyze`.
 pub(crate) fn pdf_extract_images_tool(
+    workspace_root: &Path,
+    profile: Option<&Path>,
+    args: &Value,
+) -> Value {
+    excel_tools::with_status(pdf_extract_images_tool_inner(workspace_root, profile, args))
+}
+
+fn pdf_extract_images_tool_inner(
     workspace_root: &Path,
     profile: Option<&Path>,
     args: &Value,
@@ -1487,75 +1616,9 @@ pub(crate) fn pdf_extract_images_tool(
         .and_then(Value::as_u64)
         .map(|n| (n as usize).clamp(1, 50))
         .unwrap_or(30);
-    let pages_filter: Option<Vec<usize>> = match args.get("pages") {
-        None | Some(Value::Null) => {
-            let lo = args
-                .get("first_page")
-                .or_else(|| args.get("start_page"))
-                .and_then(Value::as_u64);
-            let hi = args
-                .get("last_page")
-                .or_else(|| args.get("end_page"))
-                .and_then(Value::as_u64);
-            if lo.is_some() || hi.is_some() {
-                let start = lo.unwrap_or(1);
-                let end = hi.unwrap_or_else(|| start.saturating_add(max_images as u64 - 1));
-                if start == 0 || end < start {
-                    return json!({"error": "first_page/last_page must be positive 1-based page numbers with last_page >= first_page"});
-                }
-                let count = end.saturating_sub(start).saturating_add(1).min(500) as usize;
-                Some((0..count).map(|i| start as usize + i).collect())
-            } else {
-                None
-            }
-        }
-        Some(Value::Number(n)) => match n.as_u64().filter(|&v| v > 0) {
-            Some(v) => Some(vec![v as usize]),
-            None => return json!({"error": "pages must contain positive 1-based page numbers"}),
-        },
-        Some(Value::String(spec)) => {
-            let mut parsed = Vec::new();
-            for part in spec.split(',') {
-                let token = part.trim();
-                if token.is_empty() {
-                    continue;
-                }
-                if let Some((a, b)) = token.split_once('-') {
-                    let (Ok(start), Ok(end)) =
-                        (a.trim().parse::<usize>(), b.trim().parse::<usize>())
-                    else {
-                        return json!({"error": "pages range string must look like '1-5' or '1,3,5-7'"});
-                    };
-                    if start == 0 || end < start {
-                        return json!({"error": "pages must contain positive 1-based page numbers with end >= start"});
-                    }
-                    let count = end.saturating_sub(start).saturating_add(1).min(500);
-                    for p in start..start + count {
-                        parsed.push(p);
-                    }
-                } else {
-                    let Ok(p) = token.parse::<usize>() else {
-                        return json!({"error": "pages range string must look like '1-5' or '1,3,5-7'"});
-                    };
-                    if p == 0 {
-                        return json!({"error": "pages must contain positive 1-based page numbers"});
-                    }
-                    parsed.push(p);
-                }
-            }
-            (!parsed.is_empty()).then_some(parsed)
-        }
-        Some(Value::Array(arr)) => {
-            let mut parsed = Vec::with_capacity(arr.len());
-            for item in arr {
-                let Some(v) = item.as_u64().filter(|&v| v > 0) else {
-                    return json!({"error": "pages must contain positive 1-based page numbers"});
-                };
-                parsed.push(v as usize);
-            }
-            Some(parsed)
-        }
-        Some(_) => return json!({"error": "pages must be a list of positive 1-based page numbers"}),
+    let pages_filter = match parse_pages_filter(args, max_images) {
+        Ok(filter) => filter,
+        Err(err) => return json!({"error": err}),
     };
 
     let dest_dir = if let Some(out_dir_raw) = args
@@ -1932,12 +1995,16 @@ async fn dispatch_sandbox_tool(
             tokio::task::spawn_blocking(move || pdf_read_tool(&ws, profile.as_deref(), &args));
         return match tokio::time::timeout_at(cap_deadline.into(), task).await {
             Ok(Ok(val)) => Ok(val),
-            Ok(Err(err)) => Ok(json!({"error": format!("pdf_read worker failed: {err}")})),
+            Ok(Err(err)) => Ok(excel_tools::with_status(
+                json!({"error": format!("pdf_read worker failed: {err}")}),
+            )),
             Err(_) => {
                 if Instant::now() >= deadline {
                     Err(())
                 } else {
-                    Ok(json!({"error": "pdf_read timed out while extracting PDF document"}))
+                    Ok(excel_tools::with_status(
+                        json!({"error": "pdf_read timed out while extracting PDF document"}),
+                    ))
                 }
             }
         };
@@ -1951,10 +2018,14 @@ async fn dispatch_sandbox_tool(
             .filter(|s| !s.is_empty())
         {
             if !cx.options.can_write_files() {
-                return Ok(approval_error(ApprovalDecision::Unavailable));
+                return Ok(excel_tools::with_status(approval_error(
+                    ApprovalDecision::Unavailable,
+                )));
             }
             let Some(timeout_secs) = cx.options.approval_timeout_secs else {
-                return Ok(approval_error(ApprovalDecision::Unavailable));
+                return Ok(excel_tools::with_status(approval_error(
+                    ApprovalDecision::Unavailable,
+                )));
             };
             let action = if workspace_root.join(out_dir).exists() {
                 ApprovalAction::ReplaceFile
@@ -1976,7 +2047,7 @@ async fn dispatch_sandbox_tool(
             )
             .await;
             if !matches!(decision, ApprovalDecision::Approved) {
-                return Ok(approval_error(decision));
+                return Ok(excel_tools::with_status(approval_error(decision)));
             }
         }
         let ws = workspace_root.to_path_buf();
@@ -1988,16 +2059,16 @@ async fn dispatch_sandbox_tool(
         });
         return match tokio::time::timeout_at(cap_deadline.into(), task).await {
             Ok(Ok(val)) => Ok(val),
-            Ok(Err(err)) => Ok(json!({
+            Ok(Err(err)) => Ok(excel_tools::with_status(json!({
                 "error": format!("pdf_extract_images worker failed: {err}")
-            })),
+            }))),
             Err(_) => {
                 if Instant::now() >= deadline {
                     Err(())
                 } else {
-                    Ok(json!({
+                    Ok(excel_tools::with_status(json!({
                         "error": "pdf_extract_images timed out while extracting images from PDF"
-                    }))
+                    })))
                 }
             }
         };
@@ -2080,10 +2151,14 @@ async fn dispatch_sandbox_tool(
     if matches!(name, "xlsx_write" | "docx_write" | "pptx_write") {
         *calls += 1;
         if !cx.options.can_write_files() {
-            return Ok(approval_error(ApprovalDecision::Unavailable));
+            return Ok(excel_tools::with_status(approval_error(
+                ApprovalDecision::Unavailable,
+            )));
         }
         let Some(timeout_secs) = cx.options.approval_timeout_secs else {
-            return Ok(approval_error(ApprovalDecision::Unavailable));
+            return Ok(excel_tools::with_status(approval_error(
+                ApprovalDecision::Unavailable,
+            )));
         };
         let default_name = match name {
             "docx_write" => "document.docx",
@@ -2115,7 +2190,7 @@ async fn dispatch_sandbox_tool(
         )
         .await;
         if !matches!(decision, ApprovalDecision::Approved) {
-            return Ok(approval_error(decision));
+            return Ok(excel_tools::with_status(approval_error(decision)));
         }
         return Ok(match name {
             "docx_write" => office_tools::docx_write(workspace_root, cx.options.profile, raw_args),
@@ -4000,6 +4075,84 @@ mod tests {
             .expect("scanned pdf should return hint");
         assert!(hint.contains("pdf_extract_images"), "{hint}");
         assert!(hint.contains("vision_analyze"), "{hint}");
+
+        let missing = pdf_read_tool(dir.path(), None, &json!({"path": "missing.pdf"}));
+        assert_eq!(missing["status"], json!("error"), "{missing:?}");
+        assert!(missing["error"].as_str().is_some());
+
+        let missing_imgs =
+            pdf_extract_images_tool(dir.path(), None, &json!({"path": "missing.pdf"}));
+        assert_eq!(missing_imgs["status"], json!("error"), "{missing_imgs:?}");
+        assert!(missing_imgs["error"].as_str().is_some());
+
+        let bad_pages = pdf_extract_images_tool(
+            dir.path(),
+            None,
+            &json!({"path": "scan.pdf", "pages": "bad-range"}),
+        );
+        assert_eq!(bad_pages["status"], json!("error"), "{bad_pages:?}");
+        assert!(bad_pages["error"].as_str().is_some());
+    }
+
+    #[test]
+    fn pdf_read_tool_filters_pages_and_reports_page_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let s1 = "BT (Page One Alpha) Tj ET";
+        let s2 = "BT (Page Two Beta) Tj ET";
+        let pdf = format!(
+            "%PDF-1.4\n\
+1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n\
+2 0 obj\n<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>\nendobj\n\
+3 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>\nendobj\n\
+4 0 obj\n<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>\nendobj\n\
+5 0 obj\n<< /Length {} >>\nstream\n{s1}\nendstream\nendobj\n\
+6 0 obj\n<< /Length {} >>\nstream\n{s2}\nendstream\nendobj\n\
+%%EOF\n",
+            s1.len(),
+            s2.len()
+        );
+        std::fs::write(dir.path().join("two_text.pdf"), pdf.as_bytes()).unwrap();
+
+        let p2 = pdf_read_tool(
+            dir.path(),
+            None,
+            &json!({"path": "two_text.pdf", "pages": [2]}),
+        );
+        assert_eq!(p2["status"], json!("ok"), "{p2:?}");
+        assert_eq!(p2["page_count"], json!(2));
+        let text2 = p2["text"].as_str().unwrap_or("");
+        assert!(text2.contains("Page Two Beta"), "{text2}");
+        assert!(!text2.contains("Page One Alpha"), "{text2}");
+
+        let range = pdf_read_tool(
+            dir.path(),
+            None,
+            &json!({"path": "two_text.pdf", "pages": "1-2"}),
+        );
+        assert_eq!(range["status"], json!("ok"), "{range:?}");
+        assert_eq!(range["page_count"], json!(2));
+        let text_all = range["text"].as_str().unwrap_or("");
+        assert!(text_all.contains("Page One Alpha"), "{text_all}");
+        assert!(text_all.contains("Page Two Beta"), "{text_all}");
+
+        let first_last = pdf_read_tool(
+            dir.path(),
+            None,
+            &json!({"path": "two_text.pdf", "first_page": 2, "last_page": 2}),
+        );
+        assert_eq!(first_last["status"], json!("ok"), "{first_last:?}");
+        assert!(first_last["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Page Two Beta"));
+
+        let oor = pdf_read_tool(
+            dir.path(),
+            None,
+            &json!({"path": "two_text.pdf", "pages": [99]}),
+        );
+        assert_eq!(oor["status"], json!("error"), "{oor:?}");
+        assert!(oor["error"].as_str().unwrap_or("").contains("out of range"));
     }
 
     #[test]

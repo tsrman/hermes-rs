@@ -10,7 +10,7 @@
 //!   and `[NEEDS OCR]` recovery hint for image-only PDFs
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -1679,68 +1679,152 @@ fn extract_pdf_pure_rust(data: &[u8]) -> String {
 }
 
 fn extract_pdf(data: &[u8], display_path: &str) -> Result<String, String> {
+    extract_pdf_with_pages(data, display_path, None).map(|(text, _)| text)
+}
+
+/// Extract PDF text optionally filtered to 1-based page numbers, returning `(text, total_pages)`.
+pub(crate) fn extract_pdf_with_pages(
+    data: &[u8],
+    display_path: &str,
+    pages_filter: Option<&[usize]>,
+) -> Result<(String, usize), String> {
     if !data.starts_with(b"%PDF-") {
         return Err("Not a valid PDF document (missing %PDF- header)".to_owned());
     }
+    let mut from_pdftotext = false;
+    let mut all_pages: Option<Vec<String>> = None;
+    let mut raw_pdftotext: Option<String> = None;
+    let mut truncated = false;
+
     if let Ok(mut tmp) = tempfile::Builder::new().suffix(".pdf").tempfile() {
         if tmp.write_all(data).is_ok() && tmp.flush().is_ok() {
             if let Some(raw_text) = run_pdftotext(tmp.path()) {
-                let mut pages: Vec<&str> = raw_text.split('\x0c').collect();
+                let mut pages: Vec<String> = raw_text.split('\x0c').map(str::to_owned).collect();
                 if pages.last().is_some_and(|last| last.trim().is_empty()) {
                     pages.pop();
                 }
-                let trimmed = raw_text.replace('\x0c', "\n").trim_end().to_owned();
-                if !trimmed.trim().is_empty() {
-                    let note = pdf_coverage_note(&pages, display_path);
-                    return Ok(format!("{note}{trimmed}\n"));
-                }
-                if !pages.is_empty() {
-                    let quoted = shell_single_quote(display_path);
-                    return Ok(format!(
-                        "[NEEDS OCR: all {} pages of this PDF are scanned images with no text layer — their content is MISSING below. \
-If the missing pages matter: extract embedded page images in `execute_code` via `from hermes_tools import pdf_extract_images, vision_analyze` \
-(works on all platforms without Poppler), or render with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
-and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n",
-                        pages.len()
-                    ));
-                }
+                from_pdftotext = true;
+                all_pages = Some(pages);
+                raw_pdftotext = Some(raw_text);
             }
         }
     }
 
-    let result = crate::pdf_extract::extract_pdf_pure_rust_full(data);
-    let pages = result.pages;
-    let truncated_note = if result.truncated {
+    let pages = match all_pages {
+        Some(pages) => pages,
+        None => {
+            let result = crate::pdf_extract::extract_pdf_pure_rust_full(data);
+            truncated = result.truncated;
+            result.pages
+        }
+    };
+    let total_pages = pages.len();
+    let truncated_note = if truncated {
         "[Note: PDF text extraction stopped early after reaching resource safety limits; output below is truncated.]\n"
     } else {
         ""
     };
+    let quoted = shell_single_quote(display_path);
+
+    if let Some(requested) = pages_filter {
+        let mut seen = HashSet::new();
+        let mut selected = Vec::new();
+        for &page_num in requested {
+            if page_num >= 1 && page_num <= total_pages && seen.insert(page_num) {
+                selected.push((page_num, pages[page_num - 1].as_str()));
+            }
+        }
+        if total_pages > 0 && selected.is_empty() {
+            return Err(format!(
+                "Requested pages are out of range (PDF has {total_pages} pages)"
+            ));
+        }
+        let non_empty: Vec<&str> = selected
+            .iter()
+            .map(|(_, text)| text.trim_end())
+            .filter(|text| !text.trim().is_empty())
+            .collect();
+        if !non_empty.is_empty() {
+            let combined = non_empty.join("\n\n");
+            return Ok((
+                format!("{truncated_note}{}\n", combined.trim_end()),
+                total_pages,
+            ));
+        }
+        if truncated {
+            return Ok((
+                format!("{truncated_note}[No text extracted before safety limits were reached.]\n"),
+                total_pages,
+            ));
+        }
+        return Ok((
+            format!(
+                "[NEEDS OCR: selected pages of this PDF ({total_pages} pages total) are scanned images with no text layer — their content is MISSING below. \
+If the missing pages matter: extract embedded page images in `execute_code` via `from hermes_tools import pdf_extract_images, vision_analyze` \
+(works on all platforms without Poppler), or render with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
+and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n"
+            ),
+            total_pages,
+        ));
+    }
+
+    if from_pdftotext {
+        let raw_text = raw_pdftotext.unwrap_or_default();
+        let page_refs: Vec<&str> = pages.iter().map(String::as_str).collect();
+        let trimmed = raw_text.replace('\x0c', "\n").trim_end().to_owned();
+        if !trimmed.trim().is_empty() {
+            let note = pdf_coverage_note(&page_refs, display_path);
+            return Ok((format!("{note}{trimmed}\n"), total_pages));
+        }
+        if !pages.is_empty() {
+            return Ok((
+                format!(
+                    "[NEEDS OCR: all {} pages of this PDF are scanned images with no text layer — their content is MISSING below. \
+If the missing pages matter: extract embedded page images in `execute_code` via `from hermes_tools import pdf_extract_images, vision_analyze` \
+(works on all platforms without Poppler), or render with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
+and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n",
+                    pages.len()
+                ),
+                total_pages,
+            ));
+        }
+    }
+
     let page_refs: Vec<&str> = pages.iter().map(String::as_str).collect();
     let combined = pages.join("\n\n");
     if !combined.trim().is_empty() {
         let note = pdf_coverage_note(&page_refs, display_path);
-        return Ok(format!("{truncated_note}{note}{}\n", combined.trim_end()));
-    }
-    if result.truncated {
-        return Ok(format!(
-            "{truncated_note}[No text extracted before safety limits were reached.]\n"
+        return Ok((
+            format!("{truncated_note}{note}{}\n", combined.trim_end()),
+            total_pages,
         ));
     }
-    let quoted = shell_single_quote(display_path);
+    if truncated {
+        return Ok((
+            format!("{truncated_note}[No text extracted before safety limits were reached.]\n"),
+            total_pages,
+        ));
+    }
     if !pages.is_empty() {
-        return Ok(format!(
-            "[NEEDS OCR: all {} pages of this PDF are scanned images with no text layer — their content is MISSING below. \
+        return Ok((
+            format!(
+                "[NEEDS OCR: all {} pages of this PDF are scanned images with no text layer — their content is MISSING below. \
 If the missing pages matter: extract embedded page images in `execute_code` via `from hermes_tools import pdf_extract_images, vision_analyze` \
 (works on all platforms without Poppler), or render with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
 and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n",
-            pages.len()
+                pages.len()
+            ),
+            total_pages,
         ));
     }
-    Ok(format!(
-        "[NEEDS OCR: pages unknown of this PDF are scanned images with no text layer (or `pdftotext` is not installed) — their content is MISSING below. \
+    Ok((
+        format!(
+            "[NEEDS OCR: pages unknown of this PDF are scanned images with no text layer (or `pdftotext` is not installed) — their content is MISSING below. \
 If the missing pages matter: extract embedded page images in `execute_code` via `from hermes_tools import pdf_extract_images, vision_analyze` \
 (works on all platforms without Poppler), or render just those pages with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
 and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n"
+        ),
+        total_pages,
     ))
 }
 
