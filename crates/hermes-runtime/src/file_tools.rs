@@ -1360,7 +1360,8 @@ pub(crate) fn check_protected_workspace_path(
 }
 
 /// Read-path guard for embedded Python (`sandbox_open`, `sqlite_open`): blocks reading active or
-/// sibling Hermes/HSR profile stores (except read-only `<profile>/skills/`), `.env`/credential
+/// sibling Hermes/HSR profile stores (except read-only `<profile>/skills/` and the active profile's
+/// cached documents), `.env`/credential
 /// files, `.ssh`/`.aws` stores, and shell rc files even via symlinks.
 #[cfg_attr(not(any(windows, feature = "embedded-python")), allow(dead_code))]
 pub(crate) fn check_protected_read_path(
@@ -1373,8 +1374,14 @@ pub(crate) fn check_protected_read_path(
     let in_profile_skills = protected_profiles
         .iter()
         .any(|prof| canon.starts_with(prof.join("skills")));
+    // Documents and long tool results the active profile keeps for its own tools (`read_file`).
+    let in_profile_cache = active.as_ref().is_some_and(|prof| {
+        ["documents", "spillover"]
+            .iter()
+            .any(|dir| canon.starts_with(prof.join("cache").join(dir)))
+    });
 
-    if !in_profile_skills {
+    if !in_profile_skills && !in_profile_cache {
         if protected_profiles
             .iter()
             .any(|prof| canon.starts_with(prof))

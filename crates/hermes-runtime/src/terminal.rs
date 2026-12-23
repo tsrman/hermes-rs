@@ -132,7 +132,7 @@ pub struct TerminalSettings {
     #[serde(default)]
     pub python_engine: Option<String>,
     /// `code_execution.read_scope`: what embedded Python may read. `workspace` limits it to the
-    /// workspace, its own temp directory and the profile's skills; `system` allows any file that
+    /// workspace, its own temp directory and the profile's skills and cached documents; `system` allows any file that
     /// is not protected. Unset means `workspace` for the HTTP API and `system` elsewhere.
     #[serde(default)]
     pub code_read_scope: Option<CodeReadScope>,

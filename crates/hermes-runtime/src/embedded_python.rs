@@ -127,7 +127,8 @@ struct BridgeState {
 /// What a sandbox may read and how much memory its worker process may use.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct SandboxLimits {
-    /// Reads stay inside the workspace, the sandbox temp directory and the profile's skills.
+    /// Reads stay inside the workspace, the sandbox temp directory, and the skills and cached
+    /// documents of the profile.
     pub(crate) workspace_reads: bool,
     pub(crate) memory_bytes: Option<u64>,
 }
@@ -871,7 +872,10 @@ fn check_read_scope(canon: &Path, kind: ReadKind) -> Result<(), &'static str> {
         };
         let mut roots = vec![state.workspace_root.clone()];
         roots.extend(state.temp_root.as_ref().map(|dir| dir.path().to_path_buf()));
-        roots.extend(state.profile_dir.as_ref().map(|dir| dir.join("skills")));
+        // The same profile directories that `read_file` opens.
+        for dir in ["skills", "cache/documents", "cache/spillover"] {
+            roots.extend(state.profile_dir.as_ref().map(|profile| profile.join(dir)));
+        }
         (roots, state.limits.workspace_reads)
     });
     let roots: Vec<PathBuf> = roots
@@ -5545,6 +5549,9 @@ print("STDLIB_AND_NTFS_OK")
         std::fs::write(outer.path().join("other.txt"), "other user").unwrap();
         std::fs::write(profile.join("skills").join("demo").join("a.txt"), "skill").unwrap();
         std::fs::write(work.join("mine.txt"), "mine").unwrap();
+        std::fs::create_dir_all(profile.join("cache").join("documents")).unwrap();
+        std::fs::write(profile.join("cache").join("documents").join("d.txt"), "doc").unwrap();
+        std::fs::write(profile.join("cache").join("other.txt"), "cache").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink(outer.path().join("other.txt"), work.join("link")).unwrap();
         let outer_json = serde_json::to_string(&outer.path().to_string_lossy()).unwrap();
@@ -5570,6 +5577,10 @@ def refused(call, *args):
 assert open("mine.txt").read() == "mine"
 assert open(os.path.realpath("mine.txt")).read() == "mine"
 assert open(os.path.join(outer, "profile", "skills", "demo", "a.txt")).read() == "skill"
+cache = os.path.join(outer, "profile", "cache")
+assert open(os.path.join(cache, "documents", "d.txt")).read() == "doc"
+if strict:
+    assert refused(open, os.path.join(cache, "other.txt"))
 with tempfile.TemporaryDirectory() as d:
     with open(os.path.join(d, "t"), "w") as f: f.write("t")
     assert os.listdir(d) == ["t"]

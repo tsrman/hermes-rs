@@ -177,7 +177,7 @@ code_execution:
   max_memory_mb: 2048   # 0 removes the limit
 ```
 
-- `read_scope: workspace` lets the code read only the workspace, its temporary directory and the profile's skills. It is the default for the HTTP API (`platforms.api_server`); elsewhere the default is `system`, which allows every file that is not protected. `/proc`, `/sys`, `/dev` and `/run` are closed in both.
+- `read_scope: workspace` lets the code read only the workspace, its temporary directory, and the profile's `skills/`, `cache/documents/` and `cache/spillover/`. It is the default for the HTTP API (`platforms.api_server`); elsewhere the default is `system`, which allows every file that is not protected. `/proc`, `/sys`, `/dev` and `/run` are closed in both.
 - `max_memory_mb` limits the worker process on Linux and Windows. Code that exceeds it ends its kernel, and the next cell starts a new one. macOS has no such limit.
 
 Neither setting applies to system Python or `terminal`, which can read whatever the `hsr` user can.
