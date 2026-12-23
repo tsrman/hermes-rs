@@ -227,6 +227,7 @@ def checks(project: str, port: int) -> None:
     chat, reply_id = alice.start_chat(json.dumps({"cells": [code]}), [(ticket, "заметка.txt")])
     message = alice.wait_message(chat, reply_id)
     expect("a saved chat gets the answer and the link", "ui.txt](/api/v1/files/" in str(message.get("content")), message)
+    expect("streamed text is shown once", str(message.get("content")).count("Ответ модели") == 1, message)
     expect("the attachment of a saved chat arrives", "from the browser" in last_results(), last_results())
     expect("progress is shown", "execute_code" in str(message.get("statusHistory")), message)
 
@@ -283,7 +284,7 @@ def checks(project: str, port: int) -> None:
             "    for _ in range(40): f.write(bytes(1_000_000))\n"
             "for _ in range(200): time.sleep(0.1)",
         )
-        big.result()
+        expect("a cell without memory does not end the run", "Ответ модели" in big.result(), big.result())
         expect("the quota stops a run", "превысила допустимый размер" in fill.result(), fill.result())
     alice.cells("print('ALIVE', 6 * 7)")
     expect("works after memory exhaustion", "ALIVE 42" in last_results(), last_results())

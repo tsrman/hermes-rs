@@ -472,7 +472,12 @@ class Broker:
         config = {
             "model": model,
             "platform_toolsets": {"api_server": ["file", "code_execution"]},
-            "code_execution": {"python_engine": "embedded"},
+            "code_execution": {
+                "python_engine": "embedded",
+                "read_scope": "workspace",
+                # Less than the container has: a hungry cell ends its kernel, not the sandbox.
+                "max_memory_mb": max(self.settings.memory_mb * 3 // 4, 128),
+            },
             "approvals": {"edits": "off"},
         }
         data = json.dumps(config, indent=2).encode()
@@ -780,6 +785,8 @@ async def stream_run(broker, user, sandbox, turn, before, response) -> None:
                                     if k in event
                                 }
                             )
+                        elif event["event"] == "message.delta":
+                            await send({"event": "message.delta", "delta": event["delta"]})
     except TimeoutError:
         problem = "Превышено время выполнения, запуск остановлен."
     except Refused as refused:
