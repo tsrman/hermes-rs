@@ -28,7 +28,17 @@ concurrency:
 
 jobs:
   build-and-smoke:
-    name: Build and smoke-test Docker image
+    name: Build and smoke-test Docker image (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            features: ''
+            suffix: ''
+          - variant: embedded
+            features: embedded-python
+            suffix: '-embedded'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -44,8 +54,9 @@ jobs:
           context: .
           load: true
           tags: hsr:smoke
-          cache-from: type=gha,scope=linux-amd64
-          cache-to: type=gha,mode=max,scope=linux-amd64
+          build-args: HSR_FEATURES=${{ matrix.features }}
+          cache-from: type=gha,scope=linux-amd64${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=linux-amd64${{ matrix.suffix }}
 
       - name: Smoke-test CLI and gateway container
         run: |
@@ -78,13 +89,43 @@ jobs:
           code=$(docker inspect -f '{{.State.ExitCode}}' "$cid")
           test "$code" = "0"
 
+      - name: Smoke-test embedded RustPython in a hardened container
+        if: matrix.variant == 'embedded'
+        run: |
+          set -euo pipefail
+          python3 compat/model_server.py --port 18080 --scenario embedded_python_smoke \
+            >/tmp/model-server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18080/requests >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+
+          # The image must not carry a system Python that `auto` could pick instead.
+          docker run --rm --entrypoint sh hsr:smoke -c \
+            '! command -v python && ! command -v python3'
+
+          answer=$(docker run --rm --network host \
+            --read-only --tmpfs /tmp:nosuid,nodev,size=128m \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            -e HERMES_API_KEY=fixture -e HERMES_PYTHON_ENGINE=embedded \
+            hsr:smoke chat --oneshot --yolo --model fixture \
+            --base-url http://127.0.0.1:18080/v1 -q 'docker smoke embedded python')
+          echo "$answer"
+          test "$answer" = 'EMBEDDED_PYTHON_OK'
+
   publish-arch:
-    name: Build native ${{ matrix.platform }} image
+    name: Build native ${{ matrix.platform }} image (${{ matrix.variant }})
     needs: [build-and-smoke]
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     strategy:
       fail-fast: false
       matrix:
+        platform: [linux/amd64, linux/arm64]
+        variant: [standard, embedded]
         include:
           - platform: linux/amd64
             arch: amd64
@@ -92,6 +133,12 @@ jobs:
           - platform: linux/arm64
             arch: arm64
             runner: ubuntu-24.04-arm
+          - variant: standard
+            features: ''
+            suffix: ''
+          - variant: embedded
+            features: embedded-python
+            suffix: '-embedded'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -123,9 +170,10 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          build-args: HSR_FEATURES=${{ matrix.features }}
           outputs: type=image,name=${{ steps.meta.outputs.image }},push-by-digest=true,name-canonical=true,push=true
-          cache-from: type=gha,scope=linux-${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=linux-${{ matrix.arch }}
+          cache-from: type=gha,scope=linux-${{ matrix.arch }}${{ matrix.suffix }}
+          cache-to: type=gha,mode=max,scope=linux-${{ matrix.arch }}${{ matrix.suffix }}
 
       - name: Save image digest
         env:
@@ -139,14 +187,22 @@ jobs:
       - name: Upload image digest
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: docker-digest-${{ matrix.arch }}
+          name: docker-digest-${{ matrix.variant }}-${{ matrix.arch }}
           path: /tmp/digests/digest-${{ matrix.arch }}.txt
           retention-days: 1
 
   publish:
-    name: Publish multi-arch manifest to GHCR
+    name: Publish multi-arch manifest to GHCR (${{ matrix.variant }})
     needs: [publish-arch]
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: standard
+            suffix: ''
+          - variant: embedded
+            suffix: '-embedded'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -156,7 +212,7 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           path: /tmp/digests
-          pattern: docker-digest-*
+          pattern: docker-digest-${{ matrix.variant }}-*
           merge-multiple: true
 
       - name: Set up Docker Buildx
@@ -173,6 +229,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           REPO: ${{ github.repository }}
+          SUFFIX: ${{ matrix.suffix }}
         run: |
           set -euo pipefail
           image="ghcr.io/${REPO,,}"
@@ -181,10 +238,10 @@ jobs:
           amd64_digest=$(tr -d '[:space:]' < /tmp/digests/digest-amd64.txt)
           arm64_digest=$(tr -d '[:space:]' < /tmp/digests/digest-arm64.txt)
           docker buildx imagetools create \
-            -t "${image}:${TAG}" \
-            -t "${image}:${ver}" \
-            -t "${image}:${minor}" \
-            -t "${image}:latest" \
+            -t "${image}:${TAG}${SUFFIX}" \
+            -t "${image}:${ver}${SUFFIX}" \
+            -t "${image}:${minor}${SUFFIX}" \
+            -t "${image}:latest${SUFFIX}" \
             "${image}@${amd64_digest}" \
             "${image}@${arm64_digest}"
-          docker buildx imagetools inspect "${image}:${TAG}"
+          docker buildx imagetools inspect "${image}:${TAG}${SUFFIX}"

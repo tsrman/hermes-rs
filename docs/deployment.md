@@ -22,7 +22,18 @@ docker build -t hermes-rs:local .
 docker build --build-arg HSR_FEATURES=embedded-python -t hermes-rs:embedded .
 ```
 
-Начиная с релизов по тегам `v*`, workflow [docker.yml](../.github/workflows/docker.yml) также публикует мультиархитектурные образы (`linux/amd64`, `linux/arm64`) в `ghcr.io/tsrman/hermes-rs`.
+Начиная с релизов по тегам `v*`, workflow [docker.yml](../.github/workflows/docker.yml) также публикует мультиархитектурные образы (`linux/amd64`, `linux/arm64`) в `ghcr.io/tsrman/hermes-rs`:
+
+| Вариант | Теги | Python для `execute_code` |
+|---|---|---|
+| Стандартный | `latest`, `X.Y`, `X.Y.Z`, `vX.Y.Z` | нет (в образе нет системного `python3`) |
+| Со встроенным RustPython (релизы после `v0.7.59`) | `latest-embedded`, `X.Y-embedded`, `X.Y.Z-embedded`, `vX.Y.Z-embedded` | встроенный RustPython |
+
+```bash
+HSR_IMAGE=ghcr.io/tsrman/hermes-rs:latest-embedded docker compose up -d --no-build
+```
+
+RustPython ограничивает запись рабочей папкой, но не изолирует пользователей друг от друга: код может читать другие файлы контейнера и окружение процесса шлюза. Для нескольких пользователей запускайте отдельный контейнер на каждого.
 
 ### Запуск через Docker Compose
 

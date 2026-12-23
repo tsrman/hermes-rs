@@ -97,6 +97,32 @@ class DockerArtifactsTest(unittest.TestCase):
         self.assertIsInstance(parsed, dict)
         self.assertIn("jobs", parsed)
 
+        jobs = parsed["jobs"]
+        expected = {"standard": ("", ""), "embedded": ("embedded-python", "-embedded")}
+        for job in ("build-and-smoke", "publish-arch"):
+            variants = {
+                entry["variant"]: (entry["features"], entry["suffix"])
+                for entry in jobs[job]["strategy"]["matrix"]["include"]
+                if "variant" in entry
+            }
+            self.assertEqual(variants, expected, job)
+            build = next(
+                step for step in jobs[job]["steps"]
+                if step.get("uses", "").startswith("docker/build-push-action@")
+            )
+            self.assertEqual(
+                build["with"]["build-args"], "HSR_FEATURES=${{ matrix.features }}", job
+            )
+        self.assertEqual(
+            {e["variant"]: e["suffix"] for e in jobs["publish"]["strategy"]["matrix"]["include"]},
+            {name: suffix for name, (_, suffix) in expected.items()},
+        )
+        # Every published tag carries the suffix, so the variants never overwrite each other.
+        tags = re.findall(r'-t "\$\{image\}:([^"]+)"', text)
+        self.assertEqual(len(tags), 4)
+        for tag in tags:
+            self.assertTrue(tag.endswith("${SUFFIX}"), tag)
+
 
 class SystemdUnitsTest(unittest.TestCase):
     USER_UNITS = (
