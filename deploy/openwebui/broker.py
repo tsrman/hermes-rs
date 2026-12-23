@@ -28,6 +28,7 @@ import re
 import secrets
 import signal
 import socket
+import ssl
 import tarfile
 import tempfile
 import time
@@ -55,6 +56,27 @@ def env_int(name: str, default: int) -> int:
     return int(os.environ.get(name) or default)
 
 
+def tls_context(ca_path: str) -> ssl.SSLContext | bool:
+    """Trust the CA certificates of a file (PEM or DER) in addition to the public ones."""
+    if not ca_path:
+        return True
+    try:
+        with open(ca_path, "rb") as file:
+            data = file.read()
+        # compose.hsr.yaml mounts /dev/null when no certificate is configured.
+        if not data.strip():
+            return True
+        context = ssl.create_default_context()
+        pem = b"-----BEGIN" in data
+        context.load_verify_locations(cadata=data.decode("ascii", "ignore") if pem else data)
+    except (OSError, ValueError) as error:  # ssl.SSLError is an OSError
+        raise SystemExit(f"cannot use the CA certificate file {ca_path}: {error}") from error
+    # Python 3.13 also rejects CAs without some RFC 5280 extensions, which is common for corporate
+    # ones. The chain, the dates and the host name are still checked.
+    context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+    return context
+
+
 class Settings:
     def __init__(self) -> None:
         self.secret = os.environ.get("HSR_BROKER_SECRET", "")
@@ -65,6 +87,7 @@ class Settings:
         self.upstream_model = os.environ.get("UPSTREAM_MODEL", "")
         if not self.upstream_url or not self.upstream_model:
             raise SystemExit("UPSTREAM_BASE_URL and UPSTREAM_MODEL are required")
+        self.upstream_tls = tls_context(os.environ.get("UPSTREAM_CA_FILE", ""))
         self.context_length = env_int("UPSTREAM_CONTEXT_LENGTH", 0)
         self.image = os.environ.get("HSR_IMAGE") or "ghcr.io/tsrman/hermes-rs:latest-embedded"
         self.runtime = os.environ.get("HSR_RUNTIME", "")
@@ -887,7 +910,7 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
     if s.upstream_key:
         headers["Authorization"] = f"Bearer {s.upstream_key}"
     async with broker.http.post(
-        f"{s.upstream_url}/chat/completions", json=body, headers=headers
+        f"{s.upstream_url}/chat/completions", json=body, headers=headers, ssl=s.upstream_tls
     ) as upstream:
         kept = {
             k: upstream.headers[k]
