@@ -140,7 +140,7 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
             ));
         } else if cfg!(windows) {
             text.push_str(
-                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images`. `xlsx_write(path, sheets={'Sheet1': [[...]]})` also accepts `rows=[[...]], sheet_name='...'`. `pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None)` returns `{'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
+                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images`. `xlsx_write(path, sheets={'Sheet1': [[...]]})` also accepts `rows=[[...]], sheet_name='...'`. `docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None)` accepts Markdown `content` or structured `blocks` (heading, paragraph, bullets, numbered, table, quote, code, rule, page_break). `pptx_write(path, slides, title=None, author=None, theme='corporate')` takes `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, paragraphs, table, left/right, notes; themes: 'corporate', 'dark', 'minimal'). `pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None)` returns `{'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}`. Every helper exposes `__doc__` and works with `inspect.getdoc`/`inspect.getsource`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
             );
         }
         function["description"] = Value::String(text);
@@ -148,27 +148,276 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
     json!({"type": "function", "function": function})
 }
 
-/// The Python the subprocess kernel runs: the cell loop, and the `hermes_tools` module with
-/// helpers and one function per tool the script may call.
-fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
+/// Virtual source filename registered in `linecache` for `hermes_tools` helpers so
+/// `inspect.getsource(...)` and `help(...)` work identically in CPython and RustPython.
+pub(crate) const HERMES_TOOLS_FILE: &str = "<hermes_tools>";
+
+/// Shared Python source for `hermes_tools` utilities and tool wrapper stubs (with docstrings).
+pub(crate) fn hermes_tools_source(tools: &[&str]) -> String {
+    const UTILS: &str = r#"def json_parse(text):
+    """Parse JSON tolerant of control characters and a UTF-8 BOM (strict=False)."""
+    if isinstance(text, str) and text.startswith("\ufeff"):
+        text = text[1:]
+    return json.loads(text, strict=False)
+
+
+def shell_quote(s):
+    """Shell-escape a string for safe interpolation into shell commands."""
+    return shlex.quote(s)
+
+
+def retry(fn, max_attempts=3, delay=2):
+    """Retry a zero-arg callable up to max_attempts times with exponential backoff."""
+    last_err = None
+    for attempt in range(max_attempts):
+        try:
+            return fn()
+        except Exception as e:
+            last_err = e
+            if attempt < max_attempts - 1:
+                time.sleep(delay * (2 ** attempt))
+    raise last_err
+
+
+"#;
+
     const STUBS: [(&str, &str); 17] = [
-        ("web_search", "def web_search(query, limit=5):\n    return _call('web_search', {'query': query, 'limit': limit})\n"),
-        ("web_extract", "def web_extract(urls, char_limit=None):\n    return _call('web_extract', {'urls': urls, 'char_limit': char_limit})\n"),
-        ("read_file", "def read_file(path, offset=1, limit=2000):\n    return _call('read_file', {'path': path, 'offset': offset, 'limit': limit})\n"),
-        ("write_file", "def write_file(path, content):\n    return _call('write_file', {'path': path, 'content': content})\n"),
-        ("search_files", "def search_files(pattern, target='content', path='.', file_glob=None, limit=50, offset=0, output_mode='content', context=0, order='discovery'):\n    return _call('search_files', {'pattern': pattern, 'target': target, 'path': path, 'file_glob': file_glob, 'limit': limit, 'offset': offset, 'output_mode': output_mode, 'context': context, 'order': order})\n"),
-        ("patch", "def patch(path=None, old_string=None, new_string=None, replace_all=False, mode='replace'):\n    return _call('patch', {'path': path, 'old_string': old_string, 'new_string': new_string, 'replace_all': replace_all, 'mode': mode})\n"),
-        ("terminal", "def terminal(command, timeout=None, workdir=None):\n    return _call('terminal', {'command': command, 'timeout': timeout, 'workdir': workdir})\n"),
-        ("vision_analyze", "def vision_analyze(image_url, question='Describe this image in detail.', region=None):\n    return _call('vision_analyze', {'image_url': image_url, 'question': question, 'region': region})\n"),
-        ("xlsx_read", "def xlsx_read(path, sheet=None, max_rows=5000):\n    return _call('xlsx_read', {'path': path, 'sheet': sheet, 'max_rows': max_rows})\n"),
-        ("xlsx_write", "def xlsx_write(path, sheets=None, rows=None, data=None, sheet_name=None, headers=None, autofit=True, freeze_header=True):\n    if sheets is None:\n        sheet_rows = rows if rows is not None else data\n        if sheet_rows is not None:\n            spec = {'name': sheet_name or 'Sheet1', 'rows': sheet_rows, 'autofit': autofit, 'freeze_header': freeze_header}\n            if headers is not None:\n                spec['headers'] = headers\n            sheets = [spec]\n    elif isinstance(sheets, list) and sheets and isinstance(sheets[0], list):\n        spec = {'name': sheet_name or 'Sheet1', 'rows': sheets, 'autofit': autofit, 'freeze_header': freeze_header}\n        if headers is not None:\n            spec['headers'] = headers\n        sheets = [spec]\n    return _call('xlsx_write', {'path': path, 'sheets': sheets, 'rows': rows, 'data': data, 'sheet_name': sheet_name, 'headers': headers})\n"),
-        ("docx_read", "def docx_read(path, max_paragraphs=5000):\n    return _call('docx_read', {'path': path, 'max_paragraphs': max_paragraphs})\n"),
-        ("docx_write", "def docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None):\n    return _call('docx_write', {'path': path, 'content': content, 'title': title, 'subtitle': subtitle, 'blocks': blocks, 'author': author})\n"),
-        ("pptx_read", "def pptx_read(path, max_slides=200):\n    return _call('pptx_read', {'path': path, 'max_slides': max_slides})\n"),
-        ("pptx_write", "def pptx_write(path, slides, title=None, author=None, theme=None):\n    return _call('pptx_write', {'path': path, 'slides': slides, 'title': title, 'author': author, 'theme': theme})\n"),
-        ("pdf_read", "def pdf_read(path, max_chars=100000):\n    return _call('pdf_read', {'path': path, 'max_chars': max_chars})\n"),
-        ("pdf_extract_images", "def pdf_extract_images(path, pages=None, max_images=30, out_dir=None, output_dir=None, first_page=None, last_page=None, start_page=None, end_page=None):\n    if pages is None:\n        lo = first_page if first_page is not None else start_page\n        hi = last_page if last_page is not None else end_page\n        if lo is not None or hi is not None:\n            lo = int(lo) if lo is not None else 1\n            hi = int(hi) if hi is not None else lo + int(max_images) - 1\n            pages = list(range(lo, hi + 1))\n    elif isinstance(pages, range):\n        pages = list(pages)\n    return _call('pdf_extract_images', {'path': path, 'pages': pages, 'max_images': max_images, 'out_dir': out_dir or output_dir})\n"),
-        ("http_request", "def http_request(url, method='GET', headers=None, body=None, body_b64=None, timeout=30):\n    return _call('http_request', {'url': url, 'method': method, 'headers': headers, 'body': body, 'body_b64': body_b64, 'timeout': timeout})\n"),
+        (
+            "web_search",
+            r#"def web_search(query, limit=5):
+    """Search the web and return matching results for query (up to limit items)."""
+    return _call('web_search', {'query': query, 'limit': limit})
+
+
+"#,
+        ),
+        (
+            "web_extract",
+            r#"def web_extract(urls, char_limit=None):
+    """Fetch and extract readable text content from one or more URLs."""
+    return _call('web_extract', {'urls': urls, 'char_limit': char_limit})
+
+
+"#,
+        ),
+        (
+            "read_file",
+            r#"def read_file(path, offset=1, limit=2000):
+    """Read a workspace file with 1-based line offset and line limit."""
+    return _call('read_file', {'path': path, 'offset': offset, 'limit': limit})
+
+
+"#,
+        ),
+        (
+            "write_file",
+            r#"def write_file(path, content):
+    """Atomically write UTF-8 text content to a file inside the workspace."""
+    return _call('write_file', {'path': path, 'content': content})
+
+
+"#,
+        ),
+        (
+            "search_files",
+            r#"def search_files(pattern, target='content', path='.', file_glob=None, limit=50, offset=0, output_mode='content', context=0, order='discovery'):
+    """Search file contents (target='content') or filenames (target='files') in the workspace."""
+    return _call('search_files', {'pattern': pattern, 'target': target, 'path': path, 'file_glob': file_glob, 'limit': limit, 'offset': offset, 'output_mode': output_mode, 'context': context, 'order': order})
+
+
+"#,
+        ),
+        (
+            "patch",
+            r#"def patch(path=None, old_string=None, new_string=None, replace_all=False, mode='replace'):
+    """Replace exact text inside a workspace file (set replace_all=True to replace all matches)."""
+    return _call('patch', {'path': path, 'old_string': old_string, 'new_string': new_string, 'replace_all': replace_all, 'mode': mode})
+
+
+"#,
+        ),
+        (
+            "terminal",
+            r#"def terminal(command, timeout=None, workdir=None):
+    """Run a shell command through the approval-gated terminal tool."""
+    return _call('terminal', {'command': command, 'timeout': timeout, 'workdir': workdir})
+
+
+"#,
+        ),
+        (
+            "vision_analyze",
+            r#"def vision_analyze(image_url, question='Describe this image in detail.', region=None):
+    """Analyze a local image path, data URL, or http(s) URL with the configured vision LLM.
+
+    Returns {'success': True, 'analysis': str} (or an error dict on failure).
+    Use region=[x1, y1, x2, y2] to crop before OCR.
+    """
+    return _call('vision_analyze', {'image_url': image_url, 'question': question, 'region': region})
+
+
+"#,
+        ),
+        (
+            "xlsx_read",
+            r#"def xlsx_read(path, sheet=None, max_rows=5000):
+    """Read sheets from an .xlsx/.xls/.xlsb/.ods workbook inside the workspace.
+
+    Returns {'sheet_names': [str], 'sheets': {name: [[cell, ...], ...]}, ...}.
+    """
+    return _call('xlsx_read', {'path': path, 'sheet': sheet, 'max_rows': max_rows})
+
+
+"#,
+        ),
+        (
+            "xlsx_write",
+            r#"def xlsx_write(path, sheets=None, rows=None, data=None, sheet_name=None, headers=None, autofit=True, freeze_header=True):
+    """Write a formatted .xlsx workbook inside the workspace.
+
+    Args:
+        path: Output .xlsx path inside the workspace.
+        sheets: Dict {'Sheet1': [[...]]}, list of {'name', 'headers', 'rows', 'autofit', 'freeze_header'},
+            or a 2D list of rows (uses sheet_name or 'Sheet1').
+        rows / data: Shorthand 2D list of rows when sheets is omitted.
+        sheet_name: Sheet name for shorthand or 2D-list mode (default 'Sheet1').
+        headers: Optional header row list for shorthand or 2D-list mode.
+        autofit: Auto-size columns (default True).
+        freeze_header: Freeze the top row (default True).
+
+    Strings starting with '=' are written as Excel formulas.
+    Returns {'status': 'ok', 'path': str, 'sheets_written': int, 'rows_written': int}.
+    """
+    if sheets is None:
+        sheet_rows = rows if rows is not None else data
+        if sheet_rows is not None:
+            spec = {'name': sheet_name or 'Sheet1', 'rows': sheet_rows, 'autofit': autofit, 'freeze_header': freeze_header}
+            if headers is not None:
+                spec['headers'] = headers
+            sheets = [spec]
+    elif isinstance(sheets, list) and sheets and isinstance(sheets[0], list):
+        spec = {'name': sheet_name or 'Sheet1', 'rows': sheets, 'autofit': autofit, 'freeze_header': freeze_header}
+        if headers is not None:
+            spec['headers'] = headers
+        sheets = [spec]
+    return _call('xlsx_write', {'path': path, 'sheets': sheets, 'rows': rows, 'data': data, 'sheet_name': sheet_name, 'headers': headers})
+
+
+"#,
+        ),
+        (
+            "docx_read",
+            r#"def docx_read(path, max_paragraphs=5000):
+    """Read paragraphs and tables from a .docx Word document inside the workspace.
+
+    Returns {'path': str, 'paragraphs': [str], ...}.
+    """
+    return _call('docx_read', {'path': path, 'max_paragraphs': max_paragraphs})
+
+
+"#,
+        ),
+        (
+            "docx_write",
+            r#"def docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None):
+    """Create a formatted .docx Word document inside the workspace.
+
+    Args:
+        path: Output .docx path inside the workspace.
+        content: Optional Markdown string or list of structured block dicts.
+        title: Optional document title heading.
+        subtitle: Optional document subtitle.
+        blocks: Optional list of block dicts: heading, paragraph, bullets, numbered,
+            table, quote, code, rule, page_break.
+        author: Optional author metadata (default 'Hermes').
+
+    Returns {'status': 'ok', 'path': str, 'blocks_written': int}.
+    """
+    return _call('docx_write', {'path': path, 'content': content, 'title': title, 'subtitle': subtitle, 'blocks': blocks, 'author': author})
+
+
+"#,
+        ),
+        (
+            "pptx_read",
+            r#"def pptx_read(path, max_slides=200):
+    """Read slide text, tables, and speaker notes from a .pptx file inside the workspace.
+
+    Returns {'path': str, 'slide_count': int, 'slides': [...]}.
+    """
+    return _call('pptx_read', {'path': path, 'max_slides': max_slides})
+
+
+"#,
+        ),
+        (
+            "pptx_write",
+            r#"def pptx_write(path, slides, title=None, author=None, theme=None):
+    """Create a formatted 16:9 .pptx PowerPoint presentation inside the workspace.
+
+    Args:
+        path: Output .pptx path inside the workspace.
+        slides: Non-empty list of slide dicts or Markdown strings. Slide dict keys:
+            title (str), subtitle (str), layout ('title'|'content'|'section'),
+            bullets ([str]), body (str, split on blank lines), paragraphs ([str]),
+            table ({'headers': [...], 'rows': [[...]]} or [[...]]),
+            left / right (column spec: dict with title/bullets/body/paragraphs, list, or str),
+            notes (speaker notes str).
+        title: Optional presentation metadata title (defaults to first slide title).
+        author: Optional author metadata (default 'Hermes').
+        theme: Optional color theme: 'corporate' (default), 'dark', or 'minimal'.
+
+    Returns {'status': 'ok', 'path': str, 'slides_written': int}.
+    """
+    return _call('pptx_write', {'path': path, 'slides': slides, 'title': title, 'author': author, 'theme': theme})
+
+
+"#,
+        ),
+        (
+            "pdf_read",
+            r#"def pdf_read(path, max_chars=100000):
+    """Extract text from a .pdf file inside the workspace.
+
+    Returns a dict with extracted text; scanned PDFs include needs_ocr=True and hint.
+    """
+    return _call('pdf_read', {'path': path, 'max_chars': max_chars})
+
+
+"#,
+        ),
+        (
+            "pdf_extract_images",
+            r#"def pdf_extract_images(path, pages=None, max_images=30, out_dir=None, output_dir=None, first_page=None, last_page=None, start_page=None, end_page=None):
+    """Extract embedded page images (JPEG/PNG) from a PDF for OCR via vision_analyze.
+
+    Supports pages as a list of 1-based page numbers, range(...), or string range like '1-5',
+    or alias kwargs first_page/last_page and start_page/end_page.
+    Returns {'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, 'width': int, 'height': int, ...}]}.
+    """
+    if pages is None:
+        lo = first_page if first_page is not None else start_page
+        hi = last_page if last_page is not None else end_page
+        if lo is not None or hi is not None:
+            lo = int(lo) if lo is not None else 1
+            hi = int(hi) if hi is not None else lo + int(max_images) - 1
+            pages = list(range(lo, hi + 1))
+    elif isinstance(pages, range):
+        pages = list(pages)
+    return _call('pdf_extract_images', {'path': path, 'pages': pages, 'max_images': max_images, 'out_dir': out_dir or output_dir})
+
+
+"#,
+        ),
+        (
+            "http_request",
+            r#"def http_request(url, method='GET', headers=None, body=None, body_b64=None, timeout=30):
+    """Perform a policy-gated HTTP(S) request (SSRF/DNS-pin and blocklist enforced)."""
+    return _call('http_request', {'url': url, 'method': method, 'headers': headers, 'body': body, 'body_b64': body_b64, 'timeout': timeout})
+
+
+"#,
+        ),
     ];
     let stubs: String = STUBS
         .iter()
@@ -188,6 +437,17 @@ fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
         })
         .map(|(_, source)| *source)
         .collect();
+    format!("{UTILS}{stubs}")
+}
+
+/// The Python the subprocess kernel runs: the cell loop, and the `hermes_tools` module with
+/// helpers and one function per tool the script may call.
+fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
+    let tools_src = hermes_tools_source(tools);
+    let tools_src_json =
+        serde_json::to_string(&tools_src).expect("serialize hermes_tools Python source");
+    let tools_file_json =
+        serde_json::to_string(HERMES_TOOLS_FILE).expect("serialize hermes_tools filename");
     let exports = [
         "json_parse",
         "shell_quote",
@@ -207,7 +467,9 @@ fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
     .map(|name| format!("{name:?}"))
     .collect::<Vec<_>>()
     .join(", ");
-    format!("{connect_head}\n{KERNEL_BODY}\n{stubs}\n_EXPORTS = [{exports}]\n{KERNEL_TAIL}")
+    format!(
+        "{connect_head}\n{KERNEL_BODY}\n_HERMES_TOOLS_FILE = {tools_file_json}\n_HERMES_TOOLS_SRC = {tools_src_json}\ntry:\n    import linecache as _linecache\n    _linecache.cache[_HERMES_TOOLS_FILE] = (len(_HERMES_TOOLS_SRC), None, _HERMES_TOOLS_SRC.splitlines(True), _HERMES_TOOLS_FILE)\nexcept Exception:\n    pass\nexec(compile(_HERMES_TOOLS_SRC, _HERMES_TOOLS_FILE, \"exec\"), globals())\n_EXPORTS = [{exports}]\n{KERNEL_TAIL}"
+    )
 }
 
 #[cfg(unix)]
@@ -305,37 +567,19 @@ def _call(tool, args):
             raise RuntimeError(f"invalid tool bridge reply for {tool}: {err} ({preview!r})")
         return parsed["value"]
 
-
-def json_parse(text):
-    """Parse JSON tolerant of control characters and a UTF-8 BOM (strict=False)."""
-    if isinstance(text, str) and text.startswith("﻿"):
-        text = text[1:]
-    return json.loads(text, strict=False)
-
-
-def shell_quote(s):
-    """Shell-escape a string for safe interpolation into commands."""
-    return shlex.quote(s)
-
-
-def retry(fn, max_attempts=3, delay=2):
-    """Retry a function up to max_attempts times with exponential backoff."""
-    last_err = None
-    for attempt in range(max_attempts):
-        try:
-            return fn()
-        except Exception as e:
-            last_err = e
-            if attempt < max_attempts - 1:
-                time.sleep(delay * (2 ** attempt))
-    raise last_err
-
 "#;
 
 const KERNEL_TAIL: &str = r#"
-_module = types.ModuleType("hermes_tools")
+_module = types.ModuleType("hermes_tools", "Built-in Hermes tools and Office/PDF/HTTP helpers for execute_code.")
+_module.__file__ = _HERMES_TOOLS_FILE
 for _name in _EXPORTS:
-    setattr(_module, _name, globals()[_name])
+    _obj = globals()[_name]
+    if hasattr(_obj, "__module__"):
+        try:
+            _obj.__module__ = "hermes_tools"
+        except Exception:
+            pass
+    setattr(_module, _name, _obj)
 sys.modules["hermes_tools"] = _module
 
 GLOBALS = {"__name__": "__main__", "__builtins__": __builtins__}
@@ -3920,6 +4164,113 @@ print("|".join(results))
         assert!(
             err.contains("No code provided"),
             "timeout/extra fields should deserialize cleanly, got: {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hermes_tools_expose_docstrings_and_inspect_source_in_cpython() {
+        let current_env: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("HERMES_PYTHON_ENGINE"))
+            .collect();
+        let Some(python) = find_system_python(&current_env) else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().canonical().unwrap();
+        let mut kernel = spawn_tcp_python(&python, &["read_file"], &ws, current_env)
+            .await
+            .expect("spawn TCP Python kernel");
+
+        let skills = SkillCatalog::default();
+        let policy = ToolPolicy::default();
+        let intent_ack = IntentAckContinuation::default();
+        let route = ModelRoute {
+            provider: Provider::OpenAi(
+                OpenAiProvider::new("http://127.0.0.1:1/v1", "test-key", Duration::from_secs(5))
+                    .unwrap(),
+            ),
+            provider_name: "openai",
+            model: "test-model".into(),
+        };
+        let options = test_turn_options(&ws, &policy, &intent_ack, Some(5));
+        let mut files = FileWorkspace::new(&ws, None);
+        let mut memory_turn = MemoryTurn::default();
+        let mut todo = TodoStore::default();
+        let mut approve = |_: ApprovalRequest| -> BoxFuture<'_, ApprovalDecision> {
+            Box::pin(async { ApprovalDecision::Approved })
+        };
+        let mut cx = ToolContext {
+            options: &options,
+            skills: &skills,
+            files: &mut files,
+            memory_turn: &mut memory_turn,
+            todo: &mut todo,
+            approve: &mut approve,
+            route: &route,
+            fallbacks: &[],
+            tool_output: None,
+        };
+        let cell = r#"
+import inspect
+import hermes_tools
+
+assert isinstance(hermes_tools.__doc__, str) and len(hermes_tools.__doc__) > 0
+for name in [
+    "pptx_write",
+    "pptx_read",
+    "docx_write",
+    "docx_read",
+    "xlsx_write",
+    "xlsx_read",
+    "pdf_read",
+    "pdf_extract_images",
+    "http_request",
+    "read_file",
+    "json_parse",
+    "shell_quote",
+    "retry",
+]:
+    fn = getattr(hermes_tools, name)
+    assert isinstance(fn.__doc__, str) and len(fn.__doc__) > 0, name
+    assert len(fn.__doc__[:20]) > 0, name
+    doc = inspect.getdoc(fn)
+    assert isinstance(doc, str) and len(doc) > 0, name
+    sig = str(inspect.signature(fn))
+    assert sig.startswith("(") and sig.endswith(")"), (name, sig)
+    src = inspect.getsource(fn)
+    assert src.startswith(f"def {name}("), (name, src[:60])
+
+pptx_doc = hermes_tools.pptx_write.__doc__
+for kw in ("slides", "bullets", "table", "theme"):
+    assert kw in pptx_doc, (kw, pptx_doc)
+print("CPYTHON_INSPECT_OK")
+"#;
+        let mut calls = 0usize;
+        let out = run_rpc_cell(
+            &mut kernel.reader,
+            &mut kernel.writer,
+            &kernel.tools,
+            cell,
+            &ws,
+            &mut cx,
+            Instant::now() + Duration::from_secs(15),
+            4,
+            &mut calls,
+        )
+        .await;
+        let _ = kernel.child.kill().await;
+        let payload = match out {
+            Cell::Done(payload) => payload,
+            _ => panic!("expected Cell::Done for inspect cell"),
+        };
+        assert_eq!(payload["status"], json!("ok"), "{payload:?}");
+        assert!(
+            payload["stdout"]
+                .as_str()
+                .unwrap_or("")
+                .contains("CPYTHON_INSPECT_OK"),
+            "{payload:?}"
         );
     }
 }
