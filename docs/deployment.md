@@ -28,6 +28,7 @@ docker build --build-arg HSR_FEATURES=embedded-python -t hermes-rs:embedded .
 |---|---|---|
 | Стандартный | `latest`, `X.Y`, `X.Y.Z`, `vX.Y.Z` | нет (в образе нет системного `python3`) |
 | Со встроенным RustPython (релизы после `v0.7.59`) | `latest-embedded`, `X.Y-embedded`, `X.Y.Z-embedded`, `vX.Y.Z-embedded` | встроенный RustPython |
+| Брокер для [Open WebUI](../deploy/openwebui/README.md) (релизы после `v0.7.61`) | `latest-broker`, `X.Y-broker`, `X.Y.Z-broker`, `vX.Y.Z-broker` | — |
 
 ```bash
 HSR_IMAGE=ghcr.io/tsrman/hermes-rs:latest-embedded docker compose up -d --no-build

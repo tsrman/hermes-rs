@@ -2,6 +2,7 @@
 """Loopback-only OpenAI-compatible server for deterministic parity tests."""
 
 import argparse
+import gzip
 import json
 import ssl
 import threading
@@ -405,6 +406,10 @@ class Handler(BaseHTTPRequestHandler):
         data = data.encode()
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        # Like real gateways: a client that accepts gzip gets it.
+        if "gzip" in self.headers.get("Accept-Encoding", ""):
+            data = gzip.compress(data)
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
         self.wfile.write(data)

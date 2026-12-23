@@ -28,7 +28,13 @@ UPSTREAM_KEY = "UPSTREAM-CANARY-KEY"
 MODEL_SERVER = (
     "import sys; sys.path.insert(0, '/compat'); import model_server as m; "
     "s = m.ThreadingHTTPServer(('0.0.0.0', 9000), m.Handler); "
-    "s.scenario = 'code'; s.requests = []; s.serve_forever()"
+    "s.scenario = 'code'; s.requests = []; s.authorizations = []; "
+    # HTTPS for the broker, plain HTTP for the checks below.
+    "import ssl, threading; t = m.ThreadingHTTPServer(('0.0.0.0', 9443), m.Handler); "
+    "t.scenario, t.requests, t.authorizations = s.scenario, s.requests, s.authorizations; "
+    "c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain('/tls/server.pem', '/tls/server.key'); "
+    "t.socket = c.wrap_socket(t.socket, server_side=True); "
+    "threading.Thread(target=t.serve_forever, daemon=True).start(); s.serve_forever()"
 )
 
 
@@ -37,6 +43,23 @@ def run(*argv: str, check: bool = True, timeout: int = 120) -> str:
     if check and done.returncode:
         raise RuntimeError(f"{argv[:4]}: {done.stderr[-2000:]}")
     return done.stdout
+
+
+def make_certificates(directory: pathlib.Path) -> None:
+    """A private CA and a certificate of the host `fake` signed by it."""
+    directory.mkdir()
+
+    def openssl(*argv: str) -> None:
+        subprocess.run(["openssl", *argv], cwd=directory, check=True, capture_output=True)
+
+    key = ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes"]
+    # Not marked critical, as in many corporate CAs: strict checks of Python 3.13 refuse it.
+    openssl("req", "-x509", *key, "-subj", "/CN=Test corporate CA", "-days", "2",
+            "-keyout", "ca.key", "-out", "ca.pem", "-addext", "basicConstraints=CA:TRUE")
+    openssl("req", "-new", *key, "-subj", "/CN=fake", "-keyout", "server.key", "-out", "server.csr")
+    (directory / "server.ext").write_text("subjectAltName=DNS:fake\n")
+    openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "2",
+            "-CAcreateserial", "-extfile", "server.ext", "-out", "server.pem")
 
 
 def expect(name: str, condition: bool, detail: object = "") -> None:
@@ -147,10 +170,12 @@ def checks(project: str, port: int) -> None:
     for person in (admin, alice, bob):
         person.json("GET", "/api/models")
 
-    def last_results() -> str:
+    def last_request() -> dict:
         script = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9000/requests').read().decode())"
-        requests = json.loads(run("docker", "exec", f"{project}-fake-1", "python", "-c", script))
-        messages = requests[-1]["messages"]
+        return json.loads(run("docker", "exec", f"{project}-fake-1", "python", "-c", script))[-1]
+
+    def last_results() -> str:
+        messages = last_request()["messages"]
         return "\n".join(str(m["content"]) for m in messages if m["role"] == "tool")
 
     # An attachment goes in, results come out with links only the owner can open.
@@ -187,6 +212,8 @@ def checks(project: str, port: int) -> None:
     expect("provider key is not readable", "KEY_SEEN= False" in results, results)
     alice.cells(probe)
     expect("alice's files persist", "result.xlsx" in last_results(), last_results())
+    asked = [m for m in last_request()["messages"] if m["role"] == "user"]
+    expect("a new conversation starts without the previous one", len(asked) == 1, asked)
 
     script = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9000/authorizations').read().decode())"
     seen = json.loads(run("docker", "exec", f"{project}-fake-1", "python", "-c", script))
@@ -313,6 +340,7 @@ def main() -> None:
     with tempfile.TemporaryDirectory(prefix="hsr-owui-") as directory:
         work = pathlib.Path(directory)
         shutil.copytree(ROOT / "deploy/openwebui", work / "hsr")
+        make_certificates(work / "tls")
         (work / "docker-compose.yml").write_text(json.dumps({"services": {
             "open-webui": {
                 "image": args.webui_image,
@@ -325,16 +353,18 @@ def main() -> None:
             },
             "fake": {
                 "image": "python:3.13-slim", "command": ["python", "-c", MODEL_SERVER],
-                "volumes": [f"{ROOT / 'compat'}:/compat:ro"],
+                "volumes": [f"{ROOT / 'compat'}:/compat:ro", f"{work / 'tls'}:/tls:ro"],
                 "environment": {"PYTHONDONTWRITEBYTECODE": "1"},
             },
         }}))
         (work / ".env").write_text("\n".join([
             f"HSR_BROKER_SECRET={secrets.token_hex(32)}",
-            "HSR_UPSTREAM_BASE_URL=http://fake:9000/v1",
+            "HSR_UPSTREAM_BASE_URL=https://fake:9443/v1",
+            "HSR_UPSTREAM_CA_FILE=./tls/ca.pem",
             f"HSR_UPSTREAM_API_KEY={UPSTREAM_KEY}",
             "HSR_UPSTREAM_MODEL=fixture",
             f"HSR_IMAGE={args.hsr_image}",
+            f"HSR_BROKER_IMAGE={project}-broker",
             f"HSR_INSTANCE={project}",
             "HSR_SUBNET_POOL=10.214.77.0/24",
             "HSR_IDLE_SECONDS=20",
@@ -354,6 +384,7 @@ def main() -> None:
             if expect.failed:
                 print(run(*compose, "logs", "--tail", "80", "hsr-broker", check=False))
             run(*compose, "down", "-v", "--rmi", "local", check=False)
+            run("docker", "image", "rm", f"{project}-broker", check=False)
             label = f"label=hsr-broker.workspace={project}"
             volumes = run("docker", "volume", "ls", "-q", "--filter", label).split()
             if volumes:

@@ -8,6 +8,8 @@ services:
       HSR_BROKER_SECRET: ${HSR_BROKER_SECRET:?set HSR_BROKER_SECRET in .env}
 
   hsr-broker:
+    # Published with every release. `up --build` builds it from this directory instead.
+    image: ${HSR_BROKER_IMAGE:-ghcr.io/tsrman/hermes-rs:latest-broker}
     build: ./hsr
     restart: unless-stopped
     read_only: true
@@ -22,6 +24,7 @@ services:
       UPSTREAM_BASE_URL: ${HSR_UPSTREAM_BASE_URL:?OpenAI-compatible address ending in /v1}
       UPSTREAM_API_KEY: ${HSR_UPSTREAM_API_KEY:-}
       UPSTREAM_MODEL: ${HSR_UPSTREAM_MODEL:?model name at the provider}
+      UPSTREAM_CA_FILE: /etc/hsr-broker/upstream-ca
       UPSTREAM_CONTEXT_LENGTH: ${HSR_UPSTREAM_CONTEXT_LENGTH:-}
       HSR_IMAGE: ${HSR_IMAGE:-ghcr.io/tsrman/hermes-rs:latest-embedded}
       HSR_INSTANCE: ${HSR_INSTANCE:-hsr}
@@ -39,3 +42,10 @@ services:
     volumes:
       # This is root access to the host: keep the broker unreachable from outside.
       - /var/run/docker.sock:/var/run/docker.sock
+      # A private CA of the model provider; an empty file means public CAs only.
+      - type: bind
+        source: ${HSR_UPSTREAM_CA_FILE:-/dev/null}
+        target: /etc/hsr-broker/upstream-ca
+        read_only: true
+        bind:
+          create_host_path: false

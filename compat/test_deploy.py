@@ -122,6 +122,10 @@ class DockerArtifactsTest(unittest.TestCase):
         self.assertEqual(len(tags), 4)
         for tag in tags:
             self.assertTrue(tag.endswith("${SUFFIX}"), tag)
+        # The broker shares the repository, so its tags need a suffix of their own.
+        self.assertIn('echo "${image}:${tag}-broker"', text)
+        self.assertEqual(jobs["publish-broker"]["needs"], ["broker-smoke", "publish"])
+        self.assertEqual(jobs["publish-broker"]["if"], jobs["publish"]["if"])
 
 
 class SystemdUnitsTest(unittest.TestCase):
