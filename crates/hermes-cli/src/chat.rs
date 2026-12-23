@@ -275,6 +275,9 @@ pub fn write_stdout_line(line: &str) {
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct ChatRequest {
+    /// Images of the question, as canonical `image_url` parts (HTTP API).
+    #[serde(default)]
+    pub(crate) user_images: Vec<serde_json::Value>,
     #[serde(default)]
     events_json: bool,
     #[serde(default)]
@@ -639,6 +642,13 @@ pub(crate) fn prepare_platform_request_with_yolo(
     request.approval_timeout_secs = Some(request.approval_timeout_secs.unwrap_or(300));
     request.tools = hermes_runtime::config::load_tool_policy(home, platform)?;
     request.prompt.memory_tool = request.tools.allows("memory");
+    // Requests of the HTTP API may come from people who do not own this computer.
+    if platform == "api_server" {
+        request
+            .terminal_env
+            .code_read_scope
+            .get_or_insert(hermes_runtime::terminal::CodeReadScope::Workspace);
+    }
     if let Some(extra) = instructions
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
@@ -701,6 +711,15 @@ where
     let root = Path::new(&request.root);
     if !root.is_absolute() || request.max_turns == 0 {
         return Err("invalid gateway request".into());
+    }
+    let history_images = caller_history
+        .iter()
+        .flatten()
+        .any(|m| m["content"].is_array());
+    if request.image_input_mode_text && (history_images || !request.user_images.is_empty()) {
+        return Err(
+            "image input is turned off in this profile (agent.image_input_mode: text)".into(),
+        );
     }
     let session_source = request.session_source.clone();
     let mut resumed_from_db = false;
@@ -825,6 +844,7 @@ where
         state_scope: request.state_scope.as_deref(),
         approval_policy: Some(&approval_policy),
         image_input_mode_text: request.image_input_mode_text,
+        user_images: &request.user_images,
         mcp: Some(mcp.as_ref()),
         web: Some(&request.web),
         browser: Some(&request.browser),
@@ -1332,6 +1352,7 @@ pub fn prepare(home: Option<&Path>, mut args: ChatArgs) -> Result<ChatRequest, S
         None => Vec::new(),
     };
     Ok(ChatRequest {
+        user_images: Vec::new(),
         events_json: args.events_json,
         ui_mode: args.ui.map(UiModeSetting::from).unwrap_or(settings.ui_mode),
         resume_display: settings.resume_display.clone(),
@@ -1613,6 +1634,7 @@ where
         state_scope: request.state_scope.as_deref(),
         approval_policy: request.approval_policy.as_deref(),
         image_input_mode_text: request.image_input_mode_text,
+        user_images: &[],
         mcp: mcp.as_deref(),
         web: Some(&request.web),
         browser: Some(&request.browser),
@@ -2383,6 +2405,7 @@ pub async fn compress_session(
         state_scope: request.state_scope.as_deref(),
         approval_policy: request.approval_policy.as_deref(),
         image_input_mode_text: request.image_input_mode_text,
+        user_images: &[],
         mcp: None,
         web: Some(&request.web),
         browser: Some(&request.browser),

@@ -94,6 +94,7 @@ impl CompletedTurn {
     pub fn into_history(self) -> TurnHistory {
         let mut messages = self.replayed_history;
         messages.extend(self.messages);
+        forget_images(&mut messages);
         TurnHistory {
             system_prompt: Some(self.system_prompt),
             messages,
@@ -1279,6 +1280,40 @@ pub struct TurnOptions<'a> {
     /// `agent.image_input_mode: "text"` — keep images out of tool results so the model calls
     /// `vision_analyze` instead of receiving raw multimodal image attachments.
     pub image_input_mode_text: bool,
+    /// Canonical `image_url` parts that belong to this turn's question. The model receives them;
+    /// the saved conversation only notes that they were there.
+    pub user_images: &'a [Value],
+}
+
+/// Replace inline images of a conversation with a short note, to keep it small in memory.
+fn forget_images(messages: &mut [Value]) {
+    for message in messages {
+        let Some(parts) = message.get("content").and_then(Value::as_array) else {
+            continue;
+        };
+        let images = parts
+            .iter()
+            .filter(|part| part["type"] == "image_url")
+            .count();
+        if images == 0 {
+            continue;
+        }
+        let text = parts
+            .iter()
+            .filter_map(|part| part.get("text").and_then(Value::as_str))
+            .collect::<Vec<_>>()
+            .join("\n");
+        message["content"] = Value::String(with_image_note(&text, images));
+    }
+}
+
+fn with_image_note(text: &str, images: usize) -> String {
+    let note = format!("[Images attached to this message: {images}]");
+    if text.trim().is_empty() {
+        note
+    } else {
+        format!("{text}\n\n{note}")
+    }
 }
 
 impl TurnOptions<'_> {
@@ -1438,10 +1473,23 @@ where
         json!({"role": "system", "content": wire_prompt(&system_prompt)}),
     );
     let first_new_message = messages.len();
-    messages.push(json!({"role": "user", "content": query}));
+    let question = if options.user_images.is_empty() {
+        query.to_owned()
+    } else {
+        with_image_note(query, options.user_images.len())
+    };
+    messages.push(json!({"role": "user", "content": question}));
     // What each request carries. It starts as the conversation and differs from it only after a
     // mid-turn compression, which shortens this copy and never the conversation that is saved.
     let mut sent = messages.clone();
+    if !options.user_images.is_empty() {
+        let mut parts = Vec::with_capacity(options.user_images.len() + 1);
+        if !query.trim().is_empty() {
+            parts.push(json!({"type": "text", "text": query}));
+        }
+        parts.extend(options.user_images.iter().cloned());
+        sent[first_new_message]["content"] = Value::Array(parts);
+    }
     let mut squeezes = 0usize;
     let local_guard = Mutex::new(CompactionGuard::new());
     let guard = options.compaction_guard.unwrap_or(&local_guard);

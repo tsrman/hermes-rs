@@ -42,6 +42,9 @@ const MAX_PENDING_RUNS: usize = 128;
 const MAX_RETAINED_SESSIONS: usize = 128;
 const MAX_RETAINED_RESPONSES: usize = 256;
 const MAX_EVENTS_PER_RUN: usize = 2000;
+/// The event that carries a piece of the answer's text.
+const MESSAGE_DELTA: &str = "message.delta";
+const DELTA_INTERVAL: Duration = Duration::from_millis(50);
 const MAX_CONCURRENT_CONNECTIONS: usize = 128;
 /// Enough slots that a burst of real clients never fills them, and that under a flood the oldest
 /// one evicted has had far longer than a request head needs. Below the usual 1024 open files.
@@ -401,8 +404,13 @@ struct RunInner {
     output: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
-    events: VecDeque<Value>,
-    event_base: usize,
+    /// Events with their sequence numbers. Text deltas are dropped first when the buffer is full,
+    /// so numbers of the kept events may have gaps.
+    events: VecDeque<(usize, Value)>,
+    next_seq: usize,
+    /// Answer text not yet sent as a `message.delta` event.
+    pending_delta: String,
+    delta_sent: Option<std::time::Instant>,
     pending_clarify: Option<PendingClarify>,
     clarify_generation: u64,
     pending_approval: Option<PendingApproval>,
@@ -411,11 +419,31 @@ struct RunInner {
 
 impl RunInner {
     fn push_bounded_event(&mut self, event: Value) {
-        self.events.push_back(event);
+        self.events.push_back((self.next_seq, event));
+        self.next_seq += 1;
         while self.events.len() > MAX_EVENTS_PER_RUN {
-            self.events.pop_front();
-            self.event_base = self.event_base.saturating_add(1);
+            // A late reader still gets the whole answer from the final event, but not a lost tool
+            // event, so the oldest text goes first.
+            let oldest_delta = self
+                .events
+                .iter()
+                .position(|(_, event)| event["event"] == MESSAGE_DELTA);
+            self.events.remove(oldest_delta.unwrap_or(0));
         }
+    }
+
+    /// Queue the held text as one event, so it keeps its place before whatever follows.
+    fn flush_delta(&mut self, run_id: &str) {
+        if self.pending_delta.is_empty() {
+            return;
+        }
+        let delta = std::mem::take(&mut self.pending_delta);
+        self.delta_sent = Some(std::time::Instant::now());
+        self.push_bounded_event(json!({
+            "event": MESSAGE_DELTA,
+            "run_id": run_id,
+            "delta": delta,
+        }));
     }
 }
 
@@ -444,7 +472,9 @@ impl RunEntry {
                 input_tokens: 0,
                 output_tokens: 0,
                 events: VecDeque::new(),
-                event_base: 0,
+                next_seq: 0,
+                pending_delta: String::new(),
+                delta_sent: None,
                 pending_clarify: None,
                 clarify_generation: 0,
                 pending_approval: None,
@@ -467,7 +497,24 @@ impl RunEntry {
     fn push_event(&self, event: Value) {
         {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.flush_delta(&self.run_id);
             guard.push_bounded_event(event);
+        }
+        self.notify.notify_waiters();
+    }
+
+    /// Stream answer text. Tokens that come faster than `DELTA_INTERVAL` share one event.
+    fn push_delta(&self, text: &str) {
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.pending_delta.push_str(text);
+            if guard
+                .delta_sent
+                .is_some_and(|sent| sent.elapsed() < DELTA_INTERVAL)
+            {
+                return;
+            }
+            guard.flush_delta(&self.run_id);
         }
         self.notify.notify_waiters();
     }
@@ -494,6 +541,7 @@ impl RunEntry {
             if is_terminal_status(guard.status) {
                 return;
             }
+            guard.flush_delta(&self.run_id);
             let settled = guard.pending_clarify.take().map(|p| p.prompt_id);
             if let Some(ref pid) = settled {
                 guard.push_bounded_event(json!({
@@ -2361,14 +2409,14 @@ async fn handle_run_events(
         notified.as_mut().enable();
         let (batch, terminal) = {
             let guard = entry.inner.lock().unwrap_or_else(|p| p.into_inner());
-            let total = guard.event_base.saturating_add(guard.events.len());
-            let start_rel = cursor.saturating_sub(guard.event_base);
-            let slice: Vec<Value> = if start_rel < guard.events.len() {
-                guard.events.iter().skip(start_rel).cloned().collect()
-            } else {
-                Vec::new()
-            };
-            cursor = total;
+            let start = guard.events.partition_point(|(seq, _)| *seq < cursor);
+            let slice: Vec<Value> = guard
+                .events
+                .iter()
+                .skip(start)
+                .map(|(_, event)| event.clone())
+                .collect();
+            cursor = guard.next_seq;
             let done = is_terminal_status(guard.status);
             (slice, done)
         };
@@ -2481,6 +2529,7 @@ async fn execute_run(
         state.mcp_pool.as_ref(),
         cancel_flag.as_ref(),
         move |event| match event {
+            TurnEvent::Text(delta) if !delta.is_empty() => event_entry.push_delta(delta),
             TurnEvent::ToolStarted {
                 name,
                 call_id,
@@ -3742,7 +3791,47 @@ mod tests {
         {
             let inner = ev_entry.inner.lock().unwrap();
             assert_eq!(inner.events.len(), MAX_EVENTS_PER_RUN);
-            assert_eq!(inner.event_base, 50);
+            assert_eq!(inner.events.front().unwrap().0, 50);
+        }
+
+        // Issue #101: text deltas keep their order, share events when they come quickly, and are
+        // dropped before tool events.
+        let text_entry = RunEntry::new("run_text".into(), "s".into(), false);
+        text_entry.push_delta("a");
+        text_entry.push_delta("b");
+        text_entry.push_delta("c");
+        text_entry.push_event(json!({"event": "tool.started"}));
+        text_entry.push_delta("d");
+        text_entry.finish("completed", None, 0, 0, json!({"event": "run.completed"}));
+        {
+            let inner = text_entry.inner.lock().unwrap();
+            let names: Vec<_> = inner
+                .events
+                .iter()
+                .map(|(_, e)| e["event"].clone())
+                .collect();
+            assert_eq!(names.first().unwrap(), MESSAGE_DELTA);
+            assert_eq!(names.last().unwrap(), "run.completed");
+            let tool = names.iter().position(|n| n == "tool.started").unwrap();
+            let text = |events: &[Value]| -> String {
+                events.iter().filter_map(|e| e["delta"].as_str()).collect()
+            };
+            let events: Vec<Value> = inner.events.iter().map(|(_, e)| e.clone()).collect();
+            assert_eq!(text(&events[..tool]), "abc");
+            assert_eq!(text(&events[tool..]), "d");
+        }
+        let full = RunEntry::new("run_full".into(), "s".into(), false);
+        full.push_event(json!({"event": "tool.started"}));
+        for _ in 0..(MAX_EVENTS_PER_RUN + 50) {
+            full.inner
+                .lock()
+                .unwrap()
+                .push_bounded_event(json!({"event": MESSAGE_DELTA, "delta": "x"}));
+        }
+        {
+            let inner = full.inner.lock().unwrap();
+            assert_eq!(inner.events.len(), MAX_EVENTS_PER_RUN);
+            assert_eq!(inner.events[0].1["event"], "tool.started");
         }
 
         // C3: Panic guard finishes an active run as failed with terminal event.

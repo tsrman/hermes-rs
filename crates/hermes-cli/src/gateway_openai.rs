@@ -114,39 +114,127 @@ struct OpenAiMessage {
     content: Value,
 }
 
-fn extract_text_content(content: &Value) -> String {
-    match content {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => {
-            let mut buf = Vec::new();
-            for part in parts {
-                if let Some(s) = part.as_str() {
-                    if !s.is_empty() {
-                        buf.push(s.to_owned());
-                    }
-                    continue;
-                }
-                if let Some(obj) = part.as_object() {
-                    let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
-                    if matches!(kind, "text" | "input_text" | "output_text" | "") {
-                        if let Some(text) = obj.get("text").and_then(Value::as_str) {
-                            if !text.is_empty() {
-                                buf.push(text.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-            buf.join("\n")
+/// Images in one request; the body limit already bounds their total size.
+const MAX_IMAGES_PER_REQUEST: usize = 20;
+const IMAGE_TYPES: [&str; 5] = ["png", "jpeg", "jpg", "webp", "gif"];
+
+/// The text and the images of one message.
+#[derive(Debug, Default)]
+struct MessageContent {
+    text: String,
+    images: Vec<Value>,
+}
+
+impl MessageContent {
+    /// The content of a history message: a plain string unless it has images.
+    fn into_value(self) -> Value {
+        if self.images.is_empty() {
+            return Value::String(self.text);
         }
-        _ => String::new(),
+        let mut parts = Vec::with_capacity(self.images.len() + 1);
+        if !self.text.trim().is_empty() {
+            parts.push(json!({"type": "text", "text": self.text}));
+        }
+        parts.extend(self.images);
+        Value::Array(parts)
     }
+}
+
+/// Read a message as the reference does: an unsupported part is an error, never a silent loss.
+fn parse_content(content: &Value) -> Result<MessageContent, String> {
+    let parts = match content {
+        Value::String(text) => {
+            return Ok(MessageContent {
+                text: text.clone(),
+                images: Vec::new(),
+            })
+        }
+        Value::Array(parts) => parts,
+        _ => return Ok(MessageContent::default()),
+    };
+    let mut texts = Vec::new();
+    let mut images = Vec::new();
+    for part in parts {
+        if let Some(text) = part.as_str() {
+            texts.push(text);
+            continue;
+        }
+        let Some(object) = part.as_object() else {
+            continue;
+        };
+        match object.get("type").and_then(Value::as_str).unwrap_or("") {
+            "text" | "input_text" | "output_text" | "" => {
+                texts.extend(object.get("text").and_then(Value::as_str));
+            }
+            "image_url" | "input_image" => images.push(parse_image_part(part)?),
+            // An assistant turn the client replays; the reference keeps only its other parts.
+            "refusal" => {}
+            other => {
+                return Err(format!(
+                    "unsupported content part type '{other}': only text and image_url/input_image parts are supported"
+                ));
+            }
+        }
+    }
+    texts.retain(|text| !text.is_empty());
+    Ok(MessageContent {
+        text: texts.join("\n"),
+        images,
+    })
+}
+
+/// Turn a Chat Completions `{"url", "detail"}` or a Responses string into a canonical part.
+fn parse_image_part(part: &Value) -> Result<Value, String> {
+    let reference = &part["image_url"];
+    let url = reference
+        .as_str()
+        .or_else(|| reference["url"].as_str())
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .ok_or("image parts must include a non-empty image URL")?;
+    let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
+    match scheme.as_str() {
+        "data" => check_image_data_url(url)?,
+        // The model provider loads it; this gateway never does.
+        "http" | "https" => {}
+        _ => return Err("image inputs must use http(s) URLs or data:image/... URLs".to_owned()),
+    }
+    let mut image = json!({"url": url});
+    if let Some(detail) = reference
+        .get("detail")
+        .or_else(|| part.get("detail"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty())
+    {
+        image["detail"] = json!(detail);
+    }
+    Ok(json!({"type": "image_url", "image_url": image}))
+}
+
+fn check_image_data_url(url: &str) -> Result<(), String> {
+    use hermes_runtime::mcp_media::{decode_base64_lenient_bytes, detect_image_format};
+    let (head, data) = url
+        .split_once(',')
+        .ok_or("the image data URL has no data")?;
+    let head = head.to_ascii_lowercase();
+    let kind = head
+        .strip_prefix("data:image/")
+        .and_then(|rest| rest.strip_suffix(";base64"))
+        .filter(|kind| IMAGE_TYPES.contains(kind))
+        .ok_or("only base64 PNG, JPEG, WebP and GIF data URLs are supported")?;
+    decode_base64_lenient_bytes(data)
+        .ok()
+        .filter(|bytes| detect_image_format(bytes).is_some())
+        .map(|_| ())
+        .ok_or_else(|| format!("the {kind} data URL does not hold a valid image"))
 }
 
 struct ParsedChatInput {
     instructions: Option<String>,
     history: Option<Vec<Value>>,
     input: String,
+    images: Vec<Value>,
 }
 
 fn split_openai_messages(messages: &[OpenAiMessage]) -> Result<ParsedChatInput, String> {
@@ -154,19 +242,29 @@ fn split_openai_messages(messages: &[OpenAiMessage]) -> Result<ParsedChatInput, 
         return Err("messages must be a non-empty array".to_owned());
     }
     let mut system_parts = Vec::new();
-    let mut convo: Vec<(String, String)> = Vec::new();
+    let mut convo: Vec<(&str, MessageContent)> = Vec::new();
+    let mut image_count = 0;
     for msg in messages {
         let role = msg.role.trim();
-        let text = extract_text_content(&msg.content);
+        let content = parse_content(&msg.content)?;
+        image_count += content.images.len();
+        if image_count > MAX_IMAGES_PER_REQUEST {
+            return Err(format!(
+                "too many images: at most {MAX_IMAGES_PER_REQUEST} per request"
+            ));
+        }
+        if role != "user" && !content.images.is_empty() {
+            return Err("only user messages can contain images".to_owned());
+        }
         match role {
             "system" | "developer" => {
-                let trimmed = text.trim();
+                let trimmed = content.text.trim();
                 if !trimmed.is_empty() {
                     system_parts.push(trimmed.to_owned());
                 }
             }
             "user" | "assistant" => {
-                convo.push((role.to_owned(), text));
+                convo.push((role, content));
             }
             other => {
                 return Err(format!("unsupported message role '{other}'"));
@@ -175,22 +273,24 @@ fn split_openai_messages(messages: &[OpenAiMessage]) -> Result<ParsedChatInput, 
     }
     let last_user_idx = convo
         .iter()
-        .rposition(|(role, _)| role == "user")
+        .rposition(|(role, _)| *role == "user")
         .ok_or_else(|| "messages must contain at least one 'user' message".to_owned())?;
-    let input = convo[last_user_idx].1.clone();
-    if input.trim().is_empty() {
+    convo.truncate(last_user_idx + 1);
+    let last = convo.pop().map(|(_, content)| content).unwrap_or_default();
+    if last.text.trim().is_empty() && last.images.is_empty() {
         return Err("latest user message must be non-empty".to_owned());
     }
-    let history_items: Vec<Value> = convo[..last_user_idx]
-        .iter()
-        .map(|(role, text)| json!({ "role": role, "content": text }))
+    let history_items: Vec<Value> = convo
+        .into_iter()
+        .map(|(role, content)| json!({ "role": role, "content": content.into_value() }))
         .collect();
     let instructions = (!system_parts.is_empty()).then(|| system_parts.join("\n\n"));
     let history = (!history_items.is_empty()).then_some(history_items);
     Ok(ParsedChatInput {
         instructions,
         history,
-        input,
+        input: last.text,
+        images: last.images,
     })
 }
 
@@ -211,6 +311,7 @@ async fn run_sync_or_stream_turn(
     session: Arc<SessionEntry>,
     session_id: String,
     input: String,
+    images: Vec<Value>,
     conversation_history: Option<Vec<Value>>,
     instructions: Option<String>,
     cancel: Arc<AtomicBool>,
@@ -227,7 +328,7 @@ async fn run_sync_or_stream_turn(
         return;
     }
 
-    let request = match chat::prepare_gateway_request(
+    let mut request = match chat::prepare_gateway_request(
         state.home.as_deref(),
         &state.root,
         input,
@@ -240,6 +341,8 @@ async fn run_sync_or_stream_turn(
             return;
         }
     };
+
+    request.user_images = images;
 
     let (mut history, mut db_session_id, mut caller_compaction) = {
         let guard = session.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -385,6 +488,7 @@ pub(crate) async fn handle_chat_completions(
         session,
         session_id,
         split.input,
+        split.images,
         split.history,
         split.instructions,
         bg_cancel,
@@ -600,6 +704,7 @@ fn parse_responses_input(
                     .filter(|v| !v.is_empty()),
                 history: None,
                 input: s.clone(),
+                images: Vec::new(),
             })
         }
         Value::Array(items) => {
@@ -708,6 +813,7 @@ pub(crate) async fn handle_responses(
         session,
         session_id,
         split.input,
+        split.images,
         split.history,
         split.instructions,
         bg_cancel,
@@ -1009,4 +1115,57 @@ async fn write_named_sse(
     let chunk = format!("event: {event}\ndata: {payload}\n\n");
     write_all_timeout(stream, chunk.as_bytes()).await?;
     flush_timeout(stream).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PIXEL: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    fn user(content: Value) -> Vec<OpenAiMessage> {
+        serde_json::from_value(json!([{"role": "user", "content": content}])).unwrap()
+    }
+
+    #[test]
+    fn images_of_both_apis_become_canonical_parts() {
+        let split = split_openai_messages(&user(json!([
+            {"type": "text", "text": "What is it?"},
+            {"type": "image_url", "image_url": {"url": PIXEL, "detail": "high"}},
+            {"type": "input_image", "image_url": "https://example.com/a.png"},
+        ])))
+        .unwrap();
+        assert_eq!(split.input, "What is it?");
+        assert_eq!(
+            split.images,
+            [
+                json!({"type": "image_url", "image_url": {"url": PIXEL, "detail": "high"}}),
+                json!({"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}),
+            ]
+        );
+        // An image alone is a question too.
+        let only = json!([{"type": "input_image", "image_url": PIXEL}]);
+        assert_eq!(split_openai_messages(&user(only)).unwrap().images.len(), 1);
+    }
+
+    #[test]
+    fn parts_the_model_would_not_receive_are_refused() {
+        let image = |url: &str| json!([{"type": "image_url", "image_url": {"url": url}}]);
+        for content in [
+            json!([{"type": "input_file", "file_id": "f"}]),
+            json!([{"type": "text", "text": "a"}, {"type": "input_audio"}]),
+            json!([{"type": "image_url"}]),
+            image("file:///etc/passwd"),
+            image("data:text/html;base64,AAAA"),
+            image("data:image/png;base64,!!!!"),
+            image("data:image/png;base64,AAAA"),
+        ] {
+            assert!(
+                split_openai_messages(&user(content.clone())).is_err(),
+                "{content}"
+            );
+        }
+        let many = vec![json!({"type": "input_image", "image_url": PIXEL}); 21];
+        assert!(split_openai_messages(&user(json!(many))).is_err());
+    }
 }

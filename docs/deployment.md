@@ -33,7 +33,7 @@ docker build --build-arg HSR_FEATURES=embedded-python -t hermes-rs:embedded .
 HSR_IMAGE=ghcr.io/tsrman/hermes-rs:latest-embedded docker compose up -d --no-build
 ```
 
-RustPython ограничивает запись рабочей папкой, но не изолирует пользователей друг от друга: код может читать другие файлы контейнера и окружение процесса шлюза. Для нескольких пользователей запускайте отдельный контейнер на каждого.
+RustPython ограничивает запись рабочей папкой, но не изолирует пользователей друг от друга: у сессий HTTP API чтение тоже ограничено рабочей папкой, но папка, память и ключи шлюза у всех общие. Для нескольких пользователей запускайте отдельный контейнер на каждого.
 
 ### Запуск через Docker Compose
 
@@ -83,6 +83,8 @@ API_SERVER_MODEL_NAME=hermes-agent
 ```
 
 API server поддерживает OpenAI-совместимые клиенты (`GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses` с заголовком `X-Hermes-Session-Key` и `previous_response_id`), Runs API (`/v1/runs`, `/events`, `/stop`, `/clarify`, `/approval`) и встроенный **Web Dashboard** на `http://127.0.0.1:8642/` (чат, просмотр сессий SQLite, статус платформ, MCP и cron).
+
+События `/v1/runs/{id}/events` содержат вызовы инструментов и текст ответа по частям (`message.delta`, поле `delta`); полный ответ приходит в `run.completed`. В `chat/completions` и `responses` можно передавать картинки (`image_url`, `input_image`): до 20 на запрос, `data:`-ссылки PNG, JPEG, WebP и GIF или адреса http(s), которые загружает сам провайдер модели. На другие типы вложений сервер отвечает 400. В сохранённой сессии от картинки остаётся только пометка, поэтому в следующих запросах передавайте её снова.
 
 ### Open WebUI с отдельной песочницей на пользователя
 

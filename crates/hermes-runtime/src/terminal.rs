@@ -131,6 +131,22 @@ pub struct TerminalSettings {
     /// or `embedded`/`rustpython` (force built-in RustPython).
     #[serde(default)]
     pub python_engine: Option<String>,
+    /// `code_execution.read_scope`: what embedded Python may read. `workspace` limits it to the
+    /// workspace, its own temp directory and the profile's skills and cached documents; `system`
+    /// allows any file that is not protected. Unset means `workspace` for the HTTP API and
+    /// `system` elsewhere.
+    #[serde(default)]
+    pub code_read_scope: Option<CodeReadScope>,
+    /// `code_execution.max_memory_mb`: memory of the embedded Python worker; 0 removes the limit.
+    #[serde(default)]
+    pub code_max_memory_mb: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodeReadScope {
+    Workspace,
+    System,
 }
 
 impl Default for TerminalSettings {
@@ -147,6 +163,8 @@ impl Default for TerminalSettings {
             local_persistent: true,
             withheld_env: Vec::new(),
             python_engine: None,
+            code_read_scope: None,
+            code_max_memory_mb: None,
         }
     }
 }
@@ -351,6 +369,15 @@ impl TerminalSettings {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned),
+            // Anything but the two names is a mistake: take the narrower scope.
+            code_read_scope: match &section["read_scope"] {
+                serde_yaml::Value::Null => None,
+                value if value.as_str().is_some_and(|text| text.trim() == "system") => {
+                    Some(CodeReadScope::System)
+                }
+                _ => Some(CodeReadScope::Workspace),
+            },
+            code_max_memory_mb: section["max_memory_mb"].as_u64(),
         }
     }
 
@@ -1829,6 +1856,7 @@ pub(crate) mod windows_shell {
     const THREAD_SUSPEND_RESUME: u32 = 0x0002;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_LIMIT_PROCESS_MEMORY: u32 = 0x0000_0100;
 
     #[repr(C)]
     struct ThreadEntry32 {
@@ -1987,6 +2015,11 @@ pub(crate) mod windows_shell {
 
     impl JobObject {
         pub(crate) fn create() -> io::Result<Self> {
+            Self::create_limited(None)
+        }
+
+        /// A job whose processes may each commit at most `memory` bytes.
+        pub(crate) fn create_limited(memory: Option<usize>) -> io::Result<Self> {
             // SAFETY: null security attributes and null name create an anonymous job object.
             let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
             if handle.is_null() {
@@ -1995,6 +2028,10 @@ pub(crate) mod windows_shell {
             let job = Self { handle };
             let mut info = JobObjectExtendedLimitInformation::default();
             info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if let Some(memory) = memory {
+                info.basic_limit_information.limit_flags |= JOB_OBJECT_LIMIT_PROCESS_MEMORY;
+                info.process_memory_limit = memory;
+            }
             // SAFETY: `info` matches Win32 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` for class 9.
             let ok = unsafe {
                 SetInformationJobObject(

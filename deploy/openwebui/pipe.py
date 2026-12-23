@@ -290,7 +290,7 @@ class Pipe:
                     "history": history,
                 }
                 await status("Думаю…")
-                done = None
+                done, streamed, separate = None, False, False
                 async with http.post(
                     self._broker("/v1/runs"), json=run, headers=self._auth(user_id)
                 ) as events:
@@ -302,12 +302,22 @@ class Pipe:
                             event = json.loads(line)
                             if event["event"] == "done":
                                 done = event
+                            elif event["event"] == "message.delta":
+                                if separate and event["delta"].strip():
+                                    yield "\n\n"
+                                    separate = False
+                                streamed = streamed or bool(event["delta"].strip())
+                                yield event["delta"]
                             elif event["event"] == "tool.started":
+                                # Text before a tool call is a remark; the answer comes after it.
+                                separate, streamed = separate or streamed, False
                                 preview = " ".join(str(event.get("preview") or "").split())[:80]
                                 await status(f"{event['tool']}: {preview}".rstrip(": "))
                 if done is None:
                     raise PipeError("Связь с песочницей прервалась. Повторите запрос.")
-                yield done["output"]
+                # The text has been shown already, unless this `hsr` or model does not stream.
+                if not streamed and done["output"]:
+                    yield ("\n\n" if separate else "") + done["output"]
                 if done["error"]:
                     yield f"\n\n**{done['error']}**"
 

@@ -380,6 +380,7 @@ async fn run_turn_nudges_on_russian_lead_in_after_tool_work_and_surfaces_length_
         state_scope: None,
         approval_policy: None,
         image_input_mode_text: false,
+        user_images: &[],
     };
 
     let mut saw_truncated = false;
@@ -496,6 +497,7 @@ async fn run_turn_nudges_on_russian_lead_in_after_tool_work_and_surfaces_length_
         state_scope: None,
         approval_policy: None,
         image_input_mode_text: false,
+        user_images: &[],
     };
     let mut saw_truncated2 = false;
     let outcome2 = run_turn(

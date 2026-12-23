@@ -437,7 +437,18 @@ fn browser_exec_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxF
                     .options
                     .terminal_env
                     .and_then(|settings| settings.python_engine.as_deref());
-                browser_exec::call(browser, task, vision_native, python_engine, args).await
+                let workspace_reads = cx.options.terminal_env.is_some_and(|settings| {
+                    settings.code_read_scope == Some(crate::terminal::CodeReadScope::Workspace)
+                });
+                browser_exec::call(
+                    browser,
+                    task,
+                    vision_native,
+                    python_engine,
+                    workspace_reads,
+                    args,
+                )
+                .await
             }
             None => json!({"error": format!("Unknown tool: {BROWSER_EXEC}")}),
         }

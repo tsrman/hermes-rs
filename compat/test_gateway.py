@@ -515,6 +515,103 @@ class GatewayCliTest(unittest.TestCase):
             self.assertEqual(result["outcome"], "submitted")
             self.assertEqual([(r["status"], r["user_response"]) for r in result["responses"]], [(status, response)])
 
+    def _events(self, base, run_id):
+        req = Request(f"{base}/v1/runs/{run_id}/events", headers={"Authorization": f"Bearer {self.key}"})
+        with urlopen(req, timeout=30) as resp:
+            return [json.loads(line[5:]) for line in resp if line.startswith(b"data:")]
+
+    def test_run_events_stream_the_text_of_the_answer(self):
+        def script(messages, chunk, event):
+            if messages[-1]["role"] == "user":
+                chunk({"content": "Let me look. "})
+                self._calls(chunk, event, ("read_file", {"path": "fixture.txt"}))
+                return
+            for word in ("One ", "two ", "three."):
+                chunk({"content": word})
+                time.sleep(0.1)
+            self._done(chunk, event, " End.")
+
+        base, _, _ = self._streaming_gateway(script)
+        run_id = self._begin(base, "Read it")
+        events = self._events(base, run_id)
+        names = [event["event"] for event in events]
+        first_tool = names.index("tool.started")
+
+        def text(part):
+            return "".join(e["delta"] for e in part if e["event"] == "message.delta")
+
+        self.assertEqual(text(events[:first_tool]), "Let me look. ")
+        self.assertEqual(text(events[first_tool:]), "One two three. End.")
+        self.assertGreater(names.count("message.delta"), 2, names)
+        self.assertEqual(names[-1], "run.completed")
+        self.assertEqual(events[-1]["output"], self._end(base, run_id)["output"])
+
+    def test_images_reach_the_model_and_other_parts_are_refused(self):
+        pixel = ("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+                 "+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+        base, requests, _ = self._streaming_gateway(
+            lambda messages, chunk, event: self._done(chunk, event))
+        ask = {"type": "text", "text": "What is it?"}
+        image = {"type": "image_url", "image_url": {"url": pixel}}
+        status, body = _http_json(f"{base}/v1/chat/completions", "POST", self.key, {
+            "model": "fixture", "messages": [{"role": "user", "content": [ask, image]}]})
+        self.assertEqual(status, 200, body)
+        self.assertEqual(requests[-1][-1]["content"], [ask, image])
+        # An earlier message keeps its image too, and the Responses form is read the same way.
+        status, body = _http_json(f"{base}/v1/responses", "POST", self.key, {
+            "model": "fixture", "input": [
+                {"role": "user", "content": [ask, image]},
+                {"role": "assistant", "content": "A dot."},
+                {"role": "user", "content": [{"type": "input_text", "text": "And this?"},
+                                             {"type": "input_image", "image_url": pixel}]}]})
+        self.assertEqual(status, 200, body)
+        asked = [m["content"] for m in requests[-1] if m["role"] == "user"]
+        self.assertEqual(asked, [[ask, image], [{"type": "text", "text": "And this?"}, image]])
+        # The saved conversation notes the image and does not hold its data.
+        for path in self.profile.rglob("*.db*"):
+            self.assertNotIn(pixel.split(",")[1].encode(), path.read_bytes(), path)
+        sent = len(requests)
+        for part in ({"type": "input_file", "file_id": "f"},
+                     {"type": "image_url", "image_url": {"url": "file:///etc/passwd"}}):
+            status, body = _http_json(f"{base}/v1/chat/completions", "POST", self.key, {
+                "model": "fixture", "messages": [{"role": "user", "content": [ask, part]}]})
+            self.assertEqual(status, 400, body)
+        self.assertEqual(len(requests), sent)
+
+    @unittest.skipUnless(os.environ.get("HSR_EMBEDDED_TESTS"), "needs hsr with embedded-python")
+    def test_embedded_python_keeps_to_the_workspace_and_its_memory_limit(self):
+        (self.profile / "secret.txt").write_text("other", encoding="utf-8")
+        workspace = self.workdir / "files"
+        workspace.mkdir()
+        cells = [
+            "import os\nfor p in ['/proc/GATEWAY/environ', '/proc/self/environ',"
+            f" {str(self.profile / 'secret.txt')!r}]:\n"
+            "    try:\n        open(p).read(); print('READ', p)\n"
+            "    except PermissionError: print('refused')\n",
+            "x = bytearray(1024 * 1024 * 1024)\nprint('allocated')",
+            "print('alive', 6 * 7)",
+        ]
+        results = []
+
+        def script(messages, chunk, event):
+            if messages[-1]["role"] == "tool":
+                results.append(messages[-1]["content"])
+            if len(results) < len(cells):
+                code = cells[len(results)].replace("GATEWAY", str(self.gateway.pid))
+                self._calls(chunk, event, ("execute_code", {"code": code}))
+            else:
+                self._done(chunk, event)
+
+        base, _, _ = self._streaming_gateway(script, {
+            "code_execution": {"python_engine": "embedded", "max_memory_mb": 512},
+            "terminal": {"cwd": str(workspace)}})
+        self.assertEqual(self._end(base, self._begin(base, "go"), 90)["status"], "completed")
+        self.assertEqual(results[0].count("refused"), 3, results[0])
+        self.assertNotIn("READ", results[0])
+        self.assertNotIn("allocated", results[1])
+        self.assertRegex(results[1], "memory limit of 512 MB|MemoryError")
+        self.assertIn("alive 42", results[2])
+
     def test_a_streamed_error_object_reaches_the_output_of_the_run(self):
         error = {}
 
