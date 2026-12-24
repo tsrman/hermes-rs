@@ -1,0 +1,28 @@
+{
+  "name": "transcribe",
+  "description": "Turn the speech of an audio or video file into text with times. Long files are cut and sent in parts. Returns {success, duration, times, segments: [{start, end, text}]} in seconds; `times: approximate` means that a segment covers up to 30 seconds. For anything longer than a few minutes call it from `execute_code` (`from hermes_tools import transcribe, video_frames`) and save the result to a file. For a document with screenshots: transcribe, take `video_frames` at the segment times, choose useful frames with `vision_analyze`, and put them into `docx_write` as image blocks.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "Audio or video file in the workspace."
+      },
+      "language": {
+        "type": "string",
+        "description": "Two-letter code of the spoken language, if known (ru, en). Improves the result."
+      },
+      "start": {
+        "type": "number",
+        "description": "Second to start at (default 0)."
+      },
+      "end": {
+        "type": "number",
+        "description": "Second to stop at (default: the end)."
+      }
+    },
+    "required": [
+      "path"
+    ]
+  }
+}

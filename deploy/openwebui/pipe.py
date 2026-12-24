@@ -2,7 +2,7 @@
 title: Работа с файлами (hsr)
 description: Runs hsr in a private sandbox of the current user and returns the files it made.
 required_open_webui_version: 0.12.0
-version: 0.4.0
+version: 0.5.0
 """
 
 # Open WebUI Pipe for the hsr broker. Tested with Open WebUI 0.12.5.
@@ -419,7 +419,8 @@ class Pipe:
                 if done["error"]:
                     yield f"\n\n**{done['error']}**"
 
-                changed = done["files"]
+                # Results are usually at the top, helper files in folders.
+                changed = sorted(done["files"], key=lambda item: item["path"].count("/"))
                 shown = changed[: max(0, self.valves.max_result_files)]
                 if shown:
                     await status("Сохраняю файлы…")

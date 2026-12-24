@@ -1,0 +1,39 @@
+{
+  "name": "video_frames",
+  "description": "Save frames of a video file as JPEG pictures. A new picture is saved only when the screen has changed: `until` is the last of the asked times that still shows the same picture. So ask for all interesting times in one call and look at each returned frame once. Returns {success, duration, frames: [{time, until, path}]}. The paths work in `vision_analyze` and in `docx_write` image blocks as they are; do not copy the files.",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "path": {
+        "type": "string",
+        "description": "Video file in the workspace."
+      },
+      "times": {
+        "type": "array",
+        "items": {
+          "type": "number"
+        },
+        "description": "Seconds to take frames at, 200 at most per call."
+      },
+      "every": {
+        "type": "number",
+        "description": "Without `times`: seconds between frames (default: about 60 frames over the whole video)."
+      },
+      "out_dir": {
+        "type": "string",
+        "description": "Only when the user asks for the pictures themselves: a workspace directory, whose files the user will see. Leave it out for a document."
+      },
+      "width": {
+        "type": "integer",
+        "description": "Largest width in pixels (default 1600)."
+      },
+      "keep_similar": {
+        "type": "boolean",
+        "description": "Save every frame, even the same picture again (default false; rarely useful)."
+      }
+    },
+    "required": [
+      "path"
+    ]
+  }
+}

@@ -119,6 +119,14 @@ jobs:
           echo "$answer"
           test "$answer" = 'EMBEDDED_PYTHON_OK'
 
+          # ffmpeg is trimmed: it must start, read what users have, and know no network.
+          formats=$(docker run --rm --entrypoint ffmpeg hsr:smoke -hide_banner -decoders)
+          for name in h264 hevc vp9 libdav1d aac mp3 opus; do
+            grep -qw "$name" <<<"$formats"
+          done
+          protocols=$(docker run --rm --entrypoint ffmpeg hsr:smoke -hide_banner -protocols)
+          if grep -qwE 'https?|tcp' <<<"$protocols"; then exit 1; fi
+
   broker-smoke:
     name: Build and smoke-test Open WebUI broker image
     runs-on: ubuntu-24.04

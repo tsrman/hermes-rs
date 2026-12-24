@@ -70,6 +70,25 @@ mcp_servers:
 - **Отсутствие интерпретатора**: при отсутствии системного Python (и без встроенного fallback) инструмент не роняет процесс, а возвращает структурированный ответ `{"status": "error", "error": "...", "tool_calls_made": 0, "duration_seconds": 0}`.
 - **Платформы**: Linux, macOS и Windows.
 
+### Аудио и видео (`media`)
+
+Набор `media` добавляет два инструмента, доступных и модели, и коду в `execute_code`. Ни в один набор по умолчанию он не входит: его нужно назвать в `platform_toolsets`. Нужен `ffmpeg` в `PATH`; в Docker-образе `-embedded` он есть.
+
+- `transcribe` — текст записи с таймкодами. Звук уходит на сервер из раздела `stt` частями до 5 минут.
+- `video_frames` — кадры видео в JPEG. Новый кадр сохраняется, только если картинка изменилась.
+
+```yaml
+platform_toolsets:
+  cli: [hermes-cli, media]
+stt:
+  provider: custom
+  base_url: https://speech.example.com/v1
+  model: whisper-large-v3
+  api_key: ${STT_API_KEY}
+  timeout: 300
+  # allow_http: true   # разрешить http:// не только на этой машине; ключ и звук пойдут без шифрования
+```
+
 ---
 
 ## 4. Программная интеграция из Python (вместо `AIAgent`)

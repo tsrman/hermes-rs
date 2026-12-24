@@ -147,6 +147,7 @@ fn base_options<'a>(
         vision_route: None,
         image_gen: None,
         tts: None,
+        stt: None,
         x_search: None,
         root,
         profile,

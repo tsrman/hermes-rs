@@ -17,6 +17,7 @@ import pathlib
 import re
 import secrets
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -26,6 +27,7 @@ import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UPSTREAM_KEY = "UPSTREAM-CANARY-KEY"
+SPEECH_KEY = "SPEECH-CANARY-KEY"
 PLAYWRIGHT = "1.49.0"
 MODEL_SERVER = (
     "import sys; sys.path.insert(0, '/compat'); import model_server as m; "
@@ -36,7 +38,10 @@ MODEL_SERVER = (
     "t.scenario, t.requests, t.authorizations = s.scenario, s.requests, s.authorizations; "
     "c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); c.load_cert_chain('/tls/server.pem', '/tls/server.key'); "
     "t.socket = c.wrap_socket(t.socket, server_side=True); "
-    "threading.Thread(target=t.serve_forever, daemon=True).start(); s.serve_forever()"
+    "threading.Thread(target=t.serve_forever, daemon=True).start(); "
+    # Speech-to-text is another server with another key.
+    "v = m.ThreadingHTTPServer(('0.0.0.0', 9001), m.Handler); v.requests = []; "
+    "threading.Thread(target=v.serve_forever, daemon=True).start(); s.serve_forever()"
 )
 
 
@@ -62,6 +67,31 @@ def make_certificates(directory: pathlib.Path) -> None:
     (directory / "server.ext").write_text("subjectAltName=DNS:fake\n")
     openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "2",
             "-CAcreateserial", "-extfile", "server.ext", "-out", "server.pem")
+
+
+def make_video(seconds: int = 6) -> bytes:
+    """An AVI file: one uncompressed frame a second, white and then black, with a loud sound."""
+    width, height, rate = 160, 90, 16000
+
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        return kind + struct.pack("<I", len(data)) + data + b"\0" * (len(data) % 2)
+
+    def stream(kind: bytes, scale: int, per_second: int, length: int, size: int, form: bytes) -> bytes:
+        head = kind + struct.pack("<4sIHHIIIIIIiI4H", b"\0" * 4, 0, 0, 0, 0, scale, per_second, 0,
+                                  length, 0, -1, size, 0, 0, width, height)
+        return chunk(b"LIST", b"strl" + chunk(b"strh", head) + chunk(b"strf", form))
+
+    frame = width * height * 3
+    main = struct.pack("<14I", 1_000_000, 0, 0, 0, seconds, 0, 2, frame, width, height, 0, 0, 0, 0)
+    video = struct.pack("<IiiHHIIiiII", 40, width, height, 1, 24, 0, frame, 0, 0, 0, 0)
+    audio = struct.pack("<HHIIHH", 1, 1, rate, rate * 2, 2, 16)
+    headers = b"hdrl" + chunk(b"avih", main) + stream(b"vids", 1, 1, seconds, 0, video)
+    headers += stream(b"auds", 1, rate, rate * seconds, 2, audio)
+    movie = b"movi"
+    for second in range(seconds):
+        movie += chunk(b"00db", (b"\xff" if second < seconds // 2 else b"\0") * frame)
+        movie += chunk(b"01wb", struct.pack("<hh", 9000, -9000) * (rate // 2))
+    return chunk(b"RIFF", b"AVI " + chunk(b"LIST", headers) + chunk(b"LIST", movie))
 
 
 def expect(name: str, condition: bool, detail: object = "") -> None:
@@ -172,8 +202,8 @@ def checks(project: str, port: int) -> None:
     for person in (admin, alice, bob):
         person.json("GET", "/api/models")
 
-    def last_request() -> dict:
-        script = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9000/requests').read().decode())"
+    def last_request(port: int = 9000) -> dict:
+        script = f"import urllib.request as u; print(u.urlopen('http://127.0.0.1:{port}/requests').read().decode())"
         return json.loads(run("docker", "exec", f"{project}-fake-1", "python", "-c", script))[-1]
 
     def last_results() -> str:
@@ -202,13 +232,41 @@ def checks(project: str, port: int) -> None:
     offered = {t["function"]["name"] for t in last_request()["tools"]}
     expect("scans can be read", "vision_analyze" in offered, offered)
 
+    # A video becomes a Word document with the spoken text and pictures.
+    file_id = alice.upload("запись.avi", make_video())
+    answer = alice.cells(
+        "import glob\nfrom hermes_tools import docx_write, transcribe, video_frames\n"
+        "video = glob.glob('uploads/*.avi')[0]\nspeech = transcribe(video, language='ru')\nprint(speech)\n"
+        "shots = video_frames(video, times=[s['start'] for s in speech['segments']] + [1, 4])\nprint(shots)\n"
+        "print(docx_write('manual.docx', blocks=[speech['segments'][0]['text']] + ["
+        "{'type': 'image', 'path': f['path']} for f in shots['frames']]))",
+        files=[(file_id, "запись.avi")],
+    )
+    results = last_results()
+    expect("speech is transcribed", "меню заказов" in results and "exact" in results, results)
+    expect("repeated frames are skipped", "'images_written': 2" in results, results)
+    expect("the document is linked, the frames are not", "manual.docx" in answer and ".jpg" not in answer, answer)
+    sent = last_request(9001)
+    expect("the speech server gets its own key and model",
+           sent["authorization"] == f"Bearer {SPEECH_KEY}" and sent["model"] == "speech-fixture", sent)
+    expect("the speech server gets sound and settings",
+           sent["bytes"] > 190_000 and sent["response_format"] == "verbose_json" and sent["language"] == "ru", sent)
+    alice.ask("/delete uploads/*.avi")
+    answer = alice.cells(
+        "import os\nos.makedirs('a')\nfor i in range(12): open(f'a/{i}.txt', 'w').write('x')\n"
+        "open('z.txt', 'w').write('x')"
+    )
+    expect("files at the top are listed first", "](" in answer and "[z.txt]" in answer, answer)
+    alice.ask("/delete a")
+    alice.ask("/delete z.txt")
+
     # Users are separated, and the provider key is not in the sandbox.
     probe = (
         "import glob, os\nfound = []\n"
         "for p in glob.glob('/proc/[0-9]*/environ'):\n"
         "    try: found.append(open(p, 'rb').read())\n"
         "    except OSError: pass\n"
-        "print('KEY_SEEN=', any(b'UPSTREAM' in f for f in found))\n"
+        "print('KEY_SEEN=', any(b'CANARY' in f for f in found))\n"
         "print('FILES=', sorted(os.listdir('.')))"
     )
     bob.cells(probe)
@@ -384,7 +442,10 @@ def checks(project: str, port: int) -> None:
     while run(*chosen).split() and time.monotonic() < deadline:
         time.sleep(1)
     expect("idle sandboxes are removed", not run(*chosen).split())
-    left = run("docker", "network", "ls", "-q", "--filter", f"label=hsr-broker.instance={project}")
+    networks = ["docker", "network", "ls", "-q", "--filter", f"label=hsr-broker.instance={project}"]
+    # A network goes a moment after its container.
+    while (left := run(*networks)).split() and time.monotonic() < deadline + 10:
+        time.sleep(1)
     expect("their networks are removed", not left.split(), left)
     expect("files survive", "Отчёт" in alice.ask("/files"))
 
@@ -469,6 +530,9 @@ def main() -> None:
             "HSR_UPSTREAM_CA_FILE=./tls/ca.pem",
             f"HSR_UPSTREAM_API_KEY={UPSTREAM_KEY}",
             "HSR_UPSTREAM_MODEL=fixture",
+            "HSR_STT_BASE_URL=http://fake:9001/v1",
+            f"HSR_STT_API_KEY={SPEECH_KEY}",
+            "HSR_STT_MODEL=speech-fixture",
             f"HSR_IMAGE={args.hsr_image}",
             f"HSR_BROKER_IMAGE={project}-broker",
             f"HSR_INSTANCE={project}",

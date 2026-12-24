@@ -4,6 +4,7 @@
 import argparse
 import gzip
 import json
+import re
 import ssl
 import threading
 import time
@@ -40,6 +41,17 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_json(404, {"error": "unknown endpoint"})
 
+    def transcribe(self):
+        """A speech-to-text server: records the form without the sound, answers one segment."""
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        fields = dict(re.findall(rb'name="(\w+)"[^\r]*\r\n(?:[^\r]+\r\n)*\r\n([^\r]{1,40})', body))
+        form = {k.decode(): v.decode("latin-1") for k, v in fields.items()}
+        form["authorization"] = self.headers.get("Authorization", "")
+        form["bytes"] = len(body)
+        self.server.requests.append(form)
+        segment = {"start": 0.5, "end": 2.0, "text": " Откройте меню заказов."}
+        self.send_json(200, {"text": segment["text"].strip(), "segments": [segment]})
+
     def do_POST(self):
         if self.path == "/v1/responses":
             # No Responses scenario exists: record the request for tests that look at its body, then refuse.
@@ -50,6 +62,9 @@ class Handler(BaseHTTPRequestHandler):
             if isinstance(body, dict):
                 self.server.requests.append(body)
             self.send_json(404, {"error": "responses are only recorded"})
+            return
+        if self.path == "/v1/audio/transcriptions":
+            self.transcribe()
             return
         if self.path != "/v1/chat/completions":
             self.send_json(404, {"error": "unknown endpoint"})

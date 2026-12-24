@@ -11,6 +11,7 @@ Control API (port 8080, called by the Pipe with a short-lived signed JWT):
 
 Model API (port 8081, called by the sandboxes with their own random token):
     POST   /v1/chat/completions         forwarded to the real provider
+    POST   /v1/audio/transcriptions     forwarded to the speech-to-text server, if there is one
 
 The provider key stays in this process. A sandbox only reaches this broker: each user has a separate
 internal Docker network. State is in memory, so run exactly one broker per Docker host and
@@ -56,6 +57,8 @@ MB = 1024 * 1024
 # The form in Open WebUI closes after 4 minutes at most, and the Pipe then skips the question.
 ANSWER_SECONDS = 300
 MAX_QUESTIONS = 20  # per run
+MAX_AUDIO_BYTES = 25 * MB  # what Whisper servers accept
+MAX_AUDIO_REQUESTS = 1000  # per run: 8 hours in pieces of 30 seconds
 
 
 def env_int(name: str, default: int) -> int:
@@ -94,6 +97,13 @@ class Settings:
         if not self.upstream_url or not self.upstream_model:
             raise SystemExit("UPSTREAM_BASE_URL and UPSTREAM_MODEL are required")
         self.upstream_tls = tls_context(os.environ.get("UPSTREAM_CA_FILE", ""))
+        # Speech-to-text may be another server with another key, so nothing is taken from above.
+        self.stt_url = os.environ.get("STT_BASE_URL", "").rstrip("/")
+        self.stt_key = os.environ.get("STT_API_KEY", "")
+        self.stt_model = os.environ.get("STT_MODEL", "")
+        if bool(self.stt_url) != bool(self.stt_model):
+            raise SystemExit("STT_BASE_URL and STT_MODEL must be set together")
+        self.stt_tls = tls_context(os.environ.get("STT_CA_FILE", ""))
         self.context_length = env_int("UPSTREAM_CONTEXT_LENGTH", 0)
         self.image = os.environ.get("HSR_IMAGE") or "ghcr.io/tsrman/hermes-rs:latest-embedded"
         self.runtime = os.environ.get("HSR_RUNTIME", "")
@@ -210,6 +220,7 @@ class User:
     sandbox: Sandbox | None = None
     running: bool = False
     model_calls: int = 0
+    audio_requests: int = 0
     question: dict | None = None
     last_used: float = field(default_factory=time.monotonic)
 
@@ -522,10 +533,12 @@ class Broker:
         }
         if self.settings.context_length:
             model["context_length"] = self.settings.context_length
+        # `vision` reads scans and pictures with the same model, through this broker. `media` takes
+        # frames from videos, and transcribes when there is a speech-to-text server.
+        toolsets = ["file", "code_execution", "vision", "clarify", "media"]
         config = {
             "model": model,
-            # `vision` reads scans and pictures with the same model, through this broker.
-            "platform_toolsets": {"api_server": ["file", "code_execution", "vision", "clarify"]},
+            "platform_toolsets": {"api_server": toolsets},
             "clarify": {"timeout": ANSWER_SECONDS},
             "code_execution": {
                 "python_engine": "embedded",
@@ -538,6 +551,14 @@ class Broker:
             },
             "approvals": {"edits": "off"},
         }
+        if self.settings.stt_url:
+            config["stt"] = {
+                "provider": "custom",
+                "base_url": "http://broker:8081/v1",
+                "allow_http": True,  # the sandbox's own network, with nobody else on it
+                "api_key": model_token,
+                "timeout": 300,
+            }
         data = json.dumps(config, indent=2).encode()
         out = io.BytesIO()
         with tarfile.open(fileobj=out, mode="w") as tar:
@@ -829,7 +850,7 @@ async def create_run(request: web.Request) -> web.StreamResponse:
     # Changed files are found by comparing the workspace, so one user has one run at a time.
     if user.running:
         raise Refused(409, "Предыдущий запрос ещё выполняется. Дождитесь его окончания.")
-    user.running, user.model_calls = True, 0
+    user.running, user.model_calls, user.audio_requests = True, 0, 0
     try:
         async with user.lock:
             sandbox = await broker.ensure(user)
@@ -1084,6 +1105,55 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
         return response
 
 
+async def transcriptions(request: web.Request) -> web.Response:
+    """Forward a piece of sound with the real key and the configured speech-to-text model."""
+    broker = request.app[broker_key]
+    s = broker.settings
+    token = request.headers.get("Authorization", "").removeprefix("Bearer ")
+    user = broker.tokens.get(token)
+    if user is None or not user.running:
+        return web.json_response({"error": {"message": "unauthorized"}}, status=401)
+    if not s.stt_url:
+        return web.json_response({"error": {"message": "no speech-to-text server"}}, status=404)
+    user.audio_requests += 1
+    if user.audio_requests > MAX_AUDIO_REQUESTS:
+        return web.json_response(
+            {"error": {"message": "transcription limit of this run is reached"}}, status=403
+        )
+    sent = await request.post()
+    sound = sent.get("file")
+    if not isinstance(sound, web.FileField):
+        return web.json_response({"error": {"message": "no file"}}, status=400)
+    form = aiohttp.FormData()
+    form.add_field("model", s.stt_model)
+    for name in ("response_format", "language"):
+        if isinstance(value := sent.get(name), str) and len(value) <= 40:
+            form.add_field(name, value)
+    data = sound.file.read(MAX_AUDIO_BYTES + 1)
+    if len(data) > MAX_AUDIO_BYTES:
+        return web.json_response({"error": {"message": "the file is too large"}}, status=413)
+    form.add_field("file", data, filename="speech.wav", content_type="audio/wav")
+    headers = {"Accept-Encoding": "identity"}
+    if s.stt_key:
+        headers["Authorization"] = f"Bearer {s.stt_key}"
+    try:
+        async with broker.http.post(
+            f"{s.stt_url}/audio/transcriptions", data=form, headers=headers, ssl=s.stt_tls
+        ) as upstream:
+            answer = await upstream.read()
+            if upstream.status != 200:
+                said = answer[:300].decode(errors="replace")
+                log.warning("speech-to-text server: HTTP %s: %s", upstream.status, said)
+            return web.Response(
+                status=upstream.status, body=answer, content_type=upstream.content_type
+            )
+    except (aiohttp.ClientError, asyncio.TimeoutError) as error:
+        log.warning("speech-to-text server: %s", error)
+        return web.json_response(
+            {"error": {"message": "the speech-to-text server is not reachable"}}, status=502
+        )
+
+
 async def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     broker = Broker(Settings())
@@ -1102,6 +1172,7 @@ async def main() -> None:
     models = web.Application(middlewares=[errors], client_max_size=64 * MB)
     models[broker_key] = broker
     models.router.add_post("/v1/chat/completions", model_completions)
+    models.router.add_post("/v1/audio/transcriptions", transcriptions)
 
     stopping = asyncio.Event()
     for name in ("SIGTERM", "SIGINT"):

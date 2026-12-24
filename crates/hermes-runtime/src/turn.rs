@@ -1217,6 +1217,8 @@ pub struct TurnOptions<'a> {
     pub image_gen: Option<&'a crate::image_gen::ImageGenSettings>,
     /// `text_to_speech` settings (HTTP providers or `type: command`).
     pub tts: Option<&'a crate::tts_tool::TtsSettings>,
+    /// Speech-to-text settings for `transcribe`; the toolset `media` needs them.
+    pub stt: Option<&'a crate::stt::SttSettings>,
     /// `x_search` settings (xAI Responses built-in `x_search`).
     pub x_search: Option<&'a crate::x_search::XSearchSettings>,
     pub root: &'a Path,

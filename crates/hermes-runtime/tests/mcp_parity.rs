@@ -600,6 +600,7 @@ async fn deferred_mcp_tools_work_through_tool_search_and_per_server_approval() {
         vision_route: None,
         image_gen: None,
         tts: None,
+        stt: None,
         x_search: None,
         root: dir.path(),
         profile: None,

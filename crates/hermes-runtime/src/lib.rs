@@ -32,6 +32,7 @@ pub mod journal;
 pub mod local_owner;
 pub mod mcp;
 pub mod mcp_media;
+mod media_tools;
 pub mod memory_tool;
 pub mod model_metadata;
 mod office_tools;

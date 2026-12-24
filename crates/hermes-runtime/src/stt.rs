@@ -8,16 +8,18 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::config::expand_env;
 
 /// OpenAI / Groq Whisper upload hard limit (25 MiB).
 pub const STT_MAX_AUDIO_BYTES: usize = 25 * 1024 * 1024;
+const EMPTY_COMMAND_OUTPUT: &str = "STT command produced empty transcript";
 const DEFAULT_OPENAI_STT_BASE: &str = "https://api.openai.com/v1";
 const DEFAULT_GROQ_STT_BASE: &str = "https://api.groq.com/openai/v1";
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct SttSettings {
     /// `stt.enabled` (default `true`): set `false` to bypass automatic voice transcription.
     pub enabled: bool,
@@ -39,6 +41,10 @@ pub struct SttSettings {
     pub command: Vec<String>,
     /// Timeout in seconds for transcription requests (default `60`).
     pub timeout_secs: u64,
+    /// `stt.allow_http`: permit a plain `http://` server that is not on this machine, for a
+    /// private network (default `false`: the key and the recordings would travel unencrypted).
+    #[serde(default)]
+    pub allow_http: bool,
 }
 
 impl Default for SttSettings {
@@ -54,6 +60,7 @@ impl Default for SttSettings {
             language: None,
             command: Vec::new(),
             timeout_secs: 60,
+            allow_http: false,
         }
     }
 }
@@ -142,6 +149,9 @@ impl SttSettings {
             language,
             command,
             timeout_secs,
+            allow_http: section
+                .get("allow_http")
+                .is_some_and(|value| crate::config::truthy(value, false)),
         }
     }
 
@@ -162,6 +172,11 @@ impl SttSettings {
                     || self.openai_api_key.is_some()
             }
         }
+    }
+
+    fn uses_command(&self) -> bool {
+        matches!(self.provider.as_str(), "command" | "local")
+            || (self.provider == "auto" && !self.command.is_empty())
     }
 
     fn resolve_http_target(&self) -> Result<(String, Option<String>, String), String> {
@@ -272,14 +287,132 @@ pub async fn transcribe_bytes(
         ));
     }
 
-    let use_command = matches!(settings.provider.as_str(), "command" | "local")
-        || (settings.provider == "auto" && !settings.command.is_empty());
-    if use_command {
+    if settings.uses_command() {
         return transcribe_via_command(settings, bytes, filename).await;
     }
 
+    let (status, resp_bytes) = post_audio(settings, bytes, filename, mime_type, "json").await?;
+    if status != 200 {
+        return Err(http_error(status, &resp_bytes));
+    }
+    if let Ok(json) = serde_json::from_slice::<Value>(&resp_bytes) {
+        if let Some(text) = json.get("text").and_then(Value::as_str) {
+            return Ok(text.trim().to_owned());
+        }
+    }
+    let plain = String::from_utf8_lossy(&resp_bytes).trim().to_owned();
+    if plain.is_empty() {
+        return Err("STT returned an empty transcript".to_owned());
+    }
+    Ok(plain)
+}
+
+/// A piece of speech; the times are seconds from the start of the sound.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Segment {
+    pub start: f64,
+    pub end: f64,
+    pub text: String,
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct Transcript {
+    pub text: String,
+    /// `None` when the server gives no times.
+    pub segments: Option<Vec<Segment>>,
+}
+
+/// Transcribe one WAV chunk of a long recording, trying again after temporary failures.
+pub(crate) async fn transcribe_wav(
+    settings: &SttSettings,
+    wav: &[u8],
+    times: bool,
+) -> Result<Transcript, String> {
+    if settings.uses_command() {
+        let text = transcribe_via_command(settings, wav, "speech.wav").await;
+        // A quiet chunk is no reason to give up on the recording.
+        let text = text.or_else(|e| match e.as_str() {
+            EMPTY_COMMAND_OUTPUT => Ok(String::new()),
+            _ => Err(e),
+        })?;
+        return Ok(Transcript {
+            text,
+            segments: None,
+        });
+    }
+    let mut format = if times { "verbose_json" } else { "json" };
+    let mut delays = [2, 5].into_iter();
+    loop {
+        let reply = post_audio(settings, wav, "speech.wav", "audio/wav", format).await;
+        let error = match reply {
+            Ok((200, body)) => return parse_transcript(&body),
+            // Some servers and models know only `json`.
+            Ok((400 | 415 | 422, _)) if format == "verbose_json" => {
+                format = "json";
+                continue;
+            }
+            Ok((status, body)) => {
+                let error = http_error(status, &body);
+                if status != 429 && status < 500 {
+                    return Err(error);
+                }
+                error
+            }
+            Err(error) => error,
+        };
+        match delays.next() {
+            Some(delay) => tokio::time::sleep(Duration::from_secs(delay)).await,
+            None => return Err(error),
+        }
+    }
+}
+
+fn parse_transcript(body: &[u8]) -> Result<Transcript, String> {
+    let Ok(json) = serde_json::from_slice::<Value>(body) else {
+        return Ok(Transcript {
+            text: String::from_utf8_lossy(body).trim().to_owned(),
+            segments: None,
+        });
+    };
+    let text = json["text"].as_str().map(str::trim).map(str::to_owned);
+    let segments = json["segments"].as_array().and_then(|items| {
+        let parsed: Option<Vec<Segment>> = items
+            .iter()
+            .map(|item| {
+                Some(Segment {
+                    start: item["start"].as_f64()?,
+                    end: item["end"].as_f64()?,
+                    text: item["text"].as_str()?.to_owned(),
+                })
+            })
+            .collect();
+        // An empty list beside a text means that the server has no times to give.
+        parsed.filter(|s| !s.is_empty() || text.as_deref().unwrap_or_default().is_empty())
+    });
+    if text.is_none() && segments.is_none() {
+        return Err("the STT server's answer has no text".to_owned());
+    }
+    Ok(Transcript {
+        text: text.unwrap_or_default(),
+        segments,
+    })
+}
+
+fn http_error(status: u16, body: &[u8]) -> String {
+    let snippet: String = String::from_utf8_lossy(body).chars().take(300).collect();
+    format!("STT endpoint returned HTTP {status}: {snippet}")
+}
+
+/// Send a file; the status (200 for every success) and the body without the key.
+async fn post_audio(
+    settings: &SttSettings,
+    bytes: &[u8],
+    filename: &str,
+    mime_type: &str,
+    response_format: &str,
+) -> Result<(u16, Vec<u8>), String> {
     let (base_url, api_key, model) = settings.resolve_http_target()?;
-    validate_stt_url(&base_url)?;
+    validate_stt_url(&base_url, settings.allow_http)?;
     let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
 
     let (boundary, body) = build_multipart_body(
@@ -288,6 +421,7 @@ pub async fn transcribe_bytes(
         mime_type,
         &model,
         settings.language.as_deref(),
+        response_format,
     );
 
     let client = reqwest::Client::builder()
@@ -321,26 +455,11 @@ pub async fn transcribe_bytes(
         .bytes()
         .await
         .map_err(|e| format!("STT response read failed: {}", redact(e.to_string())))?;
-    if !status.is_success() {
-        let preview = String::from_utf8_lossy(&resp_bytes);
-        let snippet: String = preview.chars().take(300).collect();
-        return Err(format!(
-            "STT endpoint returned HTTP {}: {}",
-            status.as_u16(),
-            redact(snippet)
-        ));
+    if status.is_success() {
+        return Ok((200, resp_bytes.to_vec()));
     }
-
-    if let Ok(json) = serde_json::from_slice::<Value>(&resp_bytes) {
-        if let Some(text) = json.get("text").and_then(Value::as_str) {
-            return Ok(text.trim().to_owned());
-        }
-    }
-    let plain = String::from_utf8_lossy(&resp_bytes).trim().to_owned();
-    if plain.is_empty() {
-        return Err("STT returned an empty transcript".to_owned());
-    }
-    Ok(plain)
+    let text = redact(String::from_utf8_lossy(&resp_bytes).into_owned());
+    Ok((status.as_u16(), text.into_bytes()))
 }
 
 async fn transcribe_via_command(
@@ -399,23 +518,23 @@ async fn transcribe_via_command(
     }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     if text.is_empty() {
-        return Err("STT command produced empty transcript".to_owned());
+        return Err(EMPTY_COMMAND_OUTPUT.to_owned());
     }
     Ok(text)
 }
 
-fn validate_stt_url(raw: &str) -> Result<(), String> {
+fn validate_stt_url(raw: &str, allow_http: bool) -> Result<(), String> {
     let parsed =
         reqwest::Url::parse(raw).map_err(|e| format!("invalid STT base_url {raw:?}: {e}"))?;
     match parsed.scheme() {
         "https" => Ok(()),
         "http" => {
             let host = parsed.host_str().unwrap_or("");
-            if matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") {
+            if allow_http || matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]") {
                 Ok(())
             } else {
                 Err(format!(
-                    "STT base_url must use https:// (http:// only allowed on loopback, got {raw:?})"
+                    "STT base_url must use https:// (http:// only allowed on loopback or with `stt.allow_http: true`, got {raw:?})"
                 ))
             }
         }
@@ -468,6 +587,7 @@ fn build_multipart_body(
     mime_type: &str,
     model: &str,
     language: Option<&str>,
+    response_format: &str,
 ) -> (String, Vec<u8>) {
     let boundary = format!(
         "----HermesSttBoundary{:x}",
@@ -484,7 +604,7 @@ fn build_multipart_body(
         );
     };
     push_field("model", model);
-    push_field("response_format", "json");
+    push_field("response_format", response_format);
     if let Some(lang) = language.filter(|l| !l.trim().is_empty()) {
         push_field("language", lang.trim());
     }
@@ -509,9 +629,11 @@ mod tests {
 
     #[test]
     fn stt_validates_https_and_sanitizes_filenames() {
-        assert!(validate_stt_url("https://api.openai.com/v1").is_ok());
-        assert!(validate_stt_url("http://127.0.0.1:8080/v1").is_ok());
-        assert!(validate_stt_url("http://remote.example.com/v1").is_err());
+        assert!(validate_stt_url("https://api.openai.com/v1", false).is_ok());
+        assert!(validate_stt_url("http://127.0.0.1:8080/v1", false).is_ok());
+        assert!(validate_stt_url("http://remote.example.com/v1", false).is_err());
+        assert!(validate_stt_url("http://broker:8081/v1", true).is_ok());
+        assert!(validate_stt_url("ftp://broker/v1", true).is_err());
         assert_eq!(sanitize_filename("../voice note\".ogg"), "voice_note_.ogg");
     }
 
@@ -576,6 +698,7 @@ mod tests {
             language: Some("ru".to_owned()),
             command: Vec::new(),
             timeout_secs: 15,
+            allow_http: false,
         };
         let transcript = transcribe_bytes(&settings, b"FAKE_OGG_BYTES", "voice.ogg", "audio/ogg")
             .await
@@ -665,6 +788,7 @@ mod tests {
                 language: None,
                 command: Vec::new(),
                 timeout_secs: 15,
+                allow_http: false,
             };
             let transcript = transcribe_bytes(&settings, b"OGG", "voice.ogg", "audio/ogg")
                 .await
@@ -672,5 +796,70 @@ mod tests {
             assert_eq!(transcript, "ok");
         }
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn chunks_get_times_or_fall_back_to_text() {
+        let answers = [
+            // A server without `verbose_json`, then one that is busy for a moment.
+            ("400 Bad Request", r#"{"error":"response_format"}"#),
+            ("200 OK", r#"{"text":" только текст "}"#),
+            ("503 Service Unavailable", "busy"),
+            (
+                "200 OK",
+                r#"{"text":"a","segments":[{"start":0,"end":1.5,"text":" a"}]}"#,
+            ),
+            ("401 Unauthorized", "bad test-stt-key"),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut formats = Vec::new();
+            for (status, reply) in answers {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"--\r\n") {
+                    let mut buffer = [0; 4096];
+                    let read = stream.read(&mut buffer).await.unwrap();
+                    assert!(read > 0);
+                    request.extend(&buffer[..read]);
+                }
+                let request = String::from_utf8_lossy(&request).into_owned();
+                formats.push(request.contains("\r\n\r\nverbose_json\r\n"));
+                let head = format!("HTTP/1.1 {status}\r\nContent-Length: {}", reply.len());
+                let answer = format!("{head}\r\nConnection: close\r\n\r\n{reply}");
+                stream.write_all(answer.as_bytes()).await.unwrap();
+            }
+            formats
+        });
+        let settings = SttSettings {
+            provider: "custom".to_owned(),
+            base_url: Some(format!("http://{addr}/v1")),
+            api_key: Some("test-stt-key".to_owned()),
+            ..SttSettings::default()
+        };
+        let first = transcribe_wav(&settings, b"RIFF", true).await.unwrap();
+        assert_eq!(
+            (first.text.as_str(), first.segments),
+            ("только текст", None)
+        );
+        let second = transcribe_wav(&settings, b"RIFF", true).await.unwrap();
+        assert_eq!(second.segments.unwrap()[0].end, 1.5);
+        let error = transcribe_wav(&settings, b"RIFF", false).await.unwrap_err();
+        assert!(
+            error.contains("401") && !error.contains("test-stt-key"),
+            "{error}"
+        );
+        assert_eq!(server.await.unwrap(), [true, false, true, true, false]);
+
+        let quiet = parse_transcript(br#"{"text":"","segments":[]}"#).unwrap();
+        assert_eq!(quiet.segments, Some(Vec::new()));
+        assert_eq!(
+            parse_transcript(br#"{"text":"x","segments":[]}"#)
+                .unwrap()
+                .segments,
+            None
+        );
+        assert!(parse_transcript(br#"{"error":"x"}"#).is_err());
     }
 }
