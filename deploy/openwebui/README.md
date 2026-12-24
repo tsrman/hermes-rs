@@ -10,45 +10,90 @@ Open WebUI ─ pipe.py ─► broker.py ─► контейнер hsr польз
 
 - **`pipe.py`** — функция Open WebUI, видна в списке моделей. Передаёт брокеру вложения и вопрос, возвращает ответ и ссылки на созданные или изменённые файлы.
 - **`broker.py`** запускает и удаляет контейнеры, хранит ключ провайдера и подставляет его в запросы модели. В контейнеры этот ключ не попадает.
+- **`loader.js`** — скрипт для страницы Open WebUI: файлы для hsr сохраняются без разбора для RAG.
 - **`compose.hsr.yaml`** добавляет брокер к существующему `docker-compose.yml`.
 
 ## Установка
 
-1. Скопируйте этот каталог под именем `hsr` рядом с `docker-compose.yml` Open WebUI. Сервис Open WebUI должен называться `open-webui`; иначе поправьте имя в `compose.hsr.yaml`.
-2. Образы скачаются сами: `ghcr.io/tsrman/hermes-rs:latest-embedded` для песочниц и `ghcr.io/tsrman/hermes-rs:latest-broker` для брокера (публикуется в релизах после `v0.7.61`). Чтобы закрепить версию, укажите в `.env` одинаковую для обоих: `HSR_IMAGE=…:X.Y.Z-embedded` и `HSR_BROKER_IMAGE=…:X.Y.Z-broker`. Свой брокер собирается из этого каталога командой `up -d --build`, свой образ `hsr` — в корне репозитория:
+Нужны Docker 28 или новее, Docker Compose и Open WebUI, запущенный через `docker compose`. Все команды выполняйте в каталоге с `docker-compose.yml` Open WebUI.
 
-   ```bash
-   docker build --build-arg HSR_FEATURES=embedded-python -t hermes-rs:embedded .   # HSR_IMAGE=hermes-rs:embedded
-   ```
-3. Добавьте в `.env` рядом с `docker-compose.yml`:
-
-   ```bash
-   HSR_BROKER_SECRET=      # openssl rand -hex 32
-   HSR_UPSTREAM_BASE_URL=  # OpenAI-совместимый адрес, оканчивается на /v1
-   HSR_UPSTREAM_API_KEY=
-   HSR_UPSTREAM_MODEL=     # модель с поддержкой вызова инструментов
-   ```
-4. Запустите (контейнер Open WebUI будет пересоздан, предупредите пользователей):
-
-   ```bash
-   docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml up -d
-   docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml logs hsr-broker   # ждём "ready"
-   ```
-5. В Open WebUI: **Admin Panel → Functions → New Function**, вставьте `pipe.py`, сохраните и включите.
-6. В **Admin Panel → Settings → Models** откройте новую модель:
-   - выдайте доступ нужной группе;
-   - выключите возможность **File Context**, иначе Open WebUI будет дополнительно искать по вложениям и тратить на это запросы.
-7. В **Admin Panel → Settings → Interface** выберите обычную модель для служебных задач. Для заголовков и тегов песочница не запускается.
-
-### Обновление
-
-Образы с тегом `latest-*` сами не обновляются. Скачайте новые, пересоздайте брокер и вставьте в Open WebUI новый `pipe.py`:
+**1. Скопируйте файлы.** Возьмите этот каталог из репозитория и положите рядом под именем `hsr`:
 
 ```bash
-docker pull ghcr.io/tsrman/hermes-rs:latest-embedded
-docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml pull hsr-broker
-docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml up -d
+git clone --depth 1 https://github.com/tsrman/hermes-rs.git /tmp/hermes-rs
+cp -r /tmp/hermes-rs/deploy/openwebui ./hsr
 ```
+
+Сервис Open WebUI в `docker-compose.yml` должен называться `open-webui`. Если имя другое, поправьте его в `hsr/compose.hsr.yaml`.
+
+**2. Добавьте настройки в `.env`** рядом с `docker-compose.yml`:
+
+```bash
+HSR_BROKER_SECRET=      # результат команды: openssl rand -hex 32
+HSR_UPSTREAM_BASE_URL=  # OpenAI-совместимый адрес, оканчивается на /v1
+HSR_UPSTREAM_API_KEY=
+HSR_UPSTREAM_MODEL=     # модель с поддержкой вызова инструментов; для сканов и картинок — ещё и изображений
+# HSR_UPSTREAM_CA_FILE=./corp-ca.pem   # если у сервера API корпоративный сертификат
+```
+
+Остальные настройки — в разделе «Настройки».
+
+**3. Запустите.** Контейнер Open WebUI будет пересоздан, предупредите пользователей:
+
+```bash
+docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml up -d
+docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml logs -f hsr-broker
+```
+
+Дождитесь в логе строки `ready`. Первый запуск дольше: скачиваются образы. Дальше всегда указывайте оба файла `-f`, иначе Open WebUI запустится без брокера.
+
+**4. Добавьте функцию.** В Open WebUI: **Admin Panel → Functions → New Function**. Вставьте содержимое `hsr/pipe.py`, укажите идентификатор `hsr_files`, сохраните и включите функцию. Подойдёт и `hsr`; любой другой впишите в `MODELS` в `hsr/loader.js` и перезапустите Open WebUI. Узнать идентификатор можно в списке моделей чата: наведите курсор на название, он появится в скобках.
+
+**5. Настройте модель.** В **Admin Panel → Settings → Models** откройте появившуюся модель:
+
+- выдайте доступ нужной группе;
+- выключите возможность **File Context**, иначе Open WebUI будет дополнительно искать по вложениям и тратить на это запросы.
+
+**6. Выберите модель для служебных задач.** В **Admin Panel → Settings → Interface** укажите обычную модель: заголовки и теги чатов песочница не создаёт.
+
+**7. Проверьте.** Откройте обычный (не временный) чат с новой моделью, приложите небольшой файл и попросите: «Сделай из этого файла Excel». В ответе должна быть ссылка на готовый файл. Затем отправьте `/files`: в списке будут вложение и результат.
+
+### Версии образов
+
+По умолчанию используются `latest-embedded` для песочниц и `latest-broker` для брокера. Чтобы закрепить версию, укажите в `.env` одинаковую для обоих:
+
+```bash
+HSR_IMAGE=ghcr.io/tsrman/hermes-rs:X.Y.Z-embedded
+HSR_BROKER_IMAGE=ghcr.io/tsrman/hermes-rs:X.Y.Z-broker
+```
+
+Собрать образы самостоятельно: брокер — командой `up -d --build` вместо `up -d`; `hsr` — в корне репозитория, затем `HSR_IMAGE=hermes-rs:embedded`:
+
+```bash
+docker build --build-arg HSR_FEATURES=embedded-python -t hermes-rs:embedded .
+```
+
+## Обновление
+
+Обновляйте всё вместе: образы, файлы в `hsr` и функцию. Перезапуск прервёт текущие запросы, файлы пользователей сохранятся.
+
+1. Если вы меняли файлы в `hsr`, сохраните свои правки. Затем замените файлы новыми:
+
+   ```bash
+   rm -rf /tmp/hermes-rs && git clone --depth 1 https://github.com/tsrman/hermes-rs.git /tmp/hermes-rs
+   cp /tmp/hermes-rs/deploy/openwebui/* ./hsr/
+   ```
+2. Скачайте образы и пересоздайте контейнеры. Если версия закреплена в `.env`, сначала поменяйте её там, а в первой команде укажите свой тег:
+
+   ```bash
+   docker pull ghcr.io/tsrman/hermes-rs:latest-embedded
+   docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml pull hsr-broker
+   docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml up -d
+   docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml restart open-webui
+   ```
+
+   Последняя команда нужна, если изменился `loader.js`: Open WebUI читает его только при запуске.
+3. В **Admin Panel → Functions** откройте функцию, замените код содержимым нового `hsr/pipe.py` и сохраните.
 
 ## Как пользоваться
 
@@ -91,6 +136,15 @@ docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml up -d
 
 Память хоста берите с запасом: `HSR_MAX_CONTAINERS × HSR_MEMORY_MB`.
 
+### Разбор файлов для RAG
+
+Open WebUI извлекает текст и строит эмбеддинги для каждого загруженного в чат файла, какая бы модель ни была выбрана, и настройки для отдельной модели у него нет. `loader.js` отключает это, если в чате выбрана только модель hsr или модель из Workspace на её основе. Для остальных моделей, баз знаний и каналов ничего не меняется.
+
+- Если переключить чат с hsr на обычную модель, она не увидит содержимое уже загруженных файлов: приложите их заново.
+- На файлы для hsr не действует список разрешённых расширений Open WebUI: он проверяется при разборе. Ограничение размера действует.
+- Скрипт опирается на устройство страницы Open WebUI 0.12.5. После обновления Open WebUI проверьте его командой из раздела «Проверка» с `--browser`. Если страница изменилась, файлы просто будут разбираться, как раньше.
+- Чтобы вернуть разбор, уберите строку с `loader.js` из `compose.hsr.yaml`. Если у вас уже есть свой `loader.js`, объедините файлы.
+
 ### Корпоративный сертификат CA
 
 Если сертификат сервера API выпущен внутренним центром сертификации, положите сертификат этого центра рядом с `docker-compose.yml` и укажите его в `.env`:
@@ -115,9 +169,25 @@ HSR_UPSTREAM_CA_FILE=./corp-ca.pem
 - Квота папки проверяется каждые 5 секунд, а не файловой системой: за это время её можно превысить.
 - Копии результатов хранятся и в Open WebUI. Команды `/delete` и `/clear` их не затрагивают.
 
+## Если что-то не работает
+
+Сначала посмотрите лог: `docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml logs --tail 100 hsr-broker`.
+
+| Что видно | Что проверить |
+|---|---|
+| «Функция не настроена: не задан HSR_BROKER_SECRET» | Open WebUI запущен без `-f hsr/compose.hsr.yaml` или секрет короче 32 символов |
+| «Сервис работы с файлами недоступен» | брокер не запущен; причина — в конце его лога |
+| «Модель или инструмент вернули ошибку» | строка `run failed` в логе: `401` — неверный ключ провайдера, `502` — нет связи с провайдером |
+| В логе `CERTIFICATE_VERIFY_FAILED` | нужен `HSR_UPSTREAM_CA_FILE` |
+| «Все места заняты» | увеличьте `HSR_MAX_CONTAINERS`, если на хосте есть память |
+| «Рабочая папка заполнена» | удалите лишнее: `/files`, `/delete`, `/clear` |
+| «Во временном чате Open WebUI не передаёт сам файл» | откройте обычный чат и приложите файл там |
+| Файлы для hsr всё равно разбираются для RAG | идентификатор функции есть в `MODELS` в `loader.js`; Open WebUI перезапущен; страница обновлена через Ctrl+F5; выбрана только модель hsr |
+
 ## Ограничения
 
 - Один брокер на один Docker-хост. Перезапуск брокера прерывает текущие запросы; файлы сохраняются.
+- Во временном чате Open WebUI не передаёт сам файл, только текст из него; Pipe попросит открыть обычный чат.
 - Текст ответа появляется по мере генерации, если образ `hsr` новее `v0.7.60`; со старым образом ответ приходит целиком.
 - Рабочие папки хранятся бессрочно и не удаляются автоматически, в том числе после удаления пользователя.
 - Удалённое вложение появится снова, если продолжить чат, к которому оно приложено.
@@ -137,4 +207,5 @@ HSR_UPSTREAM_CA_FILE=./corp-ca.pem
 
 ```bash
 python3 -m compat.openwebui_e2e --hsr-image hermes-rs:embedded
+python3 -m compat.openwebui_e2e --hsr-image hermes-rs:embedded --browser   # страница чата в Chromium
 ```

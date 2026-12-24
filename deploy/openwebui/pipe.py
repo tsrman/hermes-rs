@@ -2,7 +2,7 @@
 title: Работа с файлами (hsr)
 description: Runs hsr in a private sandbox of the current user and returns the files it made.
 required_open_webui_version: 0.12.0
-version: 0.2.0
+version: 0.3.0
 """
 
 # Open WebUI Pipe for the hsr broker. Tested with Open WebUI 0.12.5.
@@ -54,6 +54,11 @@ def text_of(content) -> str:
     return "\n".join(
         p.get("text", "") for p in parts if isinstance(p, dict) and p.get("type") == "text"
     )
+
+
+def without_file_tags(text: str) -> str:
+    """Drop the list of attachments that Open WebUI puts before a message: hsr has its own."""
+    return re.sub(r"\A<attached_files>\n.*?\n</attached_files>\n\n", "", text, flags=re.DOTALL)
 
 
 def size_of(size: int) -> str:
@@ -135,6 +140,14 @@ class Pipe:
 
     async def _attach(self, http, request, user_id: str, files: list) -> list[str]:
         """Copy the chat's attachments into the workspace; the broker skips those already there."""
+        # A temporary chat extracts the text in the browser and never uploads the file itself.
+        lost = [f for f in files if f.get("type") == "text" and "content" in f and not f.get("url")]
+        if lost:
+            names = ", ".join(f"«{markdown_text(f.get('name') or 'file')}»" for f in lost)
+            raise PipeError(
+                f"Во временном чате Open WebUI не передаёт сам файл: {names}. "
+                "Откройте обычный чат и приложите файл там."
+            )
         paths = []
         for item in files:
             if item.get("type") not in ("file", "image"):
@@ -285,10 +298,11 @@ class Pipe:
             return
         # The raw prompt: with "File Context" on, the message itself also carries retrieved text.
         prompt = metadata.get("base_user_prompt") or text_of(turns[last].get("content"))
+        prompt = without_file_tags(prompt)
         history = [
             {"role": m["role"], "content": text}
             for m in turns[:last]
-            if (text := text_of(m.get("content")).strip())
+            if (text := without_file_tags(text_of(m.get("content"))).strip())
         ]
         limit = self.valves.history_messages
         history = history[-limit:] if limit > 0 else []
