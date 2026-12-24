@@ -197,6 +197,9 @@ def checks(project: str, port: int) -> None:
         expect("xlsx is valid", alice.call("GET", links["result.xlsx"])[1][:2] == b"PK")
         expect("another user cannot download", bob.call("GET", text_link)[0] == 404)
 
+    offered = {t["function"]["name"] for t in last_request()["tools"]}
+    expect("scans can be read", "vision_analyze" in offered, offered)
+
     # Users are separated, and the provider key is not in the sandbox.
     probe = (
         "import glob, os\nfound = []\n"
@@ -319,6 +322,10 @@ def checks(project: str, port: int) -> None:
     bob.ask("/delete big.bin")
     bob.cells("print('FREE', 6 * 7)")
     expect("works after cleaning", "FREE 42" in last_results(), last_results())
+
+    argv = ["docker", "logs", f"{project}-hsr-broker-1"]
+    logs = subprocess.run(argv, capture_output=True, text=True).stderr
+    expect("the broker log has no tracebacks", "Traceback" not in logs, logs[-3000:])
 
     # An idle sandbox goes away and the files stay.
     deadline = time.monotonic() + 60

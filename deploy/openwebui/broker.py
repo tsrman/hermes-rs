@@ -100,7 +100,7 @@ class Settings:
         self.max_containers = env_int("HSR_MAX_CONTAINERS", 30)
         self.idle_seconds = env_int("HSR_IDLE_SECONDS", 900)
         self.run_seconds = env_int("HSR_RUN_SECONDS", 900)
-        self.max_model_calls = env_int("HSR_MAX_MODEL_CALLS_PER_RUN", 60)
+        self.max_model_calls = env_int("HSR_MAX_MODEL_CALLS_PER_RUN", 200)
         self.memory_mb = env_int("HSR_MEMORY_MB", 512)
         self.cpus = float(os.environ.get("HSR_CPUS") or 1)
         self.pids = env_int("HSR_PIDS", 128)
@@ -493,12 +493,16 @@ class Broker:
             model["context_length"] = self.settings.context_length
         config = {
             "model": model,
-            "platform_toolsets": {"api_server": ["file", "code_execution"]},
+            # `vision` reads scans and pictures with the same model, through this broker.
+            "platform_toolsets": {"api_server": ["file", "code_execution", "vision"]},
             "code_execution": {
                 "python_engine": "embedded",
                 "read_scope": "workspace",
                 # Less than the container has: a hungry cell ends its kernel, not the sandbox.
                 "max_memory_mb": max(self.settings.memory_mb * 3 // 4, 128),
+                # A cell that reads a long scan makes one call and several seconds per page.
+                "max_tool_calls": max(self.settings.max_model_calls, 50),
+                "timeout": min(self.settings.run_seconds, 600),
             },
             "approvals": {"edits": "off"},
         }
@@ -886,6 +890,15 @@ async def halt(broker: Broker, user: User, run_url: str, headers: dict) -> None:
         await broker.destroy(user)
 
 
+async def delivered(write) -> bool:
+    """False when the sandbox has gone: `hsr` hangs up right after the last event it needs."""
+    try:
+        await write
+    except aiohttp.ClientConnectionResetError:
+        return False
+    return True
+
+
 async def model_completions(request: web.Request) -> web.StreamResponse:
     """Forward a sandbox's model request with the real key and the configured model."""
     broker = request.app[broker_key]
@@ -920,8 +933,9 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
         response = web.StreamResponse(status=upstream.status, headers=kept)
         await response.prepare(request)
         async for chunk in upstream.content.iter_any():
-            await response.write(chunk)
-        await response.write_eof()
+            if not await delivered(response.write(chunk)):
+                return response
+        await delivered(response.write_eof())
         return response
 
 
