@@ -80,6 +80,43 @@ def main(address: str, token: str) -> None:
         except Exception:
             listed = False
         check("browser: a command with an attachment", listed, page.inner_text("body"))
+        # Questions of the model: a choice, a typed answer after the run limit, and a closed form.
+        ask = {"questions": [
+            {"question": "По какому столбцу считать?", "choices": ["Сумма", "Количество"]},
+            {"question": "За какой год?"},
+        ]}
+        send(json.dumps({"cells": [ask, "open('asked.txt', 'w').write('x')"]}))
+
+        def shown(locator, seconds: int = 30) -> bool:
+            try:
+                locator.last.wait_for(timeout=seconds * 1000)
+                return True
+            except Exception:
+                return False
+
+        option = page.get_by_role("button", name="Количество")
+        typed = page.get_by_placeholder("Type your answer")
+        offered = shown(option)
+        if offered:
+            option.last.click()
+        check("browser: a question with choices", offered and shown(page.get_by_text("За какой год?")),
+              page.inner_text("body"))
+        page.wait_for_timeout(18_000)  # longer than HSR_RUN_SECONDS
+        typed.last.fill("2025")
+        page.get_by_role("button", name="Submit answers").last.click()
+        check("browser: the run goes on after a late answer",
+              shown(page.get_by_role("link", name="asked.txt")), page.inner_text("body"))
+        quotes = page.locator("blockquote").all_inner_texts()
+        check("browser: questions and answers stay in the chat",
+              any("Количество" in q for q in quotes) and any("2025" in q for q in quotes), quotes)
+        page.wait_for_timeout(1500)
+        send(json.dumps({"cells": [{"questions": [{"question": "Ещё вопрос?"}]}]}))
+        asked = shown(typed)
+        if asked:
+            page.get_by_role("button", name="Cancel").last.click()
+        check("browser: a closed form skips the question",
+              asked and shown(page.get_by_text("без ответа")), page.inner_text("body"))
+        page.wait_for_timeout(1500)
         choose("plain")
         upload("switched to another model", True)
         choose("hsr_files")
