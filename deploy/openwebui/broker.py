@@ -221,6 +221,7 @@ class User:
     running: bool = False
     model_calls: int = 0
     audio_requests: int = 0
+    model_status: int = 0  # of the last answer
     question: dict | None = None
     last_used: float = field(default_factory=time.monotonic)
 
@@ -550,6 +551,8 @@ class Broker:
                 "timeout": min(self.settings.run_seconds, 600),
             },
             "approvals": {"edits": "off"},
+            # Pauses of 2, 4, 8, 16 and 32 seconds outlast a limit per minute.
+            "agent": {"api_max_retries": 6},
         }
         if self.settings.stt_url:
             config["stt"] = {
@@ -851,6 +854,7 @@ async def create_run(request: web.Request) -> web.StreamResponse:
     if user.running:
         raise Refused(409, "Предыдущий запрос ещё выполняется. Дождитесь его окончания.")
     user.running, user.model_calls, user.audio_requests = True, 0, 0
+    user.model_status = 0
     try:
         async with user.lock:
             sandbox = await broker.ensure(user)
@@ -1025,6 +1029,11 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
         if final["event"] == "run.failed":
             log.error("run failed: %s", str(final.get("error"))[:500])
             problem = "Модель или инструмент вернули ошибку. Попробуйте ещё раз."
+            if user.model_status == 429:
+                problem = (
+                    "Сервер модели перегружен: превышен лимит запросов. Файлы сохранены. "
+                    "Подождите пару минут и напишите «продолжай»."
+                )
     elif not problem:
         problem = "Песочница прервала работу (возможно, не хватило памяти)."
     await send(
@@ -1096,8 +1105,16 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
             for k in ("Content-Type", "Retry-After")
             if k in upstream.headers
         }
+        user.model_status = upstream.status
         response = web.StreamResponse(status=upstream.status, headers=kept)
         await response.prepare(request)
+        if upstream.status >= 400:
+            said = await upstream.read()
+            text = said[:300].decode(errors="replace")
+            if s.upstream_key:
+                text = text.replace(s.upstream_key, "***")
+            log.warning("model server: HTTP %s: %s", upstream.status, text)
+            await delivered(response.write(said))
         async for chunk in upstream.content.iter_any():
             if not await delivered(response.write(chunk)):
                 return response

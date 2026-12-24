@@ -758,6 +758,8 @@ pub(super) fn context_overflow_body(body: &[u8]) -> bool {
         || error.pointer("/error/type").and_then(Value::as_str) == Some("request_too_large")
 }
 
+/// Whether a 429 may pass by itself. Gateways word it in many ways, so only an answer that says
+/// the money or a long quota has run out is final.
 pub(super) async fn is_transient_rate_limit(
     mut response: reqwest::Response,
 ) -> Result<bool, ProviderError> {
@@ -775,9 +777,8 @@ pub(super) async fn is_transient_rate_limit(
         }
         body.extend_from_slice(&chunk);
     }
-    let Ok(error) = serde_json::from_slice::<Value>(&body) else {
-        return Ok(false);
-    };
+    let error = serde_json::from_slice::<Value>(&body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
     let code = error
         .pointer("/error/code")
         .or_else(|| error.get("code"))
@@ -807,18 +808,11 @@ pub(super) async fn is_transient_rate_limit(
     let message = error
         .pointer("/error/message")
         .or_else(|| error.get("message"))
-        .and_then(Value::as_str)
+        .or_else(|| error.get("error"))
+        .unwrap_or(&error)
+        .as_str()
         .unwrap_or("")
         .to_ascii_lowercase();
-    let rate_signals = [
-        "rate limit",
-        "rate_limit",
-        "too many requests",
-        "throttled",
-        "requests per minute",
-        "tokens per minute",
-        "throttling",
-    ];
     let billing_signals = [
         "insufficient credits",
         "insufficient_quota",
@@ -861,16 +855,10 @@ pub(super) async fn is_transient_rate_limit(
     let has_reset = has_reset_header
         || has_reset_field
         || reset_words.iter().any(|word| message.contains(word));
-    if !has_reset
-        && billing_signals
+    Ok(has_reset
+        || !billing_signals
             .iter()
-            .any(|signal| message.contains(signal))
-    {
-        return Ok(false);
-    }
-    Ok(code == "rate_limit_exceeded"
-        || has_reset
-        || rate_signals.iter().any(|signal| message.contains(signal)))
+            .any(|signal| message.contains(signal)))
 }
 
 #[cfg(test)]

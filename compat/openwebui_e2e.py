@@ -232,6 +232,13 @@ def checks(project: str, port: int) -> None:
     offered = {t["function"]["name"] for t in last_request()["tools"]}
     expect("scans can be read", "vision_analyze" in offered, offered)
 
+    # A rate limit is waited out; when it lasts, the person is told what to do.
+    refused = {"cells": ["print('after the limit')"], "refuse": 5}
+    alice.ask(json.dumps(refused))
+    expect("a rate limit is waited out", "after the limit" in last_results(), last_results())
+    answer = alice.ask(json.dumps(refused | {"refuse": 99}))
+    expect("a lasting rate limit is explained", "лимит запросов" in answer, answer)
+
     # A video becomes a Word document with the spoken text and pictures.
     file_id = alice.upload("запись.avi", make_video())
     answer = alice.cells(

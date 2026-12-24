@@ -193,7 +193,9 @@ async fn reports_rate_limit_status() {
         "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             .to_owned(),
     );
-    let provider = OpenAiProvider::new(&base, "fixture", Duration::from_secs(5)).unwrap();
+    let provider = OpenAiProvider::new(&base, "fixture", Duration::from_secs(5))
+        .unwrap()
+        .with_max_attempts(1);
     let result = provider
         .complete(&json!({"model":"test", "messages":[]}), |_| {})
         .await;
@@ -202,17 +204,21 @@ async fn reports_rate_limit_status() {
 }
 
 #[tokio::test]
-async fn retries_explicit_transient_rate_limit() {
+async fn retries_a_rate_limit_in_any_words() {
+    let refusals = [
+        r#"{"error":{"code":"rate_limit_exceeded","message":"Rate limit exceeded"}}"#,
+        r#"{"error":{"type":"upstream_error","code":429,"message":"upstream busy"}}"#,
+        "<html>Slow down</html>",
+        "",
+    ];
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let handle = thread::spawn(move || {
-        for attempt in 0..2 {
+        for attempt in 0..=refusals.len() {
             let (mut socket, _) = listener.accept().unwrap();
             let mut request = [0; 8192];
             assert!(socket.read(&mut request).unwrap() > 0);
-            let response = if attempt == 0 {
-                let body =
-                    r#"{"error":{"code":"rate_limit_exceeded","message":"Rate limit exceeded"}}"#;
+            let response = if let Some(body) = refusals.get(attempt) {
                 format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 0\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
             } else {
                 ok_response("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
@@ -225,7 +231,8 @@ async fn retries_explicit_transient_rate_limit() {
         "fixture",
         Duration::from_secs(5),
     )
-    .unwrap();
+    .unwrap()
+    .with_max_attempts(5);
     let result = provider
         .complete(&json!({"model":"test", "messages":[]}), |_| {})
         .await
