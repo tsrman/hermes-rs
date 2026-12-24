@@ -232,6 +232,15 @@ def checks(project: str, port: int) -> None:
     offered = {t["function"]["name"] for t in last_request()["tools"]}
     expect("scans can be read", "vision_analyze" in offered, offered)
 
+    # Only a run without progress is stopped, and one that never ends.
+    slow = {"cells": ["print('step')"] * 4, "pause": 6}
+    answer = alice.ask(json.dumps(slow))
+    expect("a slow run that gets on is not stopped", "остановлен" not in answer, answer)
+    answer = alice.ask(json.dumps({"cells": [], "pause": 27}))
+    expect("a stalled run is stopped", "долго не отвечают" in answer, answer)
+    answer = alice.ask(json.dumps(slow | {"cells": slow["cells"] * 3}))
+    expect("an endless run is stopped", "общее время" in answer, answer)
+
     # A rate limit is waited out; when it lasts, the person is told what to do.
     refused = {"cells": ["print('after the limit')"], "refuse": 5}
     alice.ask(json.dumps(refused))
@@ -547,7 +556,8 @@ def main() -> None:
             "HSR_IDLE_SECONDS=20",
             "HSR_WORKSPACE_MB=20",
             # The browser check answers a question later than this.
-            *(["HSR_RUN_SECONDS=15"] if args.browser else []),
+            f"HSR_STALL_SECONDS={15 if args.browser else 20}",
+            f"HSR_RUN_SECONDS={15 if args.browser else 45}",
         ]))
         compose = [
             "docker", "compose", "-p", project, "--project-directory", str(work),
