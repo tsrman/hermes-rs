@@ -287,6 +287,34 @@ def checks(project: str, port: int) -> None:
     alice.ask("/delete result.xlsx")
     expect("/delete", "result.xlsx" not in alice.ask("/files"))
 
+    alice.cells(
+        "import os\nos.makedirs('m/deep', exist_ok=True)\n"
+        "for p in ('a.tmp', 'b.tmp', 'm/c.tmp', 'm/deep/d.tmp', 'm/keep.txt', '[1].tmp', 'x.tmpl'):\n"
+        "    open(p, 'w').write('x')"
+    )
+    listing = alice.ask("/files *.tmp")
+    expect("/files with a mask", "a.tmp" in listing and "m/c.tmp" not in listing, listing)
+    answer = alice.ask("/delete ?.tmp")
+    expect("/delete with a mask", "Удалено файлов: 2" in answer and "b.tmp" in answer, answer)
+    answer = alice.ask("/delete **/*.tmp")
+    listing = alice.ask("/files")
+    expect("/delete in all folders", "Удалено файлов: 3" in answer and ".tmp " not in listing, answer)
+    expect("other files stay", "m/keep.txt" in listing and "x.tmpl" in listing, listing)
+    expect("a mask without matches", "не подходит" in alice.ask("/delete *.tmp"))
+    expect("a mask stays in the workspace", "Удал" not in alice.ask("/delete ../*"))
+    alice.cells(
+        "import os\nfor p in ('t1/x/y', 't2', 'keep/t3'):\n"
+        "    os.makedirs(p, exist_ok=True)\n    open(p + '/f.txt', 'w').write('x')"
+    )
+    listing = alice.ask("/files t*/")
+    expect("/files with folders", "t1/x/y/f.txt" in listing and "keep" not in listing, listing)
+    answer = alice.ask("/delete t*/")
+    expect("/delete with folders", "папок: 2, файлов в них: 2" in answer, answer)
+    answer = alice.ask("/delete m")
+    expect("/delete of a folder", "папок: 1, файлов в них: 1" in answer, answer)
+    listing = alice.ask("/files")
+    expect("other folders stay", "keep/t3/f.txt" in listing and "m/keep.txt" not in listing, listing)
+
     # One run per user; a closed connection stops the run.
     slow = json.dumps({"cells": ["import time\nfor _ in range(600): time.sleep(0.1)"]})
     body = {"model": "hsr_files", "stream": True, "messages": [{"role": "user", "content": slow}]}
@@ -326,6 +354,21 @@ def checks(project: str, port: int) -> None:
     argv = ["docker", "logs", f"{project}-hsr-broker-1"]
     logs = subprocess.run(argv, capture_output=True, text=True).stderr
     expect("the broker log has no tracebacks", "Traceback" not in logs, logs[-3000:])
+
+    # Clearing asks first and touches only the person's own files.
+    bob.cells("import os\nos.makedirs('d')\nopen('d/f.txt', 'w').write('x')\nos.chmod('d', 0o500)")
+    answer = bob.ask("/clear")
+    expect("/clear asks first", "/clear да" in answer and "d/f.txt" in bob.ask("/files"), answer)
+    answer = bob.ask("/clear да")
+    listing = bob.ask("/files")
+    expect("/clear deletes everything", "очищена" in answer and "Файлов нет" in listing, answer)
+    bob.cells("open('new.txt', 'w').write('x')")
+    expect("works after clearing", "new.txt" in bob.ask("/files"))
+    expect("/clear leaves other users alone", "Отчёт" in alice.ask("/files"))
+    user_id = bob.json("GET", "/api/v1/auths/")["id"]
+    argv = ["bash", "-c", "printf '%s\\0%s' \"$1\" \"$2\" | sha256sum | cut -c1-32", "_", project, user_id]
+    volumes = run("docker", "volume", "ls", "-q", "--filter", f"label=hsr-broker.workspace={project}")
+    expect("the volume name in README is right", f"{project}-ws-{run(*argv).strip()}" in volumes, volumes)
 
     # An idle sandbox goes away and the files stay.
     deadline = time.monotonic() + 60

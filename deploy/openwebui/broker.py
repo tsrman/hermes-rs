@@ -2,9 +2,10 @@
 
 Control API (port 8080, called by the Pipe with a short-lived signed JWT):
     PUT    /v1/files/{file_id}/{name}   store an attachment as uploads/<file_id>-<name>
-    GET    /v1/files                    list workspace files
+    GET    /v1/files[?mask=...]         list workspace files
     GET    /v1/files/content?path=...   download one workspace file
-    DELETE /v1/files?path=...           delete one workspace file
+    DELETE /v1/files?path=...           delete a file, a folder, or all that match a mask
+    DELETE /v1/workspace                delete everything the user has
     POST   /v1/runs                     run one turn, answer with NDJSON events
 
 Model API (port 8081, called by the sandboxes with their own random token):
@@ -18,6 +19,7 @@ internal Docker network. State is in memory, so run exactly one broker per Docke
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import hashlib
 import io
 import ipaddress
@@ -227,6 +229,27 @@ def workspace_path(raw: str) -> str:
     return raw
 
 
+def matches(path: str, mask: str) -> bool:
+    """Shell-like: `*` and `?` stay inside one folder, a `**` part is any number of folders."""
+    parts = path.split("/")
+    # reached[i]: the mask read so far fits the first i parts of the path.
+    reached = [True] + [False] * len(parts)
+    for piece in mask.split("/"):
+        if piece == "**":
+            for i in range(len(parts)):
+                reached[i + 1] = reached[i + 1] or reached[i]
+        else:
+            # Brackets are ordinary characters: they are common in file names.
+            literal = piece.replace("[", "[[]")
+            fits = [fnmatch.fnmatchcase(part, literal) for part in parts]
+            reached = [False] + [reached[i] and fits[i] for i in range(len(parts))]
+    return reached[-1]
+
+
+def matching(files, mask: str) -> list[str]:
+    return sorted((path for path in files if matches(path, mask)), key=lambda p: p.split("/"))
+
+
 def upload_name(file_id: str, name: str) -> str:
     if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", file_id):
         raise Refused(400, "invalid file id")
@@ -310,6 +333,9 @@ class Broker:
         self.background.add(task)
         task.add_done_callback(self.background.discard)
         return task
+
+    def volume(self, user: User) -> str:
+        return f"{self.settings.instance}-ws-{user.key}"
 
     def labels(self) -> dict[str, str]:
         return {"hsr-broker.instance": self.settings.instance}
@@ -417,7 +443,7 @@ class Broker:
     async def create(self, user: User) -> Sandbox:
         s = self.settings
         name = f"{s.instance}-{user.key}"
-        volume = f"{s.instance}-ws-{user.key}"
+        volume = self.volume(user)
         api_key, model_token = secrets.token_hex(32), secrets.token_hex(32)
         network, subnet = await self.create_network(name)
         container = ""
@@ -547,13 +573,18 @@ class Broker:
 
     # ---- workspace ----
 
-    async def listing(self, sandbox: Sandbox) -> dict[str, tuple[int, str]]:
+    async def listing(self, sandbox: Sandbox, partial=False) -> dict[str, tuple[int, str]]:
         argv = ["find", WORKSPACE, "-xdev", "-type", "f", "-printf", r"%s\t%T@\t%P\0"]
         _, raw, cut = await self.docker.exec(sandbox.container, argv, MAX_LISTING_BYTES)
         files = parse_listing(raw)
-        if cut or len(files) > MAX_LISTED_FILES:
+        if not partial and (cut or len(files) > MAX_LISTED_FILES):
             raise Refused(507, "В рабочей папке слишком много файлов.")
         return files
+
+    async def folders(self, sandbox: Sandbox) -> list[str]:
+        argv = ["find", WORKSPACE, "-xdev", "-mindepth", "1", "-type", "d", "-printf", r"%P\0"]
+        _, raw, _ = await self.docker.exec(sandbox.container, argv, MAX_LISTING_BYTES)
+        return [name.decode("utf-8", "surrogateescape") for name in raw.split(b"\0")[:-1]]
 
     def over_quota(self, files: dict[str, tuple[int, str]]) -> bool:
         return sum(size for size, _ in files.values()) > self.settings.quota_bytes
@@ -665,9 +696,14 @@ async def list_files(request: web.Request) -> web.Response:
     broker, user = request.app[broker_key], request["user"]
     async with user.lock:
         files = await broker.listing(await broker.ensure(user))
+    shown = sorted(files)
+    if mask := request.query.get("mask"):
+        mask = workspace_path(f"{mask}**" if mask.endswith("/") else mask)
+        shown = await asyncio.to_thread(matching, files, mask)
     return web.json_response(
         {
-            "files": [{"path": p, "size": size} for p, (size, _) in sorted(files.items())],
+            "files": [{"path": p, "size": files[p][0]} for p in shown],
+            "used": sum(size for size, _ in files.values()),
             "quota": broker.settings.quota_bytes,
         }
     )
@@ -711,19 +747,60 @@ async def get_file(request: web.Request) -> web.StreamResponse:
     return response
 
 
-async def delete_file(request: web.Request) -> web.Response:
+async def delete_files(request: web.Request) -> web.Response:
+    """Delete a file, a folder, or all files or (with a slash at the end) folders of a mask."""
     broker, user = request.app[broker_key], request["user"]
-    path = workspace_path(request.query.get("path", ""))
+    raw = request.query.get("path", "")
+    path, only_folders = workspace_path(raw.removesuffix("/")), raw.endswith("/")
+    masked = "*" in path or "?" in path
     if user.running:
         raise Refused(409, "Дождитесь окончания текущего запуска.")
     async with user.lock:
         sandbox = await broker.ensure(user)
-        code, _, _ = await broker.docker.exec(
-            sandbox.container, ["rm", "--", f"{WORKSPACE}/{path}"], 1024
-        )
-    if code != 0:
-        raise Refused(404, "Файл не найден.")
-    return web.json_response({"deleted": path})
+
+        async def remove(*argv: str) -> bool:
+            return (await broker.docker.exec(sandbox.container, ["rm", *argv], 1024))[0] == 0
+
+        if not only_folders and await remove("--", f"{WORKSPACE}/{path}"):
+            return web.json_response({"files": [path], "folders": []})
+        # Also with more files than a listing may have: this is the way to get rid of them.
+        files = await broker.listing(sandbox, partial=True)
+        chosen, folders = [], []
+        if masked and not only_folders:
+            chosen = await asyncio.to_thread(matching, files, path)
+        else:
+            found = await broker.folders(sandbox)
+            if path in found:
+                folders = [path]
+            elif masked:
+                for folder in await asyncio.to_thread(matching, found, path):
+                    # Sorted by parts, so a folder comes right after the one that contains it.
+                    if not folders or not folder.startswith(f"{folders[-1]}/"):
+                        folders.append(folder)
+            inside = tuple(f"{folder}/" for folder in folders)
+            chosen = sorted(p for p in files if p.startswith(inside))
+        if not chosen and not folders:
+            what = "Ничего не подходит под маску." if masked else "Файл или папка не найдены."
+            raise Refused(404, what)
+        # In parts, because the length of a command line is limited.
+        targets = folders or chosen
+        for start in range(0, len(targets), 300):
+            part = (f"{WORKSPACE}/{p}" for p in targets[start : start + 300])
+            if not await remove(*(["-r"] if folders else []), "--", *part):
+                raise Refused(500, "Удалено не всё. Проверьте список: /files")
+    return web.json_response({"files": chosen, "folders": folders})
+
+
+async def clear_workspace(request: web.Request) -> web.Response:
+    """Drop the whole volume: this works whatever it contains. The next request makes a new one."""
+    broker, user = request.app[broker_key], request["user"]
+    if user.running:
+        raise Refused(409, "Дождитесь окончания текущего запуска.")
+    async with user.lock:
+        await broker.destroy(user)
+        await broker.docker.remove(f"/volumes/{broker.volume(user)}")
+    log.info(json.dumps({"event": "workspace.cleared", "user": user.key}))
+    return web.json_response({"cleared": True})
 
 
 async def create_run(request: web.Request) -> web.StreamResponse:
@@ -949,7 +1026,8 @@ async def main() -> None:
     control.router.add_put("/v1/files/{file_id}/{name}", put_file)
     control.router.add_get("/v1/files", list_files)
     control.router.add_get("/v1/files/content", get_file)
-    control.router.add_delete("/v1/files", delete_file)
+    control.router.add_delete("/v1/files", delete_files)
+    control.router.add_delete("/v1/workspace", clear_workspace)
     control.router.add_post("/v1/runs", create_run)
 
     models = web.Application(middlewares=[errors], client_max_size=64 * MB)

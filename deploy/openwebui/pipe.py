@@ -2,7 +2,7 @@
 title: Работа с файлами (hsr)
 description: Runs hsr in a private sandbox of the current user and returns the files it made.
 required_open_webui_version: 0.12.0
-version: 0.1.0
+version: 0.2.0
 """
 
 # Open WebUI Pipe for the hsr broker. Tested with Open WebUI 0.12.5.
@@ -27,7 +27,8 @@ from pydantic import BaseModel, Field
 
 HELP = (
     "Команды: `/files` — список файлов, `/get путь` — скачать файл, "
-    "`/delete путь` — удалить файл."
+    "`/delete путь` — удалить файл или папку, `/clear` — удалить всё. "
+    "Маски: `*.pdf` — в корне, `uploads/*` — в папке, `**/*.pdf` — везде, `tmp*/` — папки."
 )
 INSTRUCTIONS = """You work with the user's files in the current directory, which persists between chats.
 Attachments are in `uploads/`. Do not overwrite them unless the user asks: save results as new files
@@ -198,12 +199,16 @@ class Pipe:
     async def _command(self, http, request, user_id: str, text: str) -> str | None:
         command, _, argument = text.strip().partition(" ")
         argument = argument.strip().strip("`")
-        if command == "/files" and not argument:
-            async with http.get(self._broker("/v1/files"), headers=self._auth(user_id)) as reply:
+        if command == "/files":
+            async with http.get(
+                self._broker("/v1/files"),
+                params={"mask": argument} if argument else {},
+                headers=self._auth(user_id),
+            ) as reply:
                 await self._check(reply)
                 listing = await reply.json()
             files = listing["files"]
-            used = sum(f["size"] for f in files)
+            used = listing.get("used", sum(f["size"] for f in files))
             rows = [f"- {markdown_text(f['path'])} — {size_of(f['size'])}" for f in files[:200]]
             if len(files) > 200:
                 rows.append(f"- … и ещё {len(files) - 200}")
@@ -216,8 +221,37 @@ class Pipe:
                 self._broker("/v1/files"), params={"path": argument}, headers=self._auth(user_id)
             ) as reply:
                 await self._check(reply)
-            return f"Удалён файл {markdown_text(argument)}."
-        return HELP if command in ("/files", "/get", "/delete") else None
+                deleted = await reply.json()
+            files, folders = deleted.get("files", [argument]), deleted.get("folders", [])
+            if not folders and len(files) == 1:
+                return f"Удалён файл {markdown_text(files[0])}."
+            rows = [f"- {markdown_text(path)}/" for path in folders]
+            rows = (rows or [f"- {markdown_text(path)}" for path in files])
+            if len(rows) > 50:
+                rows[50:] = [f"- … и ещё {len(rows) - 50}"]
+            title = f"Удалено папок: {len(folders)}, файлов в них" if folders else "Удалено файлов"
+            return "\n".join([f"{title}: {len(files)}.", "", *rows])
+        if command == "/clear":
+            return await self._clear(http, user_id, argument.lower() == "да")
+        return HELP if command in ("/get", "/delete") else None
+
+    async def _clear(self, http, user_id: str, confirmed: bool) -> str:
+        if confirmed:
+            async with http.delete(
+                self._broker("/v1/workspace"), headers=self._auth(user_id)
+            ) as reply:
+                await self._check(reply)
+            return "Рабочая папка очищена."
+        async with http.get(self._broker("/v1/files"), headers=self._auth(user_id)) as reply:
+            # With too many files there is no listing, and clearing is needed all the more.
+            amount = ""
+            if reply.status == 200:
+                files = (await reply.json())["files"]
+                amount = f" Файлов: {len(files)}, {size_of(sum(f['size'] for f in files))}."
+        return (
+            f"Будут безвозвратно удалены все ваши файлы, включая вложения.{amount}\n\n"
+            "Чтобы подтвердить, отправьте `/clear да`."
+        )
 
     async def pipe(
         self,
