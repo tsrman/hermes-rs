@@ -412,3 +412,125 @@ fn office_tools_reject_protected_paths_and_corrupt_or_oversized_or_zipbomb_archi
         "expected size error, got: {huge_res}"
     );
 }
+
+/// A PNG of the given size; only its header matters here.
+fn png(width: u32, height: u32) -> Vec<u8> {
+    let mut data = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    data.extend(width.to_be_bytes());
+    data.extend(height.to_be_bytes());
+    data.extend([8, 2, 0, 0, 0]);
+    data
+}
+
+fn docx_part(path: &Path, name: &str) -> String {
+    let data = fs::read(path).unwrap();
+    let zip = ZipArchive::from_bytes(&data, "DOCX").unwrap();
+    String::from_utf8(zip.read_entry(name).unwrap()).unwrap()
+}
+
+#[test]
+fn docx_write_embeds_pictures_from_blocks_and_markdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    fs::write(root.join("wide.png"), png(1920, 1080)).unwrap();
+    fs::write(root.join("phone.png"), png(1000, 2000)).unwrap();
+    fs::write(root.join("кадр (1).png"), png(100, 50)).unwrap();
+    // An APP0 segment first, then the frame header: 300 high, 200 wide. The name is misleading.
+    let jpeg = b"\xff\xd8\xff\xe0\x00\x04\x00\x00\xff\xc2\x00\x11\x08\x01\x2c\x00\xc8\x03";
+    fs::write(root.join("photo.png"), jpeg).unwrap();
+
+    let res = docx_write(
+        root,
+        None,
+        &json!({
+            "path": "out.docx",
+            "blocks": [
+                {"type": "image", "path": "wide.png", "caption": "Экран <1> & меню"},
+                {"type": "image", "path": "photo.png", "alt": "Фото \"А\"", "width_cm": 2, "align": "left"},
+                {"type": "image", "path": "phone.png"},
+                {"type": "image", "path": "phone.png", "width_cm": 100},
+                "Текст\n![Второй кадр](кадр (1).png)\n![](wide.png \"title\")\n![сайт](https://example.com/a.png)"
+            ]
+        }),
+    );
+    assert_eq!(res["status"], "ok", "{res}");
+    assert_eq!(res["images_written"], 6);
+
+    let out = root.join("out.docx");
+    assert_all_xml_parts_well_formed(&out, "DOCX");
+    let document = docx_part(&out, "word/document.xml");
+    // Scaled to the text width in proportion, natural size, and the requested width.
+    assert_eq!(
+        document
+            .matches(r#"<wp:extent cx="5731510" cy="3223974"/>"#)
+            .count(),
+        2
+    );
+    assert!(document.contains(r#"<wp:extent cx="952500" cy="476250"/>"#));
+    assert!(document.contains(r#"<wp:extent cx="720000" cy="1080000"/>"#));
+    // A tall picture: 12 cm by default, the page height when a large width is requested.
+    assert!(document.contains(r#"<wp:extent cx="2160000" cy="4320000"/>"#));
+    assert!(document.contains(r#"<wp:extent cx="3950000" cy="7900000"/>"#));
+    assert!(document.contains(r#"descr="Экран &lt;1&gt; &amp; меню""#));
+    assert!(document.contains(r#"descr="Фото &quot;А&quot;""#));
+    assert_eq!(document.matches(r#"w:val="Caption""#).count(), 2);
+    assert!(document.contains("сайт") && !document.contains("example.com"));
+
+    let rels = docx_part(&out, "word/_rels/document.xml.rels");
+    assert_eq!(rels.matches("relationships/image").count(), 4, "{rels}");
+    assert!(rels.contains("media/image2.jpeg"));
+    let types = docx_part(&out, "[Content_Types].xml");
+    assert!(types.contains("image/png") && types.contains("image/jpeg"));
+    assert!(!types.contains("image/gif"));
+    let data = fs::read(&out).unwrap();
+    let zip = ZipArchive::from_bytes(&data, "DOCX").unwrap();
+    assert_eq!(zip.read_entry("word/media/image2.jpeg").unwrap(), jpeg);
+
+    let text = docx_read(root, None, &json!({"path": "out.docx"}));
+    assert!(
+        text["paragraphs"].to_string().contains("Второй кадр"),
+        "{text}"
+    );
+}
+
+#[test]
+fn docx_write_refuses_bad_pictures_and_keeps_the_old_document() {
+    let outer = tempfile::tempdir().unwrap();
+    let (root, profile) = (outer.path().join("work"), outer.path().join("profile"));
+    let cache = profile.join("cache/images");
+    fs::create_dir_all(&root).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(outer.path().join("secret.png"), png(1, 1)).unwrap();
+    fs::write(profile.join("private.png"), png(1, 1)).unwrap();
+    fs::write(cache.join("page.png"), png(10, 10)).unwrap();
+    fs::write(root.join("a.webp"), b"RIFF\0\0\0\0WEBPVP8 ").unwrap();
+    fs::write(root.join("cut.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    fs::write(root.join("cut.jpg"), b"\xff\xd8\xff\xe0\xff\xff").unwrap();
+    fs::write(root.join("empty.png"), png(0, 5)).unwrap();
+    fs::write(root.join("out.docx"), b"OLD").unwrap();
+
+    let write = |path: &str| {
+        let blocks = json!([{"type": "image", "path": path}]);
+        let args = json!({"path": "out.docx", "blocks": blocks});
+        docx_write(&root, Some(&profile), &args)
+    };
+    let private = profile.join("private.png");
+    for (path, reason) in [
+        ("missing.png", "not found"),
+        ("../secret.png", "workspace"),
+        (private.to_str().unwrap(), "workspace"),
+        ("a.webp", "PNG, JPEG or GIF"),
+        ("cut.png", "damaged"),
+        ("cut.jpg", "damaged"),
+        ("empty.png", "damaged"),
+        ("", "requires 'path'"),
+    ] {
+        let error = write(path)["error"].to_string();
+        assert!(error.contains(reason), "{path}: {error}");
+    }
+    assert_eq!(fs::read(root.join("out.docx")).unwrap(), b"OLD");
+
+    // `pdf_extract_images` saves pages there.
+    let cached = cache.join("page.png");
+    assert_eq!(write(cached.to_str().unwrap())["images_written"], 1);
+}

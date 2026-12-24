@@ -55,7 +55,7 @@ mcp_servers:
 
 ## 3. Программные вычисления на Python (`execute_code`)
 
-Инструмент `execute_code` поддерживает два бэкенда с общим RPC-мостом `hermes_tools`, который пересылает вызовы обратно в Rust через обычную таблицу инструментов (с теми же одобрениями, `approvals.deny`, редактированием секретов и проверками путей) и предоставляет нативные Rust-хелперы `xlsx_read`/`xlsx_write`, `docx_read`/`docx_write`, `pptx_read`/`pptx_write`, `pdf_read`:
+Инструмент `execute_code` поддерживает два бэкенда с общим RPC-мостом `hermes_tools`, который пересылает вызовы обратно в Rust через обычную таблицу инструментов (с теми же одобрениями, `approvals.deny`, редактированием секретов и проверками путей) и предоставляет нативные Rust-хелперы `xlsx_read`/`xlsx_write`, `docx_read`/`docx_write` (с картинками PNG/JPEG/GIF: блок `image` или строка `![подпись](файл.png)`), `pptx_read`/`pptx_write`, `pdf_read`:
 
 - **Системный CPython** (по умолчанию на Linux, macOS и Windows при наличии `python3` / `python.exe` в `VIRTUAL_ENV`, `CONDA_PREFIX` или `PATH`):
   - на Unix — обмен по сокетной паре (дескриптор 3) в своей группе процессов;
