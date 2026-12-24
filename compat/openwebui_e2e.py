@@ -144,7 +144,7 @@ class WebUi:
             time.sleep(0.5)
         return found
 
-    def cells(self, *cells: str, **kwargs) -> str:
+    def cells(self, *cells: str | dict, **kwargs) -> str:
         return self.ask(json.dumps({"cells": cells}), **kwargs)
 
 
@@ -249,6 +249,13 @@ def checks(project: str, port: int) -> None:
     expect("no host", curl(f"http://{webui['Gateway']}:{port}/health") == "000")
     expect("no broker control API", curl("http://broker:8080/v1/files") == "403")
     expect("the model API needs a token", curl("http://broker:8081/v1/chat/completions") in ("401", "405"))
+
+    # Nobody can answer a question asked through the API: the run goes on without waiting.
+    started = time.monotonic()
+    answer = alice.cells({"questions": [{"question": "Какой год?"}, {"question": "Какой месяц?"}]}, "print('WENT', 'ON')")
+    expect("a question without a person is skipped", "Какой месяц?" in answer and "WENT ON" in last_results(), answer)
+    expect("the model learns that it was skipped", "skipped" in last_results(), last_results())
+    expect("a skipped question does not wait", time.monotonic() - started < 30, time.monotonic() - started)
 
     # The browser path: a saved chat, status events, a picture in the message and the Stop button.
     ticket = alice.upload("заметка.txt", b"from the browser")
@@ -424,7 +431,7 @@ def browser_checks(port: int) -> None:
         "bash", "-c", script, "_", f"http://127.0.0.1:{port}", token, check=False, timeout=600,
     )
     print(output, end="")
-    expect("all browser checks ran", output.count("ok    browser") + output.count("FAIL  browser") >= 10, output)
+    expect("all browser checks ran", output.count("ok    browser") + output.count("FAIL  browser") >= 14, output)
     expect.failed += [line for line in output.splitlines() if line.startswith("FAIL")]
 
 
@@ -468,6 +475,8 @@ def main() -> None:
             f"HSR_SUBNET_POOL=10.214.{76 if args.browser else 77}.0/24",
             "HSR_IDLE_SECONDS=20",
             "HSR_WORKSPACE_MB=20",
+            # The browser check answers a question later than this.
+            *(["HSR_RUN_SECONDS=15"] if args.browser else []),
         ]))
         compose = [
             "docker", "compose", "-p", project, "--project-directory", str(work),

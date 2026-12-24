@@ -7,6 +7,7 @@ Control API (port 8080, called by the Pipe with a short-lived signed JWT):
     DELETE /v1/files?path=...           delete a file, a folder, or all that match a mask
     DELETE /v1/workspace                delete everything the user has
     POST   /v1/runs                     run one turn, answer with NDJSON events
+    POST   /v1/runs/answer              answer a question of the current run
 
 Model API (port 8081, called by the sandboxes with their own random token):
     POST   /v1/chat/completions         forwarded to the real provider
@@ -52,6 +53,9 @@ JWT_ISSUER = "open-webui-hsr-pipe"
 JWT_AUDIENCE = "hsr-broker"
 JWT_MAX_LIFETIME = 120
 MB = 1024 * 1024
+# The form in Open WebUI closes after 4 minutes at most, and the Pipe then skips the question.
+ANSWER_SECONDS = 300
+MAX_QUESTIONS = 20  # per run
 
 
 def env_int(name: str, default: int) -> int:
@@ -206,6 +210,7 @@ class User:
     sandbox: Sandbox | None = None
     running: bool = False
     model_calls: int = 0
+    question: dict | None = None
     last_used: float = field(default_factory=time.monotonic)
 
 
@@ -520,7 +525,8 @@ class Broker:
         config = {
             "model": model,
             # `vision` reads scans and pictures with the same model, through this broker.
-            "platform_toolsets": {"api_server": ["file", "code_execution", "vision"]},
+            "platform_toolsets": {"api_server": ["file", "code_execution", "vision", "clarify"]},
+            "clarify": {"timeout": ANSWER_SECONDS},
             "code_execution": {
                 "python_engine": "embedded",
                 "read_scope": "workspace",
@@ -817,6 +823,7 @@ async def create_run(request: web.Request) -> web.StreamResponse:
             "instructions": body.get("instructions") or None,
             "conversation_history": history,
         }
+        can_ask = body.get("can_ask") is True
     except (ValueError, KeyError, TypeError) as error:
         raise Refused(400, "invalid run request") from error
     # Changed files are found by comparing the workspace, so one user has one run at a time.
@@ -831,13 +838,43 @@ async def create_run(request: web.Request) -> web.StreamResponse:
                 raise Refused(507, "Рабочая папка заполнена. Удалите лишнее: /files, /delete путь")
         response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
         await response.prepare(request)
-        await stream_run(broker, user, sandbox, turn, before, response)
+        await stream_run(broker, user, sandbox, turn, before, response, can_ask)
         return response
     finally:
         user.running, user.last_used = False, time.monotonic()
 
 
-async def stream_run(broker, user, sandbox, turn, before, response) -> None:
+async def answer_question(request: web.Request) -> web.Response:
+    broker, user = request.app[broker_key], request["user"]
+    try:
+        body = await request.json()
+        asked, answer = str(body["id"]), str(body["answer"])[:4000]
+    except (ValueError, KeyError, TypeError) as error:
+        raise Refused(400, "invalid answer") from error
+    question, user.question = user.question, None
+    if not question or question["id"] != asked:
+        user.question = question
+        raise Refused(409, "Вопрос уже закрыт.")
+    await send_answer(broker, question, answer)
+    return web.json_response({"answered": True})
+
+
+async def send_answer(broker: Broker, question: dict, answer: str) -> None:
+    """An empty answer skips the question, and the model decides for itself."""
+    body = {
+        "prompt_id": question["id"],
+        "execution_generation": question["generation"],
+        "answer": answer,
+    }
+    async with broker.http.post(
+        question["url"], json=body, headers=question["headers"]
+    ) as reply:
+        # 409: the question has been settled in the meantime.
+        if reply.status not in (200, 409):
+            log.warning("an answer was not accepted: %s", reply.status)
+
+
+async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> None:
     async def send(event: dict) -> None:
         await response.write(json.dumps(event, ensure_ascii=False).encode() + b"\n")
 
@@ -846,7 +883,9 @@ async def stream_run(broker, user, sandbox, turn, before, response) -> None:
     run_url, final, problem, step = "", None, "", None
     quota = asyncio.create_task(broker.watch_quota(sandbox))
     try:
-        async with asyncio.timeout(broker.settings.run_seconds):
+        async with asyncio.timeout(broker.settings.run_seconds) as budget:
+            now = asyncio.get_running_loop().time
+            left, questions = None, 0
             async with broker.http.post(
                 f"{sandbox.url}/v1/runs", json=turn, headers=headers
             ) as made:
@@ -894,6 +933,34 @@ async def stream_run(broker, user, sandbox, turn, before, response) -> None:
                             )
                         elif event["event"] == "message.delta":
                             await send({"event": "message.delta", "delta": event["delta"]})
+                        elif event["event"] == "clarify.request":
+                            question = {
+                                "id": event["prompt_id"],
+                                "generation": event["execution_generation"],
+                                "url": f"{run_url}/clarify",
+                                "headers": headers,
+                            }
+                            questions += 1
+                            if not can_ask or questions > MAX_QUESTIONS:
+                                await send_answer(broker, question, "")
+                                continue
+                            # The person's thinking time does not count as run time.
+                            if left is None:
+                                left = budget.when() - now()
+                            budget.reschedule(now() + left + ANSWER_SECONDS)
+                            user.question = question
+                            await send(
+                                {
+                                    "event": "question",
+                                    "id": event["prompt_id"],
+                                    "question": event["question"],
+                                    "choices": event.get("choices") or [],
+                                    "multi_select": event.get("multi_select", False),
+                                }
+                            )
+                        elif event["event"] == "clarify.settled" and left is not None:
+                            budget.reschedule(now() + left)
+                            user.question = left = None
     except TimeoutError:
         problem = "Превышено время выполнения, запуск остановлен."
     except Refused as refused:
@@ -903,6 +970,7 @@ async def stream_run(broker, user, sandbox, turn, before, response) -> None:
         problem = "Песочница прервала работу (возможно, не хватило памяти)."
     finally:
         quota.cancel()
+        user.question = None
         if step:
             step.cancel()
         if final is None:
@@ -1029,6 +1097,7 @@ async def main() -> None:
     control.router.add_delete("/v1/files", delete_files)
     control.router.add_delete("/v1/workspace", clear_workspace)
     control.router.add_post("/v1/runs", create_run)
+    control.router.add_post("/v1/runs/answer", answer_question)
 
     models = web.Application(middlewares=[errors], client_max_size=64 * MB)
     models[broker_key] = broker

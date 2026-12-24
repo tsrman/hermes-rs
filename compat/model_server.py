@@ -204,6 +204,9 @@ class Handler(BaseHTTPRequestHandler):
             step = sum(message.get("role") == "tool" for message in messages[user_index + 1:])
             wants_tool = step < len(cells)
             function = {"name": "execute_code", "arguments": json.dumps({"code": cells[step]} if wants_tool else {})}
+            # {"questions": [...]} in place of a source asks the user.
+            if wants_tool and isinstance(cells[step], dict):
+                function = {"name": "clarify", "arguments": json.dumps(cells[step])}
             call_id = f"code-{step}"
         elif scenario == "cron_failure":
             wants_tool = False

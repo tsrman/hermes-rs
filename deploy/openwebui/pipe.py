@@ -2,7 +2,7 @@
 title: Работа с файлами (hsr)
 description: Runs hsr in a private sandbox of the current user and returns the files it made.
 required_open_webui_version: 0.12.0
-version: 0.3.0
+version: 0.4.0
 """
 
 # Open WebUI Pipe for the hsr broker. Tested with Open WebUI 0.12.5.
@@ -274,6 +274,7 @@ class Pipe:
         __metadata__: dict = None,
         __files__: list = None,
         __event_emitter__=None,
+        __event_call__=None,
         __task__: str = None,
     ):
         # Titles, tags and search queries must not start a sandbox. Set a task model in
@@ -282,10 +283,38 @@ class Pipe:
             return ""
         return self._answer(
             body, __user__["id"], __request__, __metadata__ or {}, __files__ or [],
-            __event_emitter__,
+            __event_emitter__, __event_call__,
         )
 
-    async def _answer(self, body, user_id, request, metadata, files, emitter):
+    async def _ask(self, caller, event: dict) -> str | None:
+        """Show a question of the model in the chat's own form; None when there is no answer."""
+        question = event["question"]
+        if event["multi_select"]:
+            question += "\n(Можно выбрать несколько: перечислите их в своём ответе.)"
+        form = {
+            "id": "answer",
+            "header": "Вопрос",
+            "question": question,
+            # The form marks the first option as recommended itself.
+            "options": [
+                {"label": str(c).removesuffix(" (Recommended)"), "description": ""}
+                for c in event["choices"]
+            ],
+            "allow_other": True,
+        }
+        try:
+            reply = await caller(
+                {
+                    "type": "request:user_input",
+                    "data": {"questions": [form], "allow_other": True, "timeout_ms": 240_000},
+                }
+            )
+            answer = reply["answers"]["answer"]
+            return str(answer.get("label") or answer.get("text") or "").strip() or None
+        except Exception:  # closed, timed out, or a browser without this form
+            return None
+
+    async def _answer(self, body, user_id, request, metadata, files, emitter, caller):
         async def status(text: str, done: bool = False) -> None:
             if emitter:
                 data = {"description": text, "done": done}
@@ -336,6 +365,7 @@ class Pipe:
                     "chat_id": metadata.get("chat_id") or "temporary",
                     "instructions": instructions,
                     "history": history,
+                    "can_ask": caller is not None,
                 }
                 await status("Думаю…")
                 done, streamed, separate = None, False, False
@@ -356,6 +386,26 @@ class Pipe:
                                     separate = False
                                 streamed = streamed or bool(event["delta"].strip())
                                 yield event["delta"]
+                            elif event["event"] == "question":
+                                await status("Жду вашего ответа…")
+                                answer = await self._ask(caller, event) if caller else None
+                                if answer is None:
+                                    # Nobody is there: do not make the next questions wait too.
+                                    caller = None
+                                reply = {"id": event["id"], "answer": answer or ""}
+                                async with http.post(
+                                    self._broker("/v1/runs/answer"),
+                                    json=reply,
+                                    headers=self._auth(user_id),
+                                ):
+                                    pass  # a question that is already closed needs no answer
+                                # Keep it in the chat: the form disappears, and the next turn
+                                # knows only the text.
+                                asked = " ".join(event["question"].split())
+                                said = " ".join((answer or "без ответа").split())
+                                yield f"\n\n> **{asked}**\n>\n> {said}\n\n"
+                                separate = False
+                                await status("Думаю…")
                             elif event["event"] == "tool.started":
                                 # Text before a tool call is a remark; the answer comes after it.
                                 separate, streamed = separate or streamed, False
