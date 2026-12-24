@@ -41,9 +41,9 @@ pub(super) fn xml_escape(input: &str) -> String {
     out
 }
 
-pub(super) fn write_zip_entries<S: AsRef<str>>(
+pub(super) fn write_zip_entries<S: AsRef<str>, C: AsRef<[u8]>>(
     path: &Path,
-    entries: &[(S, String)],
+    entries: &[(S, C)],
 ) -> Result<(), String> {
     write_file_atomically(path, |file| {
         let mut writer = ZipWriter::new(file);
@@ -54,7 +54,7 @@ pub(super) fn write_zip_entries<S: AsRef<str>>(
                 .start_file(entry_name, options)
                 .map_err(|e| format!("failed writing ZIP entry '{entry_name}': {e}"))?;
             writer
-                .write_all(content.as_bytes())
+                .write_all(content.as_ref())
                 .map_err(|e| format!("failed writing ZIP payload '{entry_name}': {e}"))?;
         }
         writer
@@ -412,6 +412,13 @@ pub(super) enum DocBlock {
         code: String,
     },
     Table(TableData),
+    Image {
+        path: String,
+        caption: String,
+        alt: String,
+        width_cm: Option<f64>,
+        align: Option<String>,
+    },
     Rule,
     PageBreak,
 }
@@ -440,6 +447,32 @@ fn parse_md_ordered(trimmed: &str) -> Option<&str> {
         .strip_prefix(". ")
         .or_else(|| after.strip_prefix(") "))?;
     Some(rest)
+}
+
+/// A line that is only `![caption](local path)`. Web addresses are not downloaded and stay text.
+fn parse_md_image(trimmed: &str) -> Option<DocBlock> {
+    let rest = trimmed.trim_end().strip_prefix("![")?;
+    let (caption, target) = rest.strip_suffix(')')?.split_once("](")?;
+    if target.contains("](") {
+        return None; // several pictures in one line
+    }
+    let mut path = target.trim();
+    if let Some(inner) = path.strip_prefix('<').and_then(|p| p.strip_suffix('>')) {
+        path = inner;
+    } else if let Some((before, _title)) = path.strip_suffix('"').and_then(|p| p.split_once(" \""))
+    {
+        path = before.trim_end();
+    }
+    if path.is_empty() || path.contains("://") || path.starts_with("data:") {
+        return None;
+    }
+    Some(DocBlock::Image {
+        path: path.to_owned(),
+        caption: caption.trim().to_owned(),
+        alt: String::new(),
+        width_cm: None,
+        align: None,
+    })
 }
 
 fn is_md_rule(trimmed: &str) -> bool {
@@ -587,6 +620,14 @@ pub(super) fn parse_markdown_to_doc_blocks(input: &str, next_list_id: &mut usize
                 headers: Some(headers),
                 rows,
             }));
+            continue;
+        }
+
+        if let Some(image) = parse_md_image(trimmed) {
+            flush_para(&mut para, &mut blocks);
+            active_num_list = None;
+            blocks.push(image);
+            i += 1;
             continue;
         }
 
@@ -824,6 +865,20 @@ pub(super) fn parse_structured_doc_blocks(
             "table" => {
                 blocks.push(DocBlock::Table(parse_table_value(item)?));
             }
+            "image" | "picture" | "img" => {
+                let text = |key: &str| obj.get(key).map(value_to_string).unwrap_or_default();
+                let path = text("path");
+                if path.trim().is_empty() {
+                    return Err(format!("blocks[{idx}] image requires 'path'"));
+                }
+                blocks.push(DocBlock::Image {
+                    path,
+                    caption: text("caption"),
+                    alt: text("alt"),
+                    width_cm: obj.get("width_cm").and_then(Value::as_f64),
+                    align: obj.get("align").and_then(Value::as_str).map(str::to_owned),
+                });
+            }
             "quote" | "blockquote" => {
                 let text = obj.get("text").map(value_to_string).unwrap_or_default();
                 blocks.push(DocBlock::Quote { text });
@@ -840,7 +895,7 @@ pub(super) fn parse_structured_doc_blocks(
             "page_break" | "pagebreak" => blocks.push(DocBlock::PageBreak),
             other => {
                 return Err(format!(
-                    "blocks[{idx}] unsupported block type '{other}' (expected heading, paragraph, bullets, numbered, table, quote, code, rule, page_break)"
+                    "blocks[{idx}] unsupported block type '{other}' (expected heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break)"
                 ));
             }
         }
@@ -849,6 +904,7 @@ pub(super) fn parse_structured_doc_blocks(
 }
 
 mod docx;
+mod docx_image;
 mod pptx;
 #[cfg(test)]
 mod tests;

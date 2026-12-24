@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use crate::doc_extract::{collect_docx_paragraph, find_descendants, parse_xml, ZipArchive};
 use crate::excel_tools::resolve_workspace_path;
 
+use super::docx_image::Pictures;
 use super::{
     parse_inline_runs, parse_markdown_to_doc_blocks, parse_structured_doc_blocks,
     read_bounded_office_file, write_zip_entries, xml_escape, DocBlock, InlineRun, TableData,
@@ -377,6 +378,18 @@ fn docx_styles_xml() -> String {
       <w:sz w:val="24"/><w:szCs w:val="24"/>
     </w:rPr>
   </w:style>
+  <w:style w:type="paragraph" w:styleId="Caption">
+    <w:name w:val="caption"/>
+    <w:basedOn w:val="Normal"/>
+    <w:pPr>
+      <w:spacing w:before="0" w:after="200"/>
+    </w:pPr>
+    <w:rPr>
+      <w:i/><w:iCs/>
+      <w:color w:val="4A5568"/>
+      <w:sz w:val="19"/><w:szCs w:val="19"/>
+    </w:rPr>
+  </w:style>
   <w:style w:type="paragraph" w:styleId="Quote">
     <w:name w:val="Quote"/>
     <w:basedOn w:val="Normal"/>
@@ -493,7 +506,7 @@ fn docx_write_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value)
 
     let mut body = String::from(
         r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing">
 <w:body>
 "#,
     );
@@ -512,6 +525,7 @@ fn docx_write_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value)
     }
 
     let mut tables_written = 0usize;
+    let mut pictures = Pictures::default();
     for block in &blocks {
         match block {
             DocBlock::Heading { level, text } => {
@@ -576,6 +590,38 @@ fn docx_write_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value)
                 tables_written += 1;
                 docx_render_table(&mut body, tbl);
             }
+            DocBlock::Image {
+                path,
+                caption,
+                alt,
+                width_cm,
+                align,
+            } => {
+                let alt = if alt.is_empty() { caption } else { alt };
+                let run = match pictures.run_xml(workspace_root, profile, path, alt, *width_cm) {
+                    Ok(run) => run,
+                    Err(err) => return json!({"error": err}),
+                };
+                let jc = docx_jc_val(align.as_deref()).unwrap_or("center");
+                // The caption stays on the page of its picture.
+                let keep = if caption.is_empty() {
+                    ""
+                } else {
+                    "<w:keepNext/>"
+                };
+                let _ = write!(
+                    body,
+                    r#"<w:p><w:pPr>{keep}<w:spacing w:before="120" w:after="80"/><w:jc w:val="{jc}"/></w:pPr>{run}</w:p>"#
+                );
+                if !caption.is_empty() {
+                    let _ = write!(
+                        body,
+                        r#"<w:p><w:pPr><w:pStyle w:val="Caption"/><w:jc w:val="{jc}"/></w:pPr>"#
+                    );
+                    docx_push_runs(&mut body, &parse_inline_runs(caption), false);
+                    body.push_str("</w:p>");
+                }
+            }
             DocBlock::Rule => {
                 body.push_str(
                     r#"<w:p><w:pPr><w:pBdr><w:bottom w:val="single" w:sz="6" w:space="1" w:color="CBD5E1"/></w:pBdr><w:spacing w:before="120" w:after="160"/></w:pPr></w:p>"#,
@@ -631,8 +677,20 @@ fn docx_write_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value)
 "#
     .to_owned();
 
+    let content_types = content_types.replacen(
+        "  <Override",
+        &format!("{}  <Override", pictures.content_types_xml()),
+        1,
+    );
+    let doc_rels = doc_rels.replacen(
+        "</Relationships>",
+        &format!("{}</Relationships>", pictures.relationships_xml()),
+        1,
+    );
+    let images_written = pictures.shown();
+
     let doc_title = title.unwrap_or("Document");
-    let entries = vec![
+    let parts = [
         ("[Content_Types].xml", content_types),
         ("_rels/.rels", root_rels),
         ("word/_rels/document.xml.rels", doc_rels),
@@ -642,6 +700,11 @@ fn docx_write_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value)
         ("docProps/core.xml", core_props_xml(doc_title, author)),
         ("docProps/app.xml", app_props),
     ];
+    let entries: Vec<(String, Vec<u8>)> = parts
+        .into_iter()
+        .map(|(name, xml)| (name.to_owned(), xml.into_bytes()))
+        .chain(pictures.into_entries())
+        .collect();
 
     if let Err(err) = write_zip_entries(&resolved, &entries) {
         return json!({"error": err});
@@ -652,5 +715,6 @@ fn docx_write_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value)
         "path": path_str,
         "blocks_written": blocks.len() + usize::from(title.is_some()) + usize::from(subtitle.is_some()),
         "tables_written": tables_written,
+        "images_written": images_written,
     })
 }
