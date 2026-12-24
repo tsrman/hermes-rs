@@ -238,8 +238,16 @@ def checks(project: str, port: int) -> None:
     expect("a slow run that gets on is not stopped", "остановлен" not in answer, answer)
     answer = alice.ask(json.dumps({"cells": [], "pause": 27}))
     expect("a stalled run is stopped", "долго не отвечают" in answer, answer)
-    answer = alice.ask(json.dumps(slow | {"cells": slow["cells"] * 3}))
+    name = "Итог 2025 (A+B) EN.docx"
+    make = f"open({name!r}, 'w').write('x')\nopen('other.txt', 'w').write('x')"
+    answer = alice.ask(json.dumps(slow | {"cells": [make] + slow["cells"] * 3}))
     expect("an endless run is stopped", "общее время" in answer, answer)
+    expect("a stopped run links its files", f"[{name}](" in answer, answer)
+    answer = alice.ask(json.dumps({"cells": [], "say": f"Готово. Файл: /workspace/{name}"}))
+    expect("a named file of an earlier run is linked",
+           f"[{name}](" in answer and "other.txt" not in answer, answer)
+    alice.ask(f"/delete {name}")
+    alice.ask("/delete other.txt")
 
     # A rate limit is waited out; when it lasts, the person is told what to do.
     refused = {"cells": ["print('after the limit')"], "refuse": 5}

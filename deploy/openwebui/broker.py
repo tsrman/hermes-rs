@@ -36,7 +36,7 @@ import ssl
 import tarfile
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass, field
 
@@ -248,6 +248,20 @@ def workspace_path(raw: str) -> str:
     if not raw or len(raw) > 1000 or "\0" in raw or any(p in ("", ".", "..") for p in parts):
         raise Refused(400, "invalid file path")
     return raw
+
+
+def named_files(text: str, files: Iterable[str]) -> list[str]:
+    """The files an answer names in full, in its order; the person's own uploads are left out."""
+    found = {}
+    # Longest first: "EN.docx" is not named by "Report EN.docx".
+    for path in sorted(files, key=len, reverse=True):
+        if path.startswith("uploads/") or "." not in path.rsplit("/", 1)[-1]:
+            continue
+        at = re.search(rf"(?:(?<=/workspace/)|(?<![\w./-])){re.escape(path)}(?!\w|[./-]\w)", text)
+        if at:
+            found[path] = at.start()
+            text = text.replace(path, "\0" * len(path))
+    return sorted(found, key=found.__getitem__)
 
 
 def matches(path: str, mask: str) -> bool:
@@ -1033,17 +1047,18 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
             )
         )
 
-    changed: list[dict] = []
+    results: list[dict] = []
+    try:
+        after = await broker.listing(sandbox)
+        named = named_files((final or {}).get("output") or "", after)
+        changed = [path for path in sorted(after) if before.get(path) != after[path]]
+        # An answer may name a file of an earlier run, for example one that was stopped.
+        results = [
+            {"path": path, "size": after[path][0]} for path in dict.fromkeys(named + changed)
+        ]
+    except (Refused, DockerError, aiohttp.ClientError) as error:
+        log.warning("changed files are unknown: %s", error)
     if final is not None:
-        try:
-            after = await broker.listing(sandbox)
-            changed = [
-                {"path": path, "size": state[0]}
-                for path, state in sorted(after.items())
-                if before.get(path) != state
-            ]
-        except (Refused, DockerError) as error:
-            log.warning("changed files are unknown: %s", error)
         if final["event"] == "run.failed":
             log.error("run failed: %s", str(final.get("error"))[:500])
             problem = "Модель или инструмент вернули ошибку. Попробуйте ещё раз."
@@ -1059,7 +1074,7 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
             "event": "done",
             "output": (final or {}).get("output") or "",
             "error": problem or None,
-            "files": changed,
+            "files": results,
         }
     )
     await response.write_eof()

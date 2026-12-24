@@ -241,6 +241,7 @@ class Handler(BaseHTTPRequestHandler):
             if wants_tool and isinstance(cells[step], dict):
                 function = {"name": "clarify", "arguments": json.dumps(cells[step])}
             call_id = f"code-{step}"
+            final_text = json.loads(messages[user_index]["content"]).get("say")
         elif scenario == "cron_failure":
             wants_tool = False
             call_id = "none"
