@@ -30,6 +30,10 @@ services:
       UPSTREAM_MODEL: ${HSR_UPSTREAM_MODEL:?model name at the provider}
       UPSTREAM_CA_FILE: /etc/hsr-broker/upstream-ca
       UPSTREAM_CONTEXT_LENGTH: ${HSR_UPSTREAM_CONTEXT_LENGTH:-}
+      STT_BASE_URL: ${HSR_STT_BASE_URL:-}
+      STT_API_KEY: ${HSR_STT_API_KEY:-}
+      STT_MODEL: ${HSR_STT_MODEL:-}
+      STT_CA_FILE: /etc/hsr-broker/stt-ca
       HSR_IMAGE: ${HSR_IMAGE:-ghcr.io/tsrman/hermes-rs:latest-embedded}
       HSR_INSTANCE: ${HSR_INSTANCE:-hsr}
       HSR_RUNTIME: ${HSR_RUNTIME:-}
@@ -50,6 +54,13 @@ services:
       - type: bind
         source: ${HSR_UPSTREAM_CA_FILE:-/dev/null}
         target: /etc/hsr-broker/upstream-ca
+        read_only: true
+        bind:
+          create_host_path: false
+      # The same for the speech-to-text server.
+      - type: bind
+        source: ${HSR_STT_CA_FILE:-/dev/null}
+        target: /etc/hsr-broker/stt-ca
         read_only: true
         bind:
           create_host_path: false

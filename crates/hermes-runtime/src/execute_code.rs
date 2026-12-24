@@ -72,7 +72,7 @@ pub(crate) const DEFAULT_TIMEOUT: u64 = 300;
 pub(crate) const DEFAULT_MAX_TOOL_CALLS: usize = 50;
 
 /// The tools a script may call, in the reference's order.
-const SANDBOX_TOOLS: [&str; 8] = [
+const SANDBOX_TOOLS: [&str; 10] = [
     "web_search",
     "web_extract",
     "read_file",
@@ -81,6 +81,8 @@ const SANDBOX_TOOLS: [&str; 8] = [
     "patch",
     "terminal",
     "vision_analyze",
+    "transcribe",
+    "video_frames",
 ];
 
 /// The tools of `env` a script can call: those offered to the model that the sandbox allows.
@@ -102,6 +104,8 @@ pub(crate) fn sandbox_tools(env: &ToolEnv) -> Vec<&'static str> {
             "write_file" | "patch" => env.write_files,
             "terminal" => env.terminal,
             "vision_analyze" => env.vision_available,
+            "transcribe" => env.transcribe_available,
+            "video_frames" => env.video_frames_available,
             _ => false,
         })
         .collect()
@@ -122,6 +126,16 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
             if !tools.contains(&name.as_str()) {
                 text = text.replacen(&format!("{line}\n"), "", 1);
             }
+        }
+        if tools.contains(&"transcribe") {
+            text.push_str(
+                "\n\nAudio and video (`from hermes_tools import transcribe`): transcribe(path, language=None, start=None, end=None) returns {'success', 'duration', 'times': 'exact'|'approximate', 'segments': [{'start', 'end', 'text'}]} in seconds. Save the result to a file: it takes minutes for a long recording.",
+            );
+        }
+        if tools.contains(&"video_frames") {
+            text.push_str(
+                "\n\nPictures from a video (`from hermes_tools import video_frames`): video_frames(path, times=[12.5, 40], every=None, width=1600) returns {'success', 'duration', 'frames': [{'time', 'until', 'path'}]}: a new picture only when the screen has changed, shown from 'time' until 'until'. The paths work in vision_analyze and in docx_write image blocks as they are; do not copy the files. Only when the user asks for the pictures themselves, pass out_dir='folder'.",
+            );
         }
         if embedded_python {
             let has_vision = tools.contains(&"vision_analyze");
@@ -181,7 +195,7 @@ def retry(fn, max_attempts=3, delay=2):
 
 "#;
 
-    const STUBS: [(&str, &str); 17] = [
+    const STUBS: [(&str, &str); 19] = [
         (
             "web_search",
             r#"def web_search(query, limit=5):
@@ -425,6 +439,33 @@ def retry(fn, max_attempts=3, delay=2):
     elif isinstance(pages, range):
         pages = list(pages)
     return _call('pdf_extract_images', {'path': path, 'pages': pages, 'max_images': max_images, 'out_dir': out_dir or output_dir})
+
+
+"#,
+        ),
+        (
+            "transcribe",
+            r#"def transcribe(path, language=None, start=None, end=None):
+    """Turn the speech of an audio or video file into text with times.
+
+    Returns {'success': True, 'duration': float, 'times': 'exact' or 'approximate',
+    'segments': [{'start': float, 'end': float, 'text': str}]}, times in seconds.
+    """
+    return _call('transcribe', {'path': path, 'language': language, 'start': start, 'end': end})
+
+
+"#,
+        ),
+        (
+            "video_frames",
+            r#"def video_frames(path, times=None, every=None, out_dir=None, width=None, keep_similar=None):
+    """Save frames of a video as JPEG pictures, a new one only when the screen has changed.
+
+    Returns {'success': True, 'duration': float, 'frames': [{'time': float, 'until': float,
+    'path': str}]}. The paths work in vision_analyze and docx_write as they are.
+    out_dir: only when the user asks for the pictures themselves.
+    """
+    return _call('video_frames', {'path': path, 'times': times, 'every': every, 'out_dir': out_dir, 'width': width, 'keep_similar': keep_similar})
 
 
 "#,
@@ -2881,6 +2922,7 @@ mod tests {
             vision_route: None,
             image_gen: None,
             tts: None,
+            stt: None,
             x_search: None,
             root,
             profile: None,

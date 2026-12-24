@@ -20,9 +20,11 @@ use crate::cronjob_tool::{self, CRONJOB_MANAGE};
 use crate::delegation::{self, DELEGATE_TASK};
 use crate::execute_code::{self, EXECUTE_CODE};
 use crate::file_tools::{
-    patch_schema, search_schema, write_schema, FileWorkspace, PATCH, SEARCH_FILES, WRITE_FILE,
+    approval_error, patch_schema, request_approval, search_schema, write_schema, FileWorkspace,
+    PATCH, SEARCH_FILES, WRITE_FILE,
 };
 use crate::image_gen::{self, IMAGE_GENERATE};
+use crate::media_tools::{self, TRANSCRIBE, VIDEO_FRAMES};
 use crate::memory_tool::{self, MemorySettings, MemoryTurn, MEMORY};
 use crate::process::{self, PROCESS_MANAGE};
 use crate::session_search::{self, Recall, SESSION_SEARCH};
@@ -32,7 +34,7 @@ use crate::terminal::{self, TERMINAL};
 use crate::todo_tool::{self, TodoStore, TODO_LIST};
 use crate::tool_policy::ToolPolicy;
 use crate::tts_tool::{self, TEXT_TO_SPEECH};
-use crate::turn::{ApprovalDecision, ApprovalRequest, TurnOptions};
+use crate::turn::{ApprovalAction, ApprovalDecision, ApprovalRequest, TurnOptions};
 use crate::vision_tool::{self, VISION_ANALYZE};
 use crate::web_tools::{self, WebSettings, WEB_EXTRACT, WEB_SEARCH};
 use crate::x_search::{self, X_SEARCH};
@@ -65,6 +67,8 @@ pub(crate) struct ToolEnv {
     pub vision_available: bool,
     pub image_gen_available: bool,
     pub tts_available: bool,
+    pub transcribe_available: bool,
+    pub video_frames_available: bool,
     pub x_search_available: bool,
     pub policy: ToolPolicy,
     /// Whether `skills_list` and `skill_view` are offered. They are even while there are no skills,
@@ -106,6 +110,13 @@ impl ToolEnv {
                 || options.vision.is_some_and(|v| v.native),
             image_gen_available: options.image_gen.is_some_and(|g| g.is_available()),
             tts_available: options.tts.is_some_and(|t| t.is_available()),
+            transcribe_available: options.tools.names(TRANSCRIBE)
+                && options
+                    .stt
+                    .is_some_and(crate::stt::SttSettings::is_configured)
+                && media_tools::ffmpeg_available(),
+            video_frames_available: options.tools.names(VIDEO_FRAMES)
+                && media_tools::ffmpeg_available(),
             x_search_available: options.x_search.is_some_and(|x| x.is_available()),
             policy: options.tools.clone(),
             skills: options.system_prompt_override.is_none(),
@@ -514,6 +525,48 @@ fn text_to_speech_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> Bo
     })
 }
 
+fn transcribe_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFuture<'a, Value> {
+    Box::pin(async move {
+        match cx.options.stt.filter(|s| s.is_configured()) {
+            Some(settings) if cx.options.tools.names(TRANSCRIBE) => {
+                media_tools::transcribe(args, settings, cx.options.root, cx.options.profile).await
+            }
+            _ => json!({"error": format!("Unknown tool: {TRANSCRIBE}")}),
+        }
+    })
+}
+
+fn video_frames_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFuture<'a, Value> {
+    Box::pin(async move {
+        if !cx.options.tools.names(VIDEO_FRAMES) {
+            return json!({"error": format!("Unknown tool: {VIDEO_FRAMES}")});
+        }
+        if let Some(target) = media_tools::frames_out_dir(args) {
+            let timeout_secs = cx.options.approval_timeout_secs;
+            let Some(timeout_secs) = timeout_secs.filter(|_| cx.options.can_write_files()) else {
+                return approval_error(ApprovalDecision::Unavailable);
+            };
+            let request = ApprovalRequest {
+                action: if cx.options.root.join(&target).exists() {
+                    ApprovalAction::ReplaceFile
+                } else {
+                    ApprovalAction::CreateFile
+                },
+                target,
+                content: args.to_owned(),
+                timeout_secs,
+                argv: None,
+            };
+            let mut ask = |request: ApprovalRequest| (cx.approve)(request);
+            let decision = request_approval(request, cx.options.approval_policy, &mut ask).await;
+            if !matches!(decision, ApprovalDecision::Approved) {
+                return approval_error(decision);
+            }
+        }
+        media_tools::video_frames(args, cx.options.root, cx.options.profile).await
+    })
+}
+
 fn x_search_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFuture<'a, Value> {
     Box::pin(async move {
         match cx.options.x_search.filter(|x| x.is_available()) {
@@ -718,6 +771,22 @@ static TOOLS: &[ToolDef] = &[
         call: todo_call,
     },
     ToolDef {
+        name: TRANSCRIBE,
+        offered: |env| {
+            env.transcribe_available
+                .then(media_tools::transcribe_schema)
+        },
+        call: transcribe_call,
+    },
+    ToolDef {
+        name: VIDEO_FRAMES,
+        offered: |env| {
+            env.video_frames_available
+                .then(media_tools::video_frames_schema)
+        },
+        call: video_frames_call,
+    },
+    ToolDef {
         name: VISION_ANALYZE,
         offered: |env| env.vision_available.then(vision_tool::schema),
         call: vision_analyze_call,
@@ -872,6 +941,8 @@ mod tests {
             vision_available: false,
             image_gen_available: false,
             tts_available: false,
+            transcribe_available: false,
+            video_frames_available: false,
             x_search_available: false,
             web: Some(WebSettings {
                 search: crate::web_tools::Backend::Tavily,

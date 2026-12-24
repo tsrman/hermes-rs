@@ -365,6 +365,8 @@ pub struct ChatRequest {
     #[serde(default)]
     tts: hermes_runtime::tts_tool::TtsSettings,
     #[serde(default)]
+    stt: hermes_runtime::stt::SttSettings,
+    #[serde(default)]
     x_search: hermes_runtime::x_search::XSearchSettings,
     #[serde(default)]
     tools: ToolPolicy,
@@ -853,6 +855,7 @@ where
         vision_route: vision_route.as_ref(),
         image_gen: Some(&request.image_gen),
         tts: Some(&request.tts),
+        stt: Some(&request.stt),
         x_search: Some(&request.x_search),
         tools: &request.tools,
         root,
@@ -1449,6 +1452,7 @@ pub fn prepare(home: Option<&Path>, mut args: ChatArgs) -> Result<ChatRequest, S
         vision: settings.vision,
         image_gen: settings.image_gen,
         tts: settings.tts,
+        stt: settings.stt,
         x_search: settings.x_search,
         tools: settings.tools,
         image_input_mode_text: settings.image_input_mode_text,
@@ -1643,6 +1647,7 @@ where
         vision_route: vision_route.as_ref(),
         image_gen: Some(&request.image_gen),
         tts: Some(&request.tts),
+        stt: Some(&request.stt),
         x_search: Some(&request.x_search),
         tools: &request.tools,
         root,
@@ -2414,6 +2419,7 @@ pub async fn compress_session(
         vision_route: None,
         image_gen: Some(&request.image_gen),
         tts: Some(&request.tts),
+        stt: Some(&request.stt),
         x_search: Some(&request.x_search),
         tools: &request.tools,
         root,

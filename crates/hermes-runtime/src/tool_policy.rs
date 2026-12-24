@@ -14,7 +14,20 @@ static TOOLSETS: LazyLock<HashMap<String, Vec<String>>> = LazyLock::new(|| {
     serde_json::from_str(include_str!("toolsets.json")).expect("valid toolsets.json")
 });
 
+/// `media` is not in the reference: tools for audio and video, only for profiles that name it.
+static MEDIA: LazyLock<Vec<String>> = LazyLock::new(|| {
+    [
+        crate::media_tools::TRANSCRIBE,
+        crate::media_tools::VIDEO_FRAMES,
+    ]
+    .map(str::to_owned)
+    .to_vec()
+});
+
 fn resolve(name: &str) -> &'static [String] {
+    if name == "media" {
+        return &MEDIA;
+    }
     TOOLSETS.get(name).map_or(&[], Vec::as_slice)
 }
 
@@ -257,6 +270,11 @@ impl ToolPolicy {
                 .allowed
                 .as_ref()
                 .is_none_or(|allowed| allowed.contains(tool))
+    }
+
+    /// Whether a toolset of the profile names the tool; no profile is not enough.
+    pub(crate) fn names(&self, tool: &str) -> bool {
+        self.allowed.is_some() && self.allows(tool)
     }
 
     /// The skills index is built only when a skills tool is enabled.
