@@ -126,6 +126,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.server.scenario == "code":
             # {"cells": [...], "refuse": N}: N requests are refused first, in a gateway's own words.
+            # {"cells": [...], "pause": N}: every answer comes N seconds late.
+            pause = re.findall(r'"pause": (\d+)', json.dumps([m for m in body["messages"] if m["role"] == "user"][-1:]).replace("\\", ""))
+            time.sleep(int(pause[-1]) if pause else 0)
             last = body["messages"][-1]
             refuse = re.search(r'"refuse": (\d+)', str(last["content"])) if last["role"] == "user" else None
             if refuse:

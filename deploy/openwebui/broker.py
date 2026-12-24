@@ -36,6 +36,7 @@ import ssl
 import tarfile
 import tempfile
 import time
+from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 
@@ -115,7 +116,9 @@ class Settings:
         )
         self.max_containers = env_int("HSR_MAX_CONTAINERS", 30)
         self.idle_seconds = env_int("HSR_IDLE_SECONDS", 900)
-        self.run_seconds = env_int("HSR_RUN_SECONDS", 900)
+        # A run may go on while something happens in it; the total only bounds a loop.
+        self.stall_seconds = env_int("HSR_STALL_SECONDS", 900)
+        self.run_seconds = env_int("HSR_RUN_SECONDS", 4 * 3600)
         self.max_model_calls = env_int("HSR_MAX_MODEL_CALLS_PER_RUN", 200)
         self.memory_mb = env_int("HSR_MEMORY_MB", 512)
         self.cpus = float(os.environ.get("HSR_CPUS") or 1)
@@ -223,6 +226,7 @@ class User:
     audio_requests: int = 0
     model_status: int = 0  # of the last answer
     question: dict | None = None
+    progress: Callable[[], None] = lambda: None  # called when the current run gets on
     last_used: float = field(default_factory=time.monotonic)
 
 
@@ -548,7 +552,7 @@ class Broker:
                 "max_memory_mb": max(self.settings.memory_mb * 3 // 4, 128),
                 # A cell that reads a long scan makes one call and several seconds per page.
                 "max_tool_calls": max(self.settings.max_model_calls, 50),
-                "timeout": min(self.settings.run_seconds, 600),
+                "timeout": min(self.settings.stall_seconds, 600),
             },
             "approvals": {"edits": "off"},
             # Pauses of 2, 4, 8, 16 and 32 seconds outlast a limit per minute.
@@ -905,12 +909,22 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
 
     headers = {"Authorization": f"Bearer {sandbox.api_key}"}
     started = time.monotonic()
-    run_url, final, problem, step = "", None, "", None
+    run_url, final, problem, step, ends = "", None, "", None, 0.0
+    now = asyncio.get_running_loop().time
     quota = asyncio.create_task(broker.watch_quota(sandbox))
     try:
-        async with asyncio.timeout(broker.settings.run_seconds) as budget:
-            now = asyncio.get_running_loop().time
-            left, questions = None, 0
+        async with asyncio.timeout(None) as budget:
+            ends, asked, questions = now() + broker.settings.run_seconds, None, 0
+
+            def progress() -> None:
+                # The person's thinking time does not count as run time.
+                extra = 0 if asked is None else ANSWER_SECONDS
+                if not budget.expired():
+                    stalls = now() + broker.settings.stall_seconds
+                    budget.reschedule(min(stalls, ends) + extra)
+
+            user.progress = progress
+            progress()
             async with broker.http.post(
                 f"{sandbox.url}/v1/runs", json=turn, headers=headers
             ) as made:
@@ -946,6 +960,7 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
                                 await send({"event": "keepalive"})
                             continue
                         event = json.loads(line[5:])
+                        progress()
                         if event["event"] in TERMINAL_EVENTS:
                             final = event
                         elif event["event"].startswith("tool."):
@@ -969,10 +984,8 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
                             if not can_ask or questions > MAX_QUESTIONS:
                                 await send_answer(broker, question, "")
                                 continue
-                            # The person's thinking time does not count as run time.
-                            if left is None:
-                                left = budget.when() - now()
-                            budget.reschedule(now() + left + ANSWER_SECONDS)
+                            asked = now() if asked is None else asked
+                            progress()
                             user.question = question
                             await send(
                                 {
@@ -983,11 +996,16 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
                                     "multi_select": event.get("multi_select", False),
                                 }
                             )
-                        elif event["event"] == "clarify.settled" and left is not None:
-                            budget.reschedule(now() + left)
-                            user.question = left = None
+                        elif event["event"] == "clarify.settled" and asked is not None:
+                            ends += now() - asked
+                            user.question = asked = None
+                            progress()
     except TimeoutError:
-        problem = "Превышено время выполнения, запуск остановлен."
+        if now() >= ends:
+            problem = "Превышено общее время работы, запуск остановлен."
+        else:
+            problem = "Модель или инструмент долго не отвечают, запуск остановлен."
+        problem += " Файлы сохранены, чтобы продолжить, напишите «продолжай»."
     except Refused as refused:
         problem = str(refused)
     except aiohttp.ClientError:
@@ -995,7 +1013,7 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
         problem = "Песочница прервала работу (возможно, не хватило памяти)."
     finally:
         quota.cancel()
-        user.question = None
+        user.question, user.progress = None, lambda: None
         if step:
             step.cancel()
         if final is None:
@@ -1083,6 +1101,7 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
     if user is None or not user.running:
         return web.json_response({"error": {"message": "unauthorized"}}, status=401)
     user.model_calls += 1
+    user.progress()
     if user.model_calls > s.max_model_calls:
         return web.json_response(
             {"error": {"message": "model call limit of this run is reached"}}, status=403
@@ -1116,6 +1135,7 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
             log.warning("model server: HTTP %s: %s", upstream.status, text)
             await delivered(response.write(said))
         async for chunk in upstream.content.iter_any():
+            user.progress()
             if not await delivered(response.write(chunk)):
                 return response
         await delivered(response.write_eof())
@@ -1133,6 +1153,7 @@ async def transcriptions(request: web.Request) -> web.Response:
     if not s.stt_url:
         return web.json_response({"error": {"message": "no speech-to-text server"}}, status=404)
     user.audio_requests += 1
+    user.progress()
     if user.audio_requests > MAX_AUDIO_REQUESTS:
         return web.json_response(
             {"error": {"message": "transcription limit of this run is reached"}}, status=403
@@ -1158,6 +1179,7 @@ async def transcriptions(request: web.Request) -> web.Response:
             f"{s.stt_url}/audio/transcriptions", data=form, headers=headers, ssl=s.stt_tls
         ) as upstream:
             answer = await upstream.read()
+            user.progress()
             if upstream.status != 200:
                 said = answer[:300].decode(errors="replace")
                 log.warning("speech-to-text server: HTTP %s: %s", upstream.status, said)

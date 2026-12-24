@@ -101,7 +101,7 @@ def main(address: str, token: str) -> None:
             option.last.click()
         check("browser: a question with choices", offered and shown(page.get_by_text("За какой год?")),
               page.inner_text("body"))
-        page.wait_for_timeout(18_000)  # longer than HSR_RUN_SECONDS
+        page.wait_for_timeout(18_000)  # longer than HSR_STALL_SECONDS
         typed.last.fill("2025")
         page.get_by_role("button", name="Submit answers").last.click()
         check("browser: the run goes on after a late answer",
