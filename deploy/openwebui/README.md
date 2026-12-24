@@ -47,7 +47,7 @@ docker compose -f docker-compose.yml -f hsr/compose.hsr.yaml logs -f hsr-broker
 
 Дождитесь в логе строки `ready`. Первый запуск дольше: скачиваются образы. Дальше всегда указывайте оба файла `-f`, иначе Open WebUI запустится без брокера.
 
-**4. Добавьте функцию.** В Open WebUI: **Admin Panel → Functions → New Function**. Вставьте содержимое `hsr/pipe.py`, укажите идентификатор `hsr_files`, сохраните и включите функцию. Если идентификатор другой, впишите его в `MODELS` в `hsr/loader.js` и перезапустите Open WebUI.
+**4. Добавьте функцию.** В Open WebUI: **Admin Panel → Functions → New Function**. Вставьте содержимое `hsr/pipe.py`, укажите идентификатор `hsr_files`, сохраните и включите функцию. Подойдёт и `hsr`; любой другой впишите в `MODELS` в `hsr/loader.js` и перезапустите Open WebUI. Узнать идентификатор можно в списке моделей чата: наведите курсор на название, он появится в скобках.
 
 **5. Настройте модель.** В **Admin Panel → Settings → Models** откройте появившуюся модель:
 

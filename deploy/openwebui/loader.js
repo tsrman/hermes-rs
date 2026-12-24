@@ -4,9 +4,9 @@
 // whatever model is chosen. hsr reads the original file itself, so when only its models are chosen
 // the file is just stored. In any doubt the request is left as it is.
 (() => {
-  // Id of the hsr function in Open WebUI. Workspace models based on it are recognised too; if one
-  // is not, add its id here.
-  const MODELS = ["hsr_files"];
+  // Ids the hsr function may have in Open WebUI: the list of models shows the id in brackets when
+  // you point at a name. Workspace models based on it are recognised too.
+  const MODELS = ["hsr_files", "hsr"];
 
   // Display names of all models, from the list the page loads: name -> is it always hsr?
   let names = new Map();
