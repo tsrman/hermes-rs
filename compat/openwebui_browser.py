@@ -1,0 +1,108 @@
+"""Browser part of openwebui_e2e.py: deploy/openwebui/loader.js and temporary chats in Chromium.
+
+Runs in the Playwright container. Arguments: the Open WebUI address and the token of a user.
+"""
+
+import json
+import sys
+
+from playwright.sync_api import sync_playwright
+
+BUTTON = "#model-selector-model-button"
+
+
+def main(address: str, token: str) -> None:
+    with sync_playwright() as playwright:
+        context = playwright.chromium.launch().new_context(locale="en-US")
+        # Without a language the container's browser breaks the dates of the page.
+        context.add_init_script(
+            f"localStorage.token = {json.dumps(token)}; localStorage.locale = 'en-US'"
+        )
+        page = context.new_page()
+        uploads: list[str] = []
+
+        def seen(request) -> None:
+            if request.method == "POST" and "/api/v1/files/" in request.url:
+                uploads.append(request.url.rpartition("process=")[2])
+
+        page.on("request", seen)
+
+        def check(name: str, passed: bool, detail: object = "") -> None:
+            print(("ok    " if passed else "FAIL  ") + name, "" if passed else detail, flush=True)
+
+        def attach(name: str) -> None:
+            file = {"name": name, "mimeType": "text/plain", "buffer": b"from the browser"}
+            page.locator("input[type=file]").first.set_input_files(file)
+            page.wait_for_timeout(1500)
+
+        def upload(name: str, processed: bool) -> None:
+            before = len(uploads)
+            attach(f"{name}.txt")
+            got = uploads[before:]
+            check(f"browser upload: {name}", got == [str(processed).lower()], got)
+
+        def choose(model: str) -> None:
+            page.locator(BUTTON).first.click()
+            page.locator(f'button[data-value="{model}"]').click()
+            page.wait_for_timeout(700)
+            page.keyboard.press("Escape")
+
+        def send(text: str) -> None:
+            page.locator("#chat-input").click()
+            page.keyboard.insert_text(text)
+            page.keyboard.press("Enter")
+
+        def go(url: str) -> None:
+            page.goto(url)
+            try:
+                page.wait_for_selector(BUTTON)
+            except Exception:
+                check(f"browser: the chat page opens at {url}", False, page.inner_text("body"))
+                raise
+            page.wait_for_timeout(1500)
+
+        go(f"{address}/?models=hsr_files")
+        upload("hsr", False)
+        send(json.dumps({"cells": ["open('browser.txt', 'w').write('x')"]}))
+        try:
+            page.get_by_role("link", name="browser.txt").wait_for(timeout=60_000)
+            answered = True
+        except Exception:
+            answered = False
+        check("browser: hsr answers about an unprocessed file", answered, page.inner_text("body"))
+        chat = page.url
+        # The command comes with an attachment, and it must still be a command.
+        attach("with a command.txt")
+        send("/files")
+        try:
+            page.get_by_text("Занято").first.wait_for(timeout=30_000)
+            listed = True
+        except Exception:
+            listed = False
+        check("browser: a command with an attachment", listed, page.inner_text("body"))
+        choose("plain")
+        upload("switched to another model", True)
+        choose("hsr_files")
+        upload("switched back", False)
+        go(f"{address}/?models=plain")
+        upload("another model", True)
+        go(f"{address}/?models=hsr_files,plain")
+        upload("both models", True)
+        go(chat)
+        upload("saved chat", False)
+        go(f"{address}/?models=hsr_preset")
+        upload("workspace model", False)
+
+        go(f"{address}/?models=hsr_files&temporary-chat=true")
+        attach("temporary.txt")
+        send("hi")
+        try:
+            page.get_by_text("Откройте обычный чат").wait_for(timeout=30_000)
+            warned = True
+        except Exception:
+            warned = False
+        check("browser: a temporary chat explains the missing file", warned, page.inner_text("body"))
+
+
+if __name__ == "__main__":
+    main(*sys.argv[1:])

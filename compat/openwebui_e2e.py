@@ -3,6 +3,7 @@
     docker build --build-arg HSR_FEATURES=embedded-python -t hermes-rs:embedded .
     python3 -m compat.openwebui_e2e --hsr-image hermes-rs:embedded
 
+With --browser, the chat page is checked in Chromium instead of the API (downloads the Playwright image, 1 GB).
 Everything runs in a throwaway Compose project with synthetic keys and a scripted model server.
 """
 
@@ -25,6 +26,7 @@ import uuid
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UPSTREAM_KEY = "UPSTREAM-CANARY-KEY"
+PLAYWRIGHT = "1.49.0"
 MODEL_SERVER = (
     "import sys; sys.path.insert(0, '/compat'); import model_server as m; "
     "s = m.ThreadingHTTPServer(('0.0.0.0', 9000), m.Handler); "
@@ -380,11 +382,58 @@ def checks(project: str, port: int) -> None:
     expect("files survive", "Отчёт" in alice.ask("/files"))
 
 
+PLAIN_PIPE = """
+class Pipe:
+    async def pipe(self, body):
+        return "plain"
+"""
+
+
+def browser_checks(port: int) -> None:
+    admin = WebUi(port)
+    for _ in range(150):
+        try:
+            if admin.call("GET", "/health", timeout=2)[0] == 200:
+                break
+        except OSError:
+            pass
+        time.sleep(1)
+    person = {"name": "Admin", "email": "admin@example.com", "password": "synthetic-pass-1"}
+    admin.token = admin.json("POST", "/api/v1/auths/signup", person)["token"]
+    pipe = (ROOT / "deploy/openwebui/pipe.py").read_text(encoding="utf-8")
+    for name, content in (("hsr_files", pipe), ("plain", PLAIN_PIPE)):
+        form = {"id": name, "name": name.title(), "content": content, "meta": {"description": "t"}}
+        admin.json("POST", "/api/v1/functions/create", form)
+        admin.json("POST", f"/api/v1/functions/id/{name}/toggle", {})
+    admin.json("POST", "/api/v1/models/create", {
+        "id": "hsr_preset", "base_model_id": "hsr_files", "name": "Preset", "meta": {}, "params": {},
+    })
+    user = {"name": "carol", "email": "carol@example.com", "password": "synthetic-pass-1", "role": "user"}
+    token = admin.json("POST", "/api/v1/auths/add", user)["token"]
+    # The rich text editor would change the JSON that the scripted model expects.
+    settings = {"ui": {"richTextInput": False}}
+    WebUi(port, token).json("POST", "/api/v1/users/user/settings/update", settings)
+    script = (
+        f"pip install -q --break-system-packages --root-user-action=ignore playwright=={PLAYWRIGHT} "
+        '&& exec python /check.py "$@"'
+    )
+    output = run(
+        "docker", "run", "--rm", "--network", "host", "--ipc", "host",
+        "-v", f"{ROOT / 'compat/openwebui_browser.py'}:/check.py:ro",
+        f"mcr.microsoft.com/playwright/python:v{PLAYWRIGHT}-noble",
+        "bash", "-c", script, "_", f"http://127.0.0.1:{port}", token, check=False, timeout=600,
+    )
+    print(output, end="")
+    expect("all browser checks ran", output.count("ok    browser") + output.count("FAIL  browser") >= 10, output)
+    expect.failed += [line for line in output.splitlines() if line.startswith("FAIL")]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hsr-image", required=True)
     parser.add_argument("--webui-image", default="ghcr.io/open-webui/open-webui:v0.12.5-slim")
     parser.add_argument("--port", type=int, default=18099)
+    parser.add_argument("--browser", action="store_true", help="check the chat page instead of the API")
     args = parser.parse_args()
     project = f"hsre2e{secrets.token_hex(3)}"
     with tempfile.TemporaryDirectory(prefix="hsr-owui-") as directory:
@@ -416,7 +465,7 @@ def main() -> None:
             f"HSR_IMAGE={args.hsr_image}",
             f"HSR_BROKER_IMAGE={project}-broker",
             f"HSR_INSTANCE={project}",
-            "HSR_SUBNET_POOL=10.214.77.0/24",
+            f"HSR_SUBNET_POOL=10.214.{76 if args.browser else 77}.0/24",
             "HSR_IDLE_SECONDS=20",
             "HSR_WORKSPACE_MB=20",
         ]))
@@ -426,7 +475,7 @@ def main() -> None:
         ]
         try:
             run(*compose, "up", "-d", "--build", timeout=600)
-            checks(project, args.port)
+            browser_checks(args.port) if args.browser else checks(project, args.port)
         except Exception:
             print(run(*compose, "logs", "--tail", "60", "open-webui", "hsr-broker", check=False))
             raise

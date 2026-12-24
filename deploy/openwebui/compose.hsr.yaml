@@ -6,6 +6,10 @@ services:
     environment:
       HSR_BROKER_URL: http://hsr-broker:8080
       HSR_BROKER_SECRET: ${HSR_BROKER_SECRET:?set HSR_BROKER_SECRET in .env}
+    volumes:
+      # Files for hsr are stored without text extraction and embeddings, see README.md.
+      # Open WebUI copies this file to /static/loader.js when it starts.
+      - ./hsr/loader.js:/app/build/static/loader.js:ro
 
   hsr-broker:
     # Published with every release. `up --build` builds it from this directory instead.
