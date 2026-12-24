@@ -124,6 +124,21 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(data)
             return
+        if self.server.scenario == "code":
+            # {"cells": [...], "refuse": N}: N requests are refused first, in a gateway's own words.
+            last = body["messages"][-1]
+            refuse = re.search(r'"refuse": (\d+)', str(last["content"])) if last["role"] == "user" else None
+            if refuse:
+                self.server.refused = getattr(self.server, "refused", 0) + 1
+                if self.server.refused <= int(refuse[1]):
+                    data = b'{"error":{"type":"upstream_error","message":"upstream busy"}}'
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.server.refused = 0
         if self.server.scenario == "stall":
             time.sleep(30)
             return
