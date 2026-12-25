@@ -1814,7 +1814,8 @@ class CliTest(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Ответ модели", result.stdout)
-        self.assertEqual([request["model"] for request in requests], ["primary"])
+        # The same route is asked again, twice.
+        self.assertEqual([request["model"] for request in requests], ["primary"] * 3)
 
     def test_retries_disconnected_request_before_streaming(self):
         result, requests = self.chat_with_profile()
@@ -1994,7 +1995,7 @@ class CliTest(unittest.TestCase):
         self.assertNotIn("Ответ модели", result.stdout)
         self.assertNotIn("Tool started:", result.stderr)
         with urlopen(self.base + "/requests", timeout=5) as response:
-            self.assertEqual(len(json.load(response)), 1)
+            self.assertEqual(len(json.load(response)), 3)
 
     def test_retries_after_tool_result_without_repeating_tool_call(self):
         env = {"PATH": os.environ.get("PATH", ""), "HERMES_API_KEY": "fixture"}

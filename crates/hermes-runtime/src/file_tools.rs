@@ -465,6 +465,11 @@ impl<'a> FileWorkspace<'a> {
         limit: u64,
         tail: Option<u64>,
     ) -> Result<Value, String> {
+        if raw_bytes.starts_with(b"AC10") {
+            return Err(format!(
+                "'{path}' is an AutoCAD drawing. Read its texts, dimensions, tables and blocks in `execute_code` with `from hermes_tools import dwg_read`."
+            ));
+        }
         let data = String::from_utf8(raw_bytes)
             .map_err(|_| "File must be UTF-8 text no larger than 10 MB".to_owned())?;
         if data.contains('\0') {

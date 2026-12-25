@@ -1744,3 +1744,149 @@ async fn mime_and_delivery_format_400_do_not_disable_subsequent_png_images() {
         );
     }
 }
+
+#[tokio::test]
+async fn too_many_pictures_leave_the_newest_one_and_a_hint() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = hermes_runtime::paths::canonical(dir.path()).unwrap();
+    std::fs::write(root.join("a.png"), TINY_PNG).unwrap();
+    std::fs::write(root.join("b.png"), TINY_PNG).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::<Value>::new();
+        for step in 0..4 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let (_, _, body) = read_http_request(&mut stream).unwrap();
+            seen.push(serde_json::from_slice(&body).unwrap());
+            let (status, reply) = match step {
+                0 => (
+                    "200 OK",
+                    tool_completion("c1", "read_file", json!({"path": "a.png"})),
+                ),
+                1 => (
+                    "200 OK",
+                    tool_completion("c2", "read_file", json!({"path": "b.png"})),
+                ),
+                2 => (
+                    "400 Bad Request",
+                    json!({"error": {"message": "Request decoded media exceeds the limit"}}),
+                ),
+                _ => ("200 OK", text_completion("done")),
+            };
+            write_http(
+                &mut stream,
+                status,
+                "application/json",
+                reply.to_string().as_bytes(),
+            );
+        }
+        seen
+    });
+    let route = ModelRoute {
+        provider: Provider::OpenAi(
+            OpenAiProvider::new(&format!("http://{addr}/v1"), "k", Duration::from_secs(5))
+                .unwrap()
+                .with_streaming(false),
+        ),
+        provider_name: "custom",
+        model: "vision-with-media-cap".into(),
+    };
+    let policy = ToolPolicy::default();
+    let ack = IntentAckContinuation::default();
+    let out = run_turn(
+        &route,
+        &[],
+        "Compare a.png and b.png",
+        base_options(&root, None, &policy, &ack),
+        TurnHistory::default(),
+        |_| {},
+        |_| async { ApprovalDecision::Approved },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(out, TurnOutcome::Completed(_)));
+    let seen = server.join().unwrap();
+    let images = |request: &Value| request.to_string().matches("data:image/png").count();
+    assert_eq!((images(&seen[2]), images(&seen[3])), (2, 1));
+    assert!(seen[3]
+        .to_string()
+        .contains("call vision_analyze with its path"));
+}
+
+/// Answers begin and break off `broken` times: with a truncated chunk, as a proxy does it, or with
+/// text already shown. Returns the outcome, the shown text and the number of requests.
+async fn interrupted_turn(broken: usize, text: &str) -> (Result<String, String>, String, usize) {
+    let dir = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let chunk = |delta: Value, finish: Value| {
+        let event = json!({"choices": [{"index": 0, "delta": delta, "finish_reason": finish}]});
+        format!("data: {event}\n\n")
+    };
+    let half = chunk(json!({"content": text, "reasoning": "hm"}), Value::Null);
+    let whole = chunk(json!({"content": "the answer"}), json!("stop")) + "data: [DONE]\n\n";
+    let requests = Arc::new(Mutex::new(0));
+    let counted = Arc::clone(&requests);
+    thread::spawn(move || {
+        while let Some(mut stream) = accept_timeout(&listener) {
+            read_http_request(&mut stream).unwrap();
+            let mut count = counted.lock().unwrap();
+            *count += 1;
+            if *count > broken {
+                write_http(&mut stream, "200 OK", "text/event-stream", whole.as_bytes());
+                continue;
+            }
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\
+                        Transfer-Encoding: chunked\r\n\r\n";
+            let body = format!("{head}{:x}\r\n{half}\r\nHTTP/1.1 502 Bad", half.len());
+            stream.write_all(body.as_bytes()).unwrap();
+        }
+    });
+    let route = ModelRoute {
+        provider: Provider::OpenAi(
+            OpenAiProvider::new(&format!("http://{addr}/v1"), "k", Duration::from_secs(5)).unwrap(),
+        ),
+        provider_name: "custom",
+        model: "m".into(),
+    };
+    let policy = ToolPolicy::default();
+    let ack = IntentAckContinuation::default();
+    let mut shown = String::new();
+    let out = run_turn(
+        &route,
+        &[],
+        "hello",
+        base_options(dir.path(), None, &policy, &ack),
+        TurnHistory::default(),
+        |event| {
+            if let hermes_runtime::turn::TurnEvent::Text(text) = event {
+                shown.push_str(text);
+            }
+        },
+        |_| async { ApprovalDecision::Approved },
+    )
+    .await;
+    let out = match out {
+        Ok(TurnOutcome::Completed(turn)) => Ok(turn.final_response().to_owned()),
+        Ok(_) => Err("not completed".to_owned()),
+        Err(error) => Err(format!("{error:?}")),
+    };
+    let count = *requests.lock().unwrap();
+    (out, shown, count)
+}
+
+#[tokio::test]
+async fn an_answer_that_breaks_off_is_asked_for_again() {
+    let (out, shown, requests) = interrupted_turn(2, "").await;
+    assert_eq!((out.as_deref(), requests), (Ok("the answer"), 3));
+    assert_eq!(shown, "the answer");
+
+    let (out, shown, requests) = interrupted_turn(1, "the ans").await;
+    assert_eq!((out.as_deref(), requests), (Ok("the answer"), 2));
+    assert_eq!(shown, "the ans\n\nthe answer");
+
+    let (out, _, requests) = interrupted_turn(9, "").await;
+    assert!(out.is_err());
+    assert_eq!(requests, 3);
+}

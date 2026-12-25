@@ -7,6 +7,8 @@ mod browser_exec;
 mod browser_supervisor;
 mod browser_url_policy;
 mod browser_vault;
+mod cad;
+mod cad_edit;
 mod clarify;
 mod compaction;
 mod compaction_window;
@@ -38,6 +40,7 @@ pub mod model_metadata;
 mod office_tools;
 pub mod paths;
 mod pdf_extract;
+mod pdf_render;
 #[cfg(unix)]
 pub mod process;
 #[cfg(not(unix))]

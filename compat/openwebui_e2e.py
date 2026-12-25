@@ -149,7 +149,7 @@ class WebUi:
             raise RuntimeError(reply)
         return reply["choices"][0]["message"]["content"]
 
-    def start_chat(self, content, files=()) -> tuple[str, str]:
+    def start_chat(self, content, files=(), folder=None) -> tuple[str, str]:
         """Send a message the way the browser does: a saved chat answered by a background task."""
         question, answer = str(uuid.uuid4()), str(uuid.uuid4())
         attached = [{"type": "file", "id": i, "name": n} for i, n in files]
@@ -159,6 +159,7 @@ class WebUi:
             "model": "hsr_files", "stream": True, "parent_id": None, "id": answer,
             "session_id": uuid.uuid4().hex, "user_message": message, "files": attached,
             "messages": [{"role": "user", "content": content}],
+            **({"folder_id": folder} if folder else {}),
         })
         return reply["chat_id"], answer
 
@@ -258,6 +259,11 @@ def checks(project: str, port: int) -> None:
     expect("a rate limit is waited out", "after the limit" in last_results(), last_results())
     answer = alice.ask(json.dumps(refused | {"refuse": 99}))
     expect("a lasting rate limit is explained", "лимит запросов" in answer, answer)
+    dropped = {"cells": ["print('after the break')"], "drop": 2}
+    alice.ask(json.dumps(dropped))
+    expect("a broken connection is asked again", "after the break" in last_results(), last_results())
+    answer = alice.ask(json.dumps(dropped | {"drop": 99}))
+    expect("a lasting break is explained", "обрывает связь" in answer, answer)
 
     # A document is translated in place.
     answer = alice.cells(
@@ -346,6 +352,20 @@ def checks(project: str, port: int) -> None:
     expect("the status names the tool plainly", "mcp__" not in str(message.get("statusHistory")), message)
     bob.wait_message(*bob.start_chat(json.dumps({"cells": [tool("view_knowledge_file", file_id=hidden)]})))
     expect("their owner reads it", "Пароль Боба" in last_results(), last_results())
+    # A folder brings its own prompt, and narrows the knowledge to the bases attached to it.
+    menu, _ = knowledge([alice], "Столовая", "меню.txt", "По четвергам в столовой борщ.")
+    folder = alice.json("POST", "/api/v1/folders/", {"name": "Обеды", "data": {
+        "system_prompt": "Отвечай как повар.",
+        "files": [{"type": "collection", "id": menu, "name": "Столовая"}],
+    }})["id"]
+    cells = [tool("list_knowledge"), tool("query_knowledge_files", query="заявление на отпуск или борщ")]
+    alice.wait_message(*alice.start_chat(json.dumps({"cells": cells}), folder=folder))
+    system = str(last_request()["messages"][0]["content"])
+    expect("the prompt of the folder is used", "Отвечай как повар." in system, system[-600:])
+    results = last_results()
+    expect("the knowledge of the folder is read", "Столовая" in results and "борщ" in results, results)
+    expect("other bases are not mixed in", "за 14 дней" not in results, results)
+
     alice.cells("print(1)")
     offered = {t["function"]["name"] for t in last_request()["tools"]}
     expect("without a browser there are no such tools", not any("openwebui" in n for n in offered), offered)

@@ -236,13 +236,25 @@ impl ProviderError {
     }
 
     pub(crate) fn allows_fallback(&self) -> bool {
+        if self.is_interrupted() {
+            return true;
+        }
         match self {
             Self::Http(error) => {
                 error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
             }
             Self::HttpStatus(status) => matches!(status, 401..=404 | 429 | 500..=599),
-            Self::IncompleteStream | Self::InvalidSse(SseError::IncompleteEvent) => true,
             Self::Upstream { fallback, .. } => *fallback,
+            _ => false,
+        }
+    }
+
+    /// The connection broke while the answer was arriving: the same request may well succeed.
+    /// Silence until the time limit is not meant, asking again would only double the wait.
+    pub(crate) fn is_interrupted(&self) -> bool {
+        match self {
+            Self::Http(error) => !error.is_timeout() && (error.is_body() || error.is_decode()),
+            Self::IncompleteStream | Self::InvalidSse(SseError::IncompleteEvent) => true,
             _ => false,
         }
     }

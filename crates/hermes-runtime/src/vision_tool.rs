@@ -281,7 +281,10 @@ pub(crate) async fn load_image(
     }
 }
 
-fn decode_image_to_rgb(bytes: &[u8], mime_type: &str) -> Result<(u32, u32, Vec<u8>), String> {
+pub(crate) fn decode_image_to_rgb(
+    bytes: &[u8],
+    mime_type: &str,
+) -> Result<(u32, u32, Vec<u8>), String> {
     match mime_type {
         "image/jpeg" => crate::pdf_extract::decode_jpeg_to_rgb_pixels(bytes)
             .ok_or_else(|| "Failed to decode JPEG for region crop".to_owned()),
@@ -397,6 +400,101 @@ fn crop_loaded_image(
         },
         [x1, y1, x2, y2],
     ))
+}
+
+/// `image_edit`: crop, turn and shrink a PNG or JPEG picture; the result is a PNG file.
+pub(crate) fn image_edit(root: &Path, profile: Option<&Path>, args: &Value) -> Value {
+    crate::excel_tools::with_status(
+        edit_image(root, profile, args).unwrap_or_else(|error| json!({"error": error})),
+    )
+}
+
+fn edit_image(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, String> {
+    let path = args["path"].as_str().ok_or("path is required")?;
+    let out = args["out_path"].as_str().ok_or("out_path is required")?;
+    if !out.to_ascii_lowercase().ends_with(".png") {
+        return Err("out_path must end with .png".to_owned());
+    }
+    let target = crate::excel_tools::resolve_workspace_path(root, profile, out, false)?;
+    let loaded = load_local_image(path, root, profile)?;
+    let (mut width, mut height, mut rgb) = decode_image_to_rgb(&loaded.raw_bytes, loaded.mime_type)
+        .map_err(|e| e.replace(" for region crop", ""))?;
+    if !args["crop"].is_null() {
+        let sides: Option<Vec<u32>> = args["crop"].as_array().and_then(|a| {
+            a.iter()
+                .map(|v| v.as_f64().filter(|v| *v >= 0.0).map(|v| v.round() as u32))
+                .collect()
+        });
+        let Some(&[x0, y0, x1, y1]) = sides.as_deref() else {
+            return Err("crop must be [left, top, right, bottom] in pixels".to_owned());
+        };
+        let (x1, y1) = (x1.min(width), y1.min(height));
+        if x0 >= x1 || y0 >= y1 {
+            return Err(format!(
+                "nothing is left: the picture is {width}x{height} pixels"
+            ));
+        }
+        let row = width as usize * 3;
+        let mut part = Vec::with_capacity((x1 - x0) as usize * (y1 - y0) as usize * 3);
+        for line in rgb.chunks_exact(row).take(y1 as usize).skip(y0 as usize) {
+            part.extend_from_slice(&line[x0 as usize * 3..x1 as usize * 3]);
+        }
+        (width, height, rgb) = (x1 - x0, y1 - y0, part);
+    }
+    let turn = args["rotate"].as_f64().unwrap_or(0.0);
+    if turn % 90.0 != 0.0 {
+        return Err("rotate must be 90, 180 or 270 degrees clockwise".to_owned());
+    }
+    let turn = turn.rem_euclid(360.0) as i32;
+    if turn != 0 {
+        (width, height, rgb) = crate::pdf_extract::rotate_rgb_buffer(&rgb, width, height, turn);
+    }
+    if let Some(side) = args["max_side"].as_f64().filter(|side| *side >= 1.0) {
+        (width, height, rgb) = shrink(&rgb, width, height, side);
+    }
+    let png = crate::pdf_extract::encode_png_compressed(
+        width,
+        height,
+        8,
+        2,
+        &rgb,
+        width as usize * 3,
+        MAX_IMAGE_BYTES,
+    )
+    .ok_or("the result is too large")?;
+    crate::excel_tools::write_file_atomically(&target, |file| {
+        std::io::Write::write_all(file, &png).map_err(|e| e.to_string())
+    })?;
+    Ok(json!({"path": out, "width": width, "height": height, "bytes": png.len()}))
+}
+
+/// Make the longer side at most `side` pixels; each new pixel is the mean of those it covers.
+fn shrink(rgb: &[u8], width: u32, height: u32, side: f64) -> (u32, u32, Vec<u8>) {
+    let factor = side / f64::from(width.max(height));
+    if factor >= 1.0 {
+        return (width, height, rgb.to_vec());
+    }
+    let new = |length: u32| ((f64::from(length) * factor).round() as usize).max(1);
+    let (old_w, old_h) = (width as usize, height as usize);
+    let (new_w, new_h) = (new(width), new(height));
+    let mut out = Vec::with_capacity(new_w * new_h * 3);
+    for y in 0..new_h {
+        let rows = y * old_h / new_h..((y + 1) * old_h).div_ceil(new_h);
+        for x in 0..new_w {
+            let columns = x * old_w / new_w..((x + 1) * old_w).div_ceil(new_w);
+            let (mut sum, count) = ([0usize; 3], rows.len() * columns.len());
+            for row in rows.clone() {
+                let line = &rgb[(row * old_w + columns.start) * 3..(row * old_w + columns.end) * 3];
+                for pixel in line.as_chunks::<3>().0 {
+                    for (sum, value) in sum.iter_mut().zip(pixel) {
+                        *sum += usize::from(*value);
+                    }
+                }
+            }
+            out.extend(sum.map(|sum| (sum / count) as u8));
+        }
+    }
+    (new_w as u32, new_h as u32, out)
 }
 
 pub(crate) async fn execute(
@@ -567,6 +665,32 @@ mod tests {
             err.contains("pdf_extract_images"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn image_edit_crops_turns_and_shrinks() {
+        let dir = tempfile::tempdir().unwrap();
+        // 4x2: the left half is red, the right half blue.
+        let row = [[255u8, 0, 0], [255, 0, 0], [0, 0, 255], [0, 0, 255]].concat();
+        let png = crate::pdf_extract::encode_png_compressed(4, 2, 8, 2, &row.repeat(2), 12, 10_000);
+        std::fs::write(dir.path().join("a.png"), png.unwrap()).unwrap();
+        let run = |args: Value| {
+            let mut args = args;
+            args["path"] = json!("a.png");
+            args["out_path"] = json!("out/b.png");
+            let result = image_edit(dir.path(), None, &args);
+            let file = std::fs::read(dir.path().join("out/b.png")).unwrap_or_default();
+            (result, decode_image_to_rgb(&file, "image/png").ok())
+        };
+        let (bad, _) = run(json!({"crop": [4, 0, 9, 9]}));
+        assert_eq!(bad["status"], "error");
+        assert!(bad["error"].as_str().unwrap().contains("4x2"), "{bad}");
+        let (_, image) = run(json!({"crop": [1, 0, 3, 1], "rotate": 90}));
+        assert_eq!(image.unwrap(), (1, 2, vec![255, 0, 0, 0, 0, 255]));
+        let (done, image) = run(json!({"max_side": 2}));
+        assert_eq!(done["status"], "ok");
+        assert_eq!(image.unwrap(), (2, 1, vec![255, 0, 0, 0, 0, 255]));
+        assert_eq!(run(json!({"rotate": 45})).0["status"], "error");
     }
 
     #[tokio::test]

@@ -1971,16 +1971,23 @@ mod _hermes_bridge {
     fn call_tool(tool: String, args_json: String, vm: &VirtualMachine) -> PyResult<String> {
         let tracked_write_target = if matches!(
             tool.as_str(),
-            "write_file" | "xlsx_write" | "docx_write" | "docx_edit" | "pptx_write"
+            "write_file"
+                | "xlsx_write"
+                | "docx_write"
+                | "docx_edit"
+                | "pptx_write"
+                | "image_edit"
+                | "dwg_edit"
         ) {
             serde_json::from_str::<Value>(&args_json)
                 .ok()
                 .and_then(|v| {
-                    let written = if tool == "docx_edit" {
-                        "out_path"
-                    } else {
-                        "path"
-                    };
+                    let written =
+                        if matches!(tool.as_str(), "docx_edit" | "image_edit" | "dwg_edit") {
+                            "out_path"
+                        } else {
+                            "path"
+                        };
                     v.get(written).and_then(Value::as_str).map(str::to_owned)
                 })
                 .filter(|p| !p.trim().is_empty())
@@ -2331,6 +2338,9 @@ fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
         "pptx_write",
         "pdf_read",
         "pdf_extract_images",
+        "dwg_read",
+        "dwg_edit",
+        "image_edit",
         "http_request",
     ];
     for t in tools {
@@ -3730,7 +3740,7 @@ def _install_subprocess_shim():
                 "third-party PyPI packages cannot be imported into this RustPython kernel. "
                 "Do NOT run pip install — use Python stdlib or built-in hermes_tools helpers "
                 "(xlsx_read/xlsx_write, docx_read/docx_write/docx_edit, pptx_read/pptx_write, pdf_read, "
-                "pdf_extract_images, vision_analyze, http_request) instead."
+                "pdf_extract_images, dwg_read, dwg_edit, image_edit, vision_analyze, http_request) instead."
             )
 
     def run(args, *, stdin=None, input=None, stdout=None, stderr=None, capture_output=False,
@@ -4660,6 +4670,9 @@ mod tests {
                         "pptx_write" => crate::office_tools::pptx_write(dir, None, &args),
                         "pptx_read" => crate::office_tools::pptx_read(dir, None, &args),
                         "pdf_read" => crate::execute_code::pdf_read_tool(dir, None, &args),
+                        "dwg_edit" => crate::cad_edit::dwg_edit(dir, None, &args),
+                        "image_edit" => crate::vision_tool::image_edit(dir, None, &args),
+                        "dwg_read" => crate::cad::dwg_read(dir, None, &args),
                         "pdf_extract_images" => {
                             let prof = dir.join(".hermes-profile");
                             crate::execute_code::pdf_extract_images_tool(dir, Some(&prof), &args)
@@ -6020,7 +6033,7 @@ print("PATH_EXE_OK", repr(sys.executable))
             ),
             (4, {
                 let mut v = format!(
-                    "<< /Type /XObject /Subtype /Image /Width 32 /Height 32 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
+                    "<< /Type /XObject /Subtype /Image /Width 1240 /Height 1754 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Filter /DCTDecode /Length {} >>\nstream\n",
                     fake_jpeg.len()
                 )
                 .into_bytes();
