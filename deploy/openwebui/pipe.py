@@ -2,7 +2,7 @@
 title: Работа с файлами (hsr)
 description: Runs hsr in a private sandbox of the current user and returns the files it made.
 required_open_webui_version: 0.12.0
-version: 0.5.0
+version: 0.6.0
 """
 
 # Open WebUI Pipe for the hsr broker. Tested with Open WebUI 0.12.5.
@@ -12,6 +12,7 @@ version: 0.5.0
 #                      environment and not from a valve, so it never reaches the database.
 #   HSR_BROKER_URL     optional, http://hsr-broker:8080 by default.
 
+import asyncio
 import base64
 import binascii
 import json
@@ -35,6 +36,16 @@ Attachments are in `uploads/`. Do not overwrite them unless the user asks: save 
 outside `uploads/`. Every file you create or change is offered to the user as a download, so do not
 invent download links; just name the files. Python runs on RustPython without pandas, numpy or
 openpyxl: use `hermes_tools` helpers for Excel, Word, PowerPoint and PDF files."""
+KNOWLEDGE = """The user has knowledge bases in Open WebUI: the `mcp__openwebui__*` tools search and read them.
+Look there when the task may need internal documents that are not in the current directory."""
+# Tools of Open WebUI that only read knowledge bases. Which of them exist depends on its settings.
+KNOWLEDGE_TOOLS = (
+    "list_knowledge, list_knowledge_bases, search_knowledge_bases, query_knowledge_bases, "
+    "search_knowledge_files, query_knowledge_files, grep_knowledge_files, view_knowledge_file, "
+    "kb_exec"
+)
+TOOL_SECONDS = 110  # less than the broker waits
+MAX_TOOL_CHARS = 200_000
 IMAGE_TYPES = {
     "image/png": "png",
     "image/jpeg": "jpg",
@@ -71,6 +82,33 @@ def markdown_text(name: str) -> str:
     return re.sub(r"([\\\[\]`*_<>])", r"\\\1", name)
 
 
+def sources_of(name: str, result: str) -> list[dict]:
+    """The documents a knowledge tool has quoted, for the list of sources under the answer."""
+    try:
+        found = json.loads(result)
+    except ValueError:
+        return []
+    if name == "view_knowledge_file" and isinstance(found, dict) and "error" not in found:
+        found = [{**found, "source": found.get("filename"), "file_id": found.get("id")}]
+    elif name != "query_knowledge_files" or not isinstance(found, list):
+        return []
+    sources = {}
+    for piece in found:
+        title = str(piece.get("source") or "file")
+        key = piece.get("file_id") or piece.get("note_id") or title
+        source = sources.setdefault(
+            key,
+            {
+                "source": {"id": key, "name": title, "type": piece.get("type") or "file"},
+                "document": [],
+                "metadata": [],
+            },
+        )
+        source["document"].append(str(piece.get("content") or "")[:2000])
+        source["metadata"].append({"file_id": key, "name": title, "source": title})
+    return list(sources.values())
+
+
 class Pipe:
     class Valves(BaseModel):
         max_result_files: int = Field(
@@ -78,6 +116,11 @@ class Pipe:
         )
         history_messages: int = Field(
             default=40, description="Сколько прошлых сообщений чата передавать модели"
+        )
+        webui_tools: str = Field(
+            default=KNOWLEDGE_TOOLS,
+            description="Встроенные инструменты Open WebUI, доступные агенту, через запятую. "
+            "По умолчанию — только чтение баз знаний; пустая строка отключает",
         )
 
     def __init__(self):
@@ -189,7 +232,8 @@ class Pipe:
             self._broker("/v1/files/content"), params={"path": path}, headers=self._auth(user_id)
         ) as source:
             await self._check(source)
-            form = aiohttp.FormData()
+            # Quoted, a Russian name would be stored as "%D0%98…" and saved garbled.
+            form = aiohttp.FormData(quote_fields=False)
             form.add_field(
                 "file",
                 source.content,
@@ -276,6 +320,7 @@ class Pipe:
         __event_emitter__=None,
         __event_call__=None,
         __task__: str = None,
+        __tools__: dict = None,
     ):
         # Titles, tags and search queries must not start a sandbox. Set a task model in
         # Admin Settings > Interface to get real ones.
@@ -283,8 +328,35 @@ class Pipe:
             return ""
         return self._answer(
             body, __user__["id"], __request__, __metadata__ or {}, __files__ or [],
-            __event_emitter__, __event_call__,
+            __event_emitter__, __event_call__, self._tools(__tools__),
         )
+
+    def _tools(self, found: dict | None) -> dict:
+        """The allowed built-in tools; Open WebUI has bound them to the person who asks."""
+        allowed = {name.strip() for name in self.valves.webui_tools.split(",")}
+        return {
+            name: tool
+            for name, tool in (found or {}).items()
+            if name in allowed and tool.get("type") == "builtin" and callable(tool.get("callable"))
+        }
+
+    async def _call_tool(self, tools: dict, event: dict, emitter) -> dict:
+        name, tool = event["name"], tools.get(event["name"])
+        if tool is None:
+            return {"id": event["id"], "result": "unknown tool", "error": True}
+        known = ((tool.get("spec") or {}).get("parameters") or {}).get("properties") or {}
+        arguments = {k: v for k, v in event["arguments"].items() if k in known}
+        try:
+            result = await asyncio.wait_for(tool["callable"](**arguments), TOOL_SECONDS)
+        except Exception as error:  # whatever a tool raises is for the model to deal with
+            return {"id": event["id"], "result": f"{type(error).__name__}: {error}", "error": True}
+        if not isinstance(result, str):
+            result = json.dumps(result, ensure_ascii=False, default=str)
+        for source in sources_of(name, result) if emitter else []:
+            await emitter({"type": "source", "data": source})
+        if len(result) > MAX_TOOL_CHARS:
+            result = result[:MAX_TOOL_CHARS] + "\n[the rest is cut off]"
+        return {"id": event["id"], "result": result}
 
     async def _ask(self, caller, event: dict) -> str | None:
         """Show a question of the model in the chat's own form; None when there is no answer."""
@@ -314,7 +386,7 @@ class Pipe:
         except Exception:  # closed, timed out, or a browser without this form
             return None
 
-    async def _answer(self, body, user_id, request, metadata, files, emitter, caller):
+    async def _answer(self, body, user_id, request, metadata, files, emitter, caller, tools):
         async def status(text: str, done: bool = False) -> None:
             if emitter:
                 data = {"description": text, "done": done}
@@ -350,7 +422,7 @@ class Pipe:
                     http, user_id, str(metadata.get("message_id") or int(time.time())),
                     turns[last].get("content"),
                 )
-                instructions = INSTRUCTIONS
+                instructions = INSTRUCTIONS + (f"\n{KNOWLEDGE}" if tools else "")
                 system = [
                     text_of(m.get("content"))
                     for m in body.get("messages", []) if m.get("role") == "system"
@@ -366,6 +438,7 @@ class Pipe:
                     "instructions": instructions,
                     "history": history,
                     "can_ask": caller is not None,
+                    "tools": [tool["spec"] for tool in tools.values()],
                 }
                 await status("Думаю…")
                 done, streamed, separate = None, False, False
@@ -406,11 +479,20 @@ class Pipe:
                                 yield f"\n\n> **{asked}**\n>\n> {said}\n\n"
                                 separate = False
                                 await status("Думаю…")
+                            elif event["event"] == "tool.call":
+                                reply = await self._call_tool(tools, event, emitter)
+                                async with http.post(
+                                    self._broker("/v1/runs/tool"),
+                                    json=reply,
+                                    headers=self._auth(user_id),
+                                ):
+                                    pass  # the run may have ended in the meantime
                             elif event["event"] == "tool.started":
                                 # Text before a tool call is a remark; the answer comes after it.
                                 separate, streamed = separate or streamed, False
                                 preview = " ".join(str(event.get("preview") or "").split())[:80]
-                                await status(f"{event['tool']}: {preview}".rstrip(": "))
+                                tool = event["tool"].removeprefix("mcp__openwebui__")
+                                await status(f"{tool}: {preview}".rstrip(": "))
                 if done is None:
                     raise PipeError("Связь с песочницей прервалась. Повторите запрос.")
                 # The text has been shown already, unless this `hsr` or model does not stream.
