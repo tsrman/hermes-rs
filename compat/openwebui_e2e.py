@@ -309,6 +309,47 @@ def checks(project: str, port: int) -> None:
     said = [m["content"] for m in last_request()["messages"] if m["role"] == "assistant"]
     expect("earlier links are not shown to the model", said[0] == "Done: a_b.docx", said)
 
+    # Knowledge bases of Open WebUI are read with the rights of the person, by the Pipe.
+    def knowledge(readers: list[WebUi], title: str, name: str, text: str) -> tuple[str, str]:
+        grants = [
+            {"principal_type": "user", "principal_id": reader.json("GET", "/api/v1/auths/")["id"], "permission": "read"}
+            for reader in readers
+        ]
+        form = {"name": title, "description": title, "access_grants": grants}
+        base = admin.json("POST", "/api/v1/knowledge/create", form)["id"]
+        file = admin.upload(name, text.encode())
+        admin.json("POST", "/api/v1/retrieval/process/file", {"file_id": file})
+        admin.json("POST", f"/api/v1/knowledge/{base}/file/add", {"file_id": file})
+        return base, file
+
+    def tool(name: str, **arguments) -> dict:
+        return {"tool": f"mcp__openwebui__{name}", "arguments": arguments}
+
+    knowledge([alice], "Регламенты", "отпуск.txt", "Заявление на отпуск подают за 14 дней.")
+    hidden_base, hidden = knowledge([bob], "Личное", "секрет.txt", "Пароль Боба: СИНИЦА.")
+    cells = [
+        tool("list_knowledge_bases"), tool("query_knowledge_files", query="заявление на отпуск"),
+        tool("view_knowledge_file", file_id=hidden), tool("grep_knowledge_files", pattern="СИНИЦА"),
+        tool("query_knowledge_files", query="пароль", knowledge_ids=[hidden_base]),
+    ]
+    message = alice.wait_message(*alice.start_chat(json.dumps({"cells": cells})))
+    request = last_request()
+    results = last_results()
+    offered = {t["function"]["name"] for t in request["tools"]}
+    expect("knowledge tools are offered", "mcp__openwebui__query_knowledge_files" in offered, offered)
+    expect("other Open WebUI tools are not",
+           not any(w in n for n in offered for w in ("memory", "note", "search_web", "chat", "calendar")), offered)
+    expect("a knowledge base is found and read", "Регламенты" in results and "за 14 дней" in results, results)
+    expect("the knowledge of others is not", "Пароль Боба" not in results and "Личное" not in results
+           and "Access denied" in results, results)
+    expect("the sources are shown", "отпуск.txt" in json.dumps(message.get("sources"), ensure_ascii=False), message)
+    expect("the status names the tool plainly", "mcp__" not in str(message.get("statusHistory")), message)
+    bob.wait_message(*bob.start_chat(json.dumps({"cells": [tool("view_knowledge_file", file_id=hidden)]})))
+    expect("their owner reads it", "Пароль Боба" in last_results(), last_results())
+    alice.cells("print(1)")
+    offered = {t["function"]["name"] for t in last_request()["tools"]}
+    expect("without a browser there are no such tools", not any("openwebui" in n for n in offered), offered)
+
     # Users are separated, and the provider key is not in the sandbox.
     probe = (
         "import glob, os\nfound = []\n"
@@ -355,6 +396,7 @@ def checks(project: str, port: int) -> None:
     expect("no Open WebUI", curl(f"http://{webui['IPAddress']}:8080/health") == "000")
     expect("no host", curl(f"http://{webui['Gateway']}:{port}/health") == "000")
     expect("no broker control API", curl("http://broker:8080/v1/files") == "403")
+    expect("the tools of Open WebUI need a token", curl("http://broker:8081/mcp") in ("401", "405"))
     expect("the model API needs a token", curl("http://broker:8081/v1/chat/completions") in ("401", "405"))
 
     # Nobody can answer a question asked through the API: the run goes on without waiting.
@@ -566,11 +608,20 @@ def main() -> None:
             "open-webui": {
                 "image": args.webui_image,
                 "ports": [f"127.0.0.1:{args.port}:8080"],
+                "depends_on": {"vectors": {"condition": "service_healthy"}},
                 "environment": {
                     "WEBUI_SECRET_KEY": "synthetic", "OFFLINE_MODE": "true",
                     "ENABLE_OLLAMA_API": "false", "ENABLE_OPENAI_API": "false",
                     "BYPASS_MODEL_ACCESS_CONTROL": "true",
+                    "RAG_EMBEDDING_ENGINE": "openai", "RAG_EMBEDDING_MODEL": "fixture",
+                    # The slim image has no vector store of its own.
+                    "VECTOR_DB": "pgvector", "PGVECTOR_DB_URL": "postgresql://postgres:synthetic@vectors/postgres",
+                    "RAG_OPENAI_API_BASE_URL": "http://fake:9001/v1", "RAG_OPENAI_API_KEY": "synthetic",
                 },
+            },
+            "vectors": {
+                "image": "pgvector/pgvector:pg17", "environment": {"POSTGRES_PASSWORD": "synthetic"},
+                "healthcheck": {"test": "pg_isready -h 127.0.0.1 -U postgres", "interval": "1s", "retries": 60},
             },
             "fake": {
                 "image": "python:3.13-slim", "command": ["python", "-c", MODEL_SERVER],

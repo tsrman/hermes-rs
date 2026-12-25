@@ -63,6 +63,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.server.requests.append(body)
             self.send_json(404, {"error": "responses are only recorded"})
             return
+        if self.path == "/v1/embeddings":
+            sent = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))["input"]
+            texts = [sent] if isinstance(sent, str) else sent
+            # Texts with the same letters are close to each other.
+            vectors = [[text.lower().count(c) + 0.01 for c in "абвгдеиклмнопрст"] for text in texts]
+            data = [{"index": i, "object": "embedding", "embedding": v} for i, v in enumerate(vectors)]
+            self.send_json(200, {"object": "list", "data": data, "model": "fixture"})
+            return
         if self.path == "/v1/audio/transcriptions":
             self.transcribe()
             return
@@ -244,6 +252,9 @@ class Handler(BaseHTTPRequestHandler):
             # {"questions": [...]} in place of a source asks the user.
             if wants_tool and isinstance(cells[step], dict):
                 function = {"name": "clarify", "arguments": json.dumps(cells[step])}
+                # {"tool": name, "arguments": {...}} calls any other tool.
+                if "tool" in cells[step]:
+                    function = {"name": cells[step]["tool"], "arguments": json.dumps(cells[step]["arguments"])}
             call_id = f"code-{step}"
             final_text = json.loads(messages[user_index]["content"]).get("say")
         elif scenario == "cron_failure":
