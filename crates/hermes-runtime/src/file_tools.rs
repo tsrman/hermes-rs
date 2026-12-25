@@ -992,7 +992,7 @@ impl<'a> FileWorkspace<'a> {
         }
         if target.exists() && crate::doc_extract::is_binary_document(&target) {
             return Err(format!(
-                "Refusing to overwrite existing binary document '{path}' with plain text. Use `execute_code` (`from hermes_tools import xlsx_write, docx_write, pptx_write` or built-in `sqlite3`) or appropriate utilities via `terminal` to modify it."
+                "Refusing to overwrite existing binary document '{path}' with plain text. Use `execute_code` (`from hermes_tools import xlsx_write, docx_write, docx_edit, pptx_write` or built-in `sqlite3`) or appropriate utilities via `terminal` to modify it."
             ));
         }
         platform::Target::open(&root, &target)

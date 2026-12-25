@@ -112,11 +112,43 @@ async fn inspect(path: &Path) -> Result<Info, String> {
     let info = parse_info(&text);
     if !info.audio && !info.video {
         return Err(format!(
-            "not a readable audio or video file: {}",
-            last_line(&text)
+            "not a readable audio or video file, or a damaged one ({}). Do not try to repair it by \
+             hand: tell the user, and suggest saving or converting it again",
+            problem(&text)
         ));
     }
     Ok(info)
+}
+
+/// The length of a video whose header does not tell it, as in live recordings: read to the end.
+async fn measure(path: &Path) -> Option<f64> {
+    let mut command = ffmpeg().ok()?;
+    command
+        .args(["-v", "error", "-y", "-i"])
+        .arg(input_arg(path))
+        .args(["-map", "0:v:0", "-c", "copy", "-f", "rawvideo"])
+        .args(["-progress", "pipe:2", "pipe:1"])
+        .stdout(Stdio::null());
+    let output = tokio::time::timeout(FRAME_TIMEOUT, command.output())
+        .await
+        .ok()?
+        .ok()?;
+    let text = String::from_utf8_lossy(&output.stderr);
+    let times = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("out_time="));
+    times
+        .filter_map(parse_time)
+        .next_back()
+        .filter(|time| *time > 0.0)
+}
+
+/// The first thing `ffmpeg` complained about: what follows is only its consequence.
+fn problem(text: &str) -> String {
+    let line = text
+        .lines()
+        .find_map(|line| line.strip_prefix('[')?.split_once("] "));
+    line.map_or_else(|| last_line(text), |(_, said)| last_line(said))
 }
 
 fn parse_info(text: &str) -> Info {
@@ -534,9 +566,12 @@ async fn video_frames_inner(
         .as_str()
         .ok_or("video_frames requires 'path'")?;
     let path = resolve_workspace_path(root, profile, path, true)?;
-    let info = inspect(&path).await?;
+    let mut info = inspect(&path).await?;
     if !info.video {
         return Err("the file has no video track".to_owned());
+    }
+    if info.duration.is_none() {
+        info.duration = measure(&path).await;
     }
     let (times, asked) = frame_times(&args, info.duration)?;
     let width = args["width"]
@@ -906,6 +941,23 @@ mod tests {
             root.join(shown).is_file() && !Path::new(shown).is_absolute(),
             "{result}"
         );
+
+        // A live recording does not tell its length.
+        let live = std::process::Command::new(FFMPEG.as_ref().unwrap())
+            .args(["-v", "error", "-i"])
+            .arg(input_arg(&root.join("видео: 1.avi")))
+            .args(["-c", "copy", "-live", "1", "-f", "matroska"])
+            .arg(root.join("live.mkv"))
+            .status();
+        assert!(live.unwrap().success());
+        let args = json!({"path": "live.mkv", "every": 1}).to_string();
+        let result = video_frames(&args, &root, Some(&profile)).await;
+        assert_eq!(
+            result["frames"].as_array().map(Vec::len),
+            Some(2),
+            "{result}"
+        );
+        assert!(result["duration"].as_f64().unwrap() > 3.5, "{result}");
 
         fs::write(root.join("notes.mp4"), "just text").unwrap();
         for (path, reason) in [("notes.mp4", "not a readable"), ("../x.mp4", "workspace")] {

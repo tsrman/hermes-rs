@@ -2,7 +2,7 @@
 
 A fast, standalone Rust implementation of [Hermes Agent](https://github.com/NousResearch/hermes-agent) — a single native CLI binary (`hsr`) with no Python runtime dependency, designed to live cleanly side-by-side with Python `hermes` using `~/.hsr` by default (override with `HSR_HOME` or `HERMES_HOME`) while staying drop-in compatible with existing `~/.hermes` profiles, `config.yaml`, `.env`, `auth.json`, skills, cron jobs, and SQLite `state.db` history.
 
-> Current releases: CLI **`v0.7.69`** (Linux x86_64/arm64 GNU & musl, macOS Apple Silicon & Intel, Windows x64) · Desktop GUI **`gui-v0.7.69`** (standalone `hsr-gui` for Linux GNU/musl & Windows x64; GUI versioning was synchronized with CLI starting at `0.7.14`, up from `gui-v0.4.11`)
+> Current releases: CLI **`v0.7.70`** (Linux x86_64/arm64 GNU & musl, macOS Apple Silicon & Intel, Windows x64) · Desktop GUI **`gui-v0.7.70`** (standalone `hsr-gui` for Linux GNU/musl & Windows x64; GUI versioning was synchronized with CLI starting at `0.7.14`, up from `gui-v0.4.11`)
 
 ## Highlights
 
@@ -18,7 +18,7 @@ A fast, standalone Rust implementation of [Hermes Agent](https://github.com/Nous
   - OpenAI-compatible Chat Completions (streaming & non-streaming), OpenAI Responses API, Anthropic Messages (API key & OAuth), AWS Bedrock (Converse REST + SigV4/Bearer + Guardrails + Mantle Responses), Google Vertex AI (Service Account RS256 JWT & ADC), NVIDIA NIM, 32 named key-based providers, and OAuth refresh (`openai-codex`, `nous`, `xai-oauth`, `qwen-oauth`, `minimax-oauth`).
   - Multimodal image input across OpenAI Chat Completions, OpenAI Responses, Anthropic Messages, and AWS Bedrock Converse.
 - **Built-in tools & MCP**:
-  - Workspace-scoped file tools (`read_file` with image detection, document extraction including a bounded pure-Rust PDF fallback, and symlink/reparse checks, `search_files`, atomic `write_file` & `patch` on Linux, macOS, and Windows), local `terminal` (Linux/macOS with persistent shell state & `process_manage`/PTY; Windows foreground `cmd.exe` with Win32 Job Object process-tree cleanup, without `background`/`process_manage` or persistent shell env between calls), persistent `execute_code` kernel (system CPython on Linux/macOS/Windows; automatic embedded RustPython fallback on Windows and optional `--features embedded-python` on Unix) with native pure-Rust document & OCR helpers (`xlsx_read`/`xlsx_write`, `docx_read`/`docx_write` with embedded pictures, `pptx_read`/`pptx_write`, `pdf_read`, `pdf_extract_images`, and `vision_analyze` — no MS Office or Poppler required), `delegate_task` subagents (with nested depth, `list`/`steer`/`stop`/`continue`), `memory`, `todo_list`, `session_search`, `clarify`, `skills_list`/`skill_view`/`skill_manage`, `cronjob_manage`, `web_search`/`web_extract` (10 backends + keyless failover + website blocklist), `browser_cdp`, `vision_analyze`, `image_generate` (FAL.ai), `text_to_speech` (HTTP & local command), and `x_search` (xAI Responses).
+  - Workspace-scoped file tools (`read_file` with image detection, document extraction including a bounded pure-Rust PDF fallback, and symlink/reparse checks, `search_files`, atomic `write_file` & `patch` on Linux, macOS, and Windows), local `terminal` (Linux/macOS with persistent shell state & `process_manage`/PTY; Windows foreground `cmd.exe` with Win32 Job Object process-tree cleanup, without `background`/`process_manage` or persistent shell env between calls), persistent `execute_code` kernel (system CPython on Linux/macOS/Windows; automatic embedded RustPython fallback on Windows and optional `--features embedded-python` on Unix) with native pure-Rust document & OCR helpers (`xlsx_read`/`xlsx_write`, `docx_read`/`docx_write` with embedded pictures, `docx_edit` for changing the text of an existing document in place, `pptx_read`/`pptx_write`, `pdf_read`, `pdf_extract_images`, and `vision_analyze` — no MS Office or Poppler required), `delegate_task` subagents (with nested depth, `list`/`steer`/`stop`/`continue`), `memory`, `todo_list`, `session_search`, `clarify`, `skills_list`/`skill_view`/`skill_manage`, `cronjob_manage`, `web_search`/`web_extract` (10 backends + keyless failover + website blocklist), `browser_cdp`, `vision_analyze`, `image_generate` (FAL.ai), `text_to_speech` (HTTP & local command), and `x_search` (xAI Responses).
   - Full MCP client (`stdio`, Streamable HTTP, and legacy `sse`) with cancellation (`notifications/cancelled`), session recovery, resources, prompts, media caching, disk spillover, OAuth bearer tokens, and sanitized `initialize.instructions` injection into the system prompt for trusted servers (excluded when `trust: untrusted`).
 - **Security & approvals**:
   - Dangerous-command detector, allow/deny policies, hardline safety floor, secret redaction before persistence, SSRF protection (`url_safety`), and configurable `security.website_blocklist`.
@@ -41,7 +41,7 @@ Download the archive and `.sha256` checksum for your platform from [Releases](ht
 **Linux / macOS:**
 
 ```bash
-tag=v0.7.69
+tag=v0.7.70
 target=x86_64-unknown-linux-gnu
 archive="hsr-${tag#v}-$target.tar.gz"
 url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
@@ -65,7 +65,7 @@ url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
 **Windows (PowerShell):**
 
 ```powershell
-$Tag = 'v0.7.69'
+$Tag = 'v0.7.70'
 $Archive = "hsr-$($Tag.Substring(1))-x86_64-pc-windows-msvc.zip"
 $Url = "https://github.com/tsrman/hermes-rs/releases/download/$Tag"
 Invoke-WebRequest "$Url/$Archive" -OutFile $Archive

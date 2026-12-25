@@ -563,6 +563,8 @@ pub(crate) enum GatewayTurnStatus {
 
 pub(crate) struct GatewayTurnResult {
     pub status: GatewayTurnStatus,
+    /// The steps ran out: the output is the model's report on unfinished work.
+    pub iteration_limit: bool,
     pub output: String,
     pub input_tokens: u64,
     pub output_tokens: u64,
@@ -1014,6 +1016,7 @@ where
                         let msg = format!("failed saving session: {err}");
                         return Ok(GatewayTurnResult {
                             status: GatewayTurnStatus::Failed(msg.clone()),
+                            iteration_limit: false,
                             output: msg,
                             input_tokens,
                             output_tokens,
@@ -1024,6 +1027,7 @@ where
             *session_history = turn.into_history();
             Ok(GatewayTurnResult {
                 status: GatewayTurnStatus::Completed,
+                iteration_limit: false,
                 output,
                 input_tokens,
                 output_tokens,
@@ -1043,6 +1047,7 @@ where
             *session_history = turn.into_history();
             Ok(GatewayTurnResult {
                 status: GatewayTurnStatus::Interrupted,
+                iteration_limit: false,
                 output,
                 input_tokens,
                 output_tokens,
@@ -1069,6 +1074,7 @@ where
             };
             Ok(GatewayTurnResult {
                 status: GatewayTurnStatus::Failed(output.clone()),
+                iteration_limit: true,
                 output,
                 input_tokens: input_tokens.max(last_prompt_tokens),
                 output_tokens,
@@ -1103,6 +1109,7 @@ where
             };
             Ok(GatewayTurnResult {
                 status: GatewayTurnStatus::Failed(msg.clone()),
+                iteration_limit: false,
                 output: msg,
                 input_tokens: usage.0,
                 output_tokens: usage.1,

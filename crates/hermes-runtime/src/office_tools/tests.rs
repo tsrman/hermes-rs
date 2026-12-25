@@ -534,3 +534,143 @@ fn docx_write_refuses_bad_pictures_and_keeps_the_old_document() {
     let cached = cache.join("page.png");
     assert_eq!(write(cached.to_str().unwrap())["images_written"], 1);
 }
+
+const EDITED: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<w:document xmlns:w="w" xmlns:r="r" xmlns:mc="mc" xmlns:wp="wp"><w:body><!-- <w:p> -->
+<w:p w:rsidR="1"><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:bookmarkStart w:id="0" w:name="a"/><w:r><w:rPr><w:lang w:val="ru-RU"/></w:rPr><w:t>Отчёт &amp; </w:t></w:r><w:proofErr w:type="spellStart"/><w:r><w:t>план</w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve"> </w:t></w:r><w:r><w:rPr><w:b/></w:rPr><w:t>2025</w:t></w:r><w:bookmarkEnd w:id="0"/></w:p>
+<w:p><w:r><w:t xml:space="preserve">См. </w:t></w:r><w:hyperlink r:id="rId5"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t>сайт</w:t></w:r></w:hyperlink><w:r><w:footnoteReference w:id="2"/></w:r><w:r><w:t xml:space="preserve"> на странице </w:t></w:r><w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText> PAGE </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r><w:r><w:t>7</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t>.</w:t></w:r></w:p>
+<w:tbl><w:tr><w:tc><w:p><w:r><w:t>{{им</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:t>я}}</w:t></w:r><w:r><w:tab/><w:t>{{имя}}</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc></w:tr></w:tbl>
+<w:p><w:r><mc:AlternateContent><mc:Choice><w:drawing><wp:anchor><w:txbxContent><w:p><w:r><w:t>Врезка</w:t></w:r></w:p></w:txbxContent></wp:anchor></w:drawing></mc:Choice><mc:Fallback><w:pict><w:txbxContent><w:p><w:r><w:t>Врезка</w:t></w:r></w:p></w:txbxContent></w:pict></mc:Fallback></mc:AlternateContent></w:r><w:r><w:t>Рядом с врезкой</w:t></w:r></w:p>
+<w:p><w:r><w:t>Не трогать</w:t></w:r><w:del w:id="9"><w:r><w:delText>старое</w:delText></w:r></w:del></w:p>
+<w:sectPr/></w:body></w:document>"#;
+
+fn docx_with(dir: &Path, name: &str, document: &str) {
+    let header = r#"<w:hdr xmlns:w="w"><w:p><w:r><w:t>Шапка</w:t></w:r></w:p></w:hdr>"#;
+    let entries: [(&str, &[u8]); 4] = [
+        ("[Content_Types].xml", b"<Types/>"),
+        ("word/document.xml", document.as_bytes()),
+        ("word/header1.xml", header.as_bytes()),
+        ("word/media/image1.png", b"\x89PNG not really"),
+    ];
+    write_zip_entries(&dir.join(name), &entries).unwrap();
+}
+
+fn part(path: &Path, name: &str) -> String {
+    let data = fs::read(path).unwrap();
+    let zip = ZipArchive::from_bytes(&data, "DOCX").unwrap();
+    String::from_utf8(zip.read_entry(name).unwrap()).unwrap()
+}
+
+#[test]
+fn docx_edit_changes_text_and_keeps_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    docx_with(dir.path(), "in.docx", EDITED);
+    let read = |name: &str| docx_read(dir.path(), None, &json!({"path": name, "segments": true}));
+    let listed = read("in.docx");
+    let segments = listed["segments"].as_array().unwrap();
+    let texts: Vec<_> = segments
+        .iter()
+        .map(|s| s["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        texts,
+        [
+            "Отчёт & план <1>2025</1>",
+            "См. <1>сайт</1><2/> на странице <3/>.",
+            "{{им<1>я}}\t</1>{{имя}}",
+            "Рядом с врезкой",
+            "Врезка",
+            "Не трогать",
+            "Шапка",
+        ],
+        "{listed}"
+    );
+    assert_eq!(segments[0]["style"], "Heading1");
+    assert_eq!(segments[0]["marks"], json!({"1": "bold"}));
+    let kinds = json!({"1": "link", "2": "footnote", "3": "field"});
+    assert_eq!(segments[1]["marks"], kinds);
+    assert_eq!(segments[2]["where"], "table");
+    assert_eq!(segments[4]["where"], "text box");
+    assert_eq!(segments[6]["where"], "header");
+
+    let edited = docx_edit(
+        dir.path(),
+        None,
+        &json!({"path": "in.docx", "out_path": "out/new.docx",
+            "replace": {"0": "<1>2025</1> report & <plan>\nline", "1": "On page <3/>, see <1>the site</1><2/>.",
+                "4": "Box", "6": "Header"},
+            "find_replace": {"{{имя}}": "Анна", "нет такого": "x"}}),
+    );
+    assert_eq!(edited["status"], "ok", "{edited}");
+    assert_eq!(edited["segments_changed"], 5, "{edited}");
+    assert_eq!(edited["replacements"], 2);
+    assert_eq!(edited["not_found"], json!(["нет такого"]));
+    let out = dir.path().join("out/new.docx");
+    assert_all_xml_parts_well_formed(&out, "DOCX");
+    let xml = part(&out, "word/document.xml");
+    for expected in [
+        r#"<w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:bookmarkStart w:id="0" w:name="a"/><w:r><w:rPr><w:b/></w:rPr><w:t xml:space="preserve">2025</w:t></w:r>"#,
+        r#"<w:t xml:space="preserve"> report &amp; &lt;plan&gt;</w:t><w:br/>"#,
+        r#"<w:hyperlink r:id="rId5"><w:r><w:rPr><w:rStyle w:val="Hyperlink"/></w:rPr><w:t xml:space="preserve">the site</w:t></w:r></w:hyperlink><w:r><w:footnoteReference w:id="2"/></w:r>"#,
+        r#"<w:t>7</w:t></w:r><w:r><w:fldChar w:fldCharType="end"/></w:r><w:r><w:t xml:space="preserve">, see </w:t>"#,
+        r#"<w:tc><w:p><w:r><w:t xml:space="preserve">Анна</w:t></w:r><w:r><w:rPr><w:i/></w:rPr><w:tab/></w:r><w:r><w:t xml:space="preserve">Анна</w:t></w:r></w:p></w:tc><w:tc><w:p/></w:tc>"#,
+        r#"<w:p><w:r><w:t>Не трогать</w:t></w:r><w:del w:id="9">"#,
+        "<!-- <w:p> -->",
+    ] {
+        assert!(xml.contains(expected), "{expected}\n{xml}");
+    }
+    assert_eq!(xml.matches(">Box</w:t>").count(), 2, "{xml}");
+    assert_eq!(xml.matches("bookmarkEnd").count(), 1);
+    assert!(part(&out, "word/header1.xml").contains(">Header</w:t>"));
+    let original = fs::read(dir.path().join("in.docx")).unwrap();
+    let (old, new) = (original, fs::read(&out).unwrap());
+    let image = |data: &[u8]| {
+        let zip = ZipArchive::from_bytes(data, "DOCX").unwrap();
+        zip.read_entry("word/media/image1.png").unwrap()
+    };
+    assert_eq!(image(&old), image(&new));
+
+    // Writing every text back unchanged gives the same texts, marks included.
+    let same: serde_json::Map<_, _> = segments
+        .iter()
+        .map(|s| (s["id"].to_string(), s["text"].clone()))
+        .collect();
+    let args = json!({"path": "in.docx", "out_path": "same.docx", "replace": same});
+    let edited = docx_edit(dir.path(), None, &args);
+    assert_eq!(edited["segments_changed"], 7, "{edited}");
+    assert!(edited.get("warnings").is_none(), "{edited}");
+    assert_eq!(read("same.docx")["segments"], listed["segments"]);
+}
+
+#[test]
+fn docx_edit_refuses_wrong_marks_and_never_loses_objects() {
+    let dir = tempfile::tempdir().unwrap();
+    docx_with(dir.path(), "in.docx", EDITED);
+    let edit = |replace: serde_json::Value| {
+        let args = json!({"path": "in.docx", "out_path": "new.docx", "replace": replace});
+        docx_edit(dir.path(), None, &args)
+    };
+    for (text, reason) in [
+        ("a <7>b</7>", "no mark <7>"),
+        ("a <1>b", "not closed"),
+        ("a</1>", "not open"),
+        ("a <1/>", "needs text"),
+    ] {
+        let error = edit(json!({"0": text}))["error"].to_string();
+        assert!(
+            error.contains("segment 0") && error.contains(reason),
+            "{error}"
+        );
+    }
+    let error = edit(json!({"99": "x"}))["error"].to_string();
+    assert!(error.contains("no segment 99"), "{error}");
+    assert!(!dir.path().join("new.docx").exists());
+
+    let edited = edit(json!([{"id": 1, "text": "Коротко"}]));
+    assert_eq!(edited["warnings"].as_array().unwrap().len(), 1, "{edited}");
+    let xml = part(&dir.path().join("new.docx"), "word/document.xml");
+    assert!(xml.contains("footnoteReference") && xml.contains(" PAGE "));
+
+    let args = json!({"path": "in.docx", "out_path": "../x.docx", "find_replace": {"a": "b"}});
+    assert_eq!(docx_edit(dir.path(), None, &args)["status"], "error");
+}

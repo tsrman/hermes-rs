@@ -570,7 +570,12 @@ class Broker:
             },
             "approvals": {"edits": "off"},
             # Pauses of 2, 4, 8, 16 and 32 seconds outlast a limit per minute.
-            "agent": {"api_max_retries": 6},
+            # The step limit comes before the broker's call limit, so that the model can still
+            # report what is left to do.
+            "agent": {
+                "api_max_retries": 6,
+                "max_turns": max(self.settings.max_model_calls * 9 // 10, 1),
+            },
         }
         if self.settings.stt_url:
             config["stt"] = {
@@ -1050,7 +1055,7 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
     results: list[dict] = []
     try:
         after = await broker.listing(sandbox)
-        named = named_files((final or {}).get("output") or "", after)
+        named = named_files(str((final or {}).get("output") or (final or {}).get("error") or ""), after)
         changed = [path for path in sorted(after) if before.get(path) != after[path]]
         # An answer may name a file of an earlier run, for example one that was stopped.
         results = [
@@ -1059,10 +1064,20 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
     except (Refused, DockerError, aiohttp.ClientError) as error:
         log.warning("changed files are unknown: %s", error)
     if final is not None:
-        if final["event"] == "run.failed":
+        if final.get("iteration_limit"):
+            problem = (
+                "Работа не закончена: достигнут предел шагов на один запрос. Файлы сохранены, "
+                "чтобы продолжить, напишите «продолжай»."
+            )
+        elif final["event"] == "run.failed":
             log.error("run failed: %s", str(final.get("error"))[:500])
             problem = "Модель или инструмент вернули ошибку. Попробуйте ещё раз."
-            if user.model_status == 429:
+            if user.model_calls > broker.settings.max_model_calls:
+                problem = (
+                    "Достигнут предел обращений к модели на один запрос. Файлы сохранены, "
+                    "чтобы продолжить, напишите «продолжай»."
+                )
+            elif user.model_status == 429:
                 problem = (
                     "Сервер модели перегружен: превышен лимит запросов. Файлы сохранены. "
                     "Подождите пару минут и напишите «продолжай»."

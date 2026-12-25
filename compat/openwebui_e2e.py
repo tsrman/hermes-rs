@@ -249,12 +249,29 @@ def checks(project: str, port: int) -> None:
     alice.ask(f"/delete {name}")
     alice.ask("/delete other.txt")
 
+    answer = alice.ask(json.dumps({"cells": ["print('step')"] * 30, "say": "Осталось проверить"}))
+    expect("running out of steps is explained", "предел шагов" in answer and "вернули ошибку" not in answer, answer)
+
     # A rate limit is waited out; when it lasts, the person is told what to do.
     refused = {"cells": ["print('after the limit')"], "refuse": 5}
     alice.ask(json.dumps(refused))
     expect("a rate limit is waited out", "after the limit" in last_results(), last_results())
     answer = alice.ask(json.dumps(refused | {"refuse": 99}))
     expect("a lasting rate limit is explained", "лимит запросов" in answer, answer)
+
+    # A document is translated in place.
+    answer = alice.cells(
+        "from hermes_tools import docx_write, docx_read, docx_edit\n"
+        "docx_write('old.docx', 'Отчёт за **2025** год')\n"
+        "found = docx_read('old.docx', segments=True)['segments']\nprint(found)\n"
+        "print(docx_edit('old.docx', 'new.docx', replace={found[0]['id']: 'Report for <1>2025</1>'}))\n"
+        "print(docx_read('new.docx')['paragraphs'])"
+    )
+    results = last_results()
+    expect("a document is changed in place",
+           "Отчёт за <1>2025</1> год" in results and "['Report for 2025']" in results, results)
+    expect("the changed document is linked", "[new.docx](" in answer, answer)
+    alice.ask("/delete *.docx")
 
     # A video becomes a Word document with the spoken text and pictures.
     file_id = alice.upload("запись.avi", make_video())
@@ -563,6 +580,7 @@ def main() -> None:
             f"HSR_SUBNET_POOL=10.214.{76 if args.browser else 77}.0/24",
             "HSR_IDLE_SECONDS=20",
             "HSR_WORKSPACE_MB=20",
+            "HSR_MAX_MODEL_CALLS_PER_RUN=20",
             # The browser check answers a question later than this.
             f"HSR_STALL_SECONDS={15 if args.browser else 20}",
             f"HSR_RUN_SECONDS={15 if args.browser else 45}",

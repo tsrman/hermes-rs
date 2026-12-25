@@ -20,6 +20,7 @@ use super::{
 /// Arguments:
 /// - `path`: workspace-relative or absolute `.docx` path inside the workspace
 /// - `max_paragraphs`: optional paragraph cap (default 5000, max 50000)
+/// - `segments`: number the paragraphs for `docx_edit` instead
 pub(crate) fn docx_read(workspace_root: &Path, profile: Option<&Path>, args: &Value) -> Value {
     crate::excel_tools::with_status(docx_read_inner(workspace_root, profile, args))
 }
@@ -46,6 +47,15 @@ fn docx_read_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value) 
         Ok(z) => z,
         Err(err) => return json!({"error": err}),
     };
+    if args["segments"].as_bool() == Some(true) {
+        return match super::docx_edit::segments(&zip, max_paragraphs) {
+            Ok(mut listed) => {
+                listed.insert("path".into(), json!(path_str));
+                Value::Object(listed)
+            }
+            Err(err) => json!({"error": err}),
+        };
+    }
     let doc_bytes = match zip.read_entry("word/document.xml") {
         Ok(b) => b,
         Err(err) => return json!({"error": err}),
@@ -110,6 +120,7 @@ fn docx_read_inner(workspace_root: &Path, profile: Option<&Path>, args: &Value) 
         "paragraph_count": paragraphs.len(),
         "table_count": tables.len(),
         "truncated": truncated,
+        "hint": "to change this document and keep its formatting: docx_read(path, segments=True), then docx_edit",
     })
 }
 

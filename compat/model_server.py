@@ -232,10 +232,14 @@ class Handler(BaseHTTPRequestHandler):
                     call_id = "parent-pwd"
         elif scenario == "code":
             # The user message is JSON {"cells": [python source, ...]}; one execute_code call each.
-            user_index = max(i for i, message in enumerate(messages) if message.get("role") == "user")
+            # The request for a report when the steps run out is a later user message.
+            user_index = max(
+                i for i, message in enumerate(messages)
+                if message.get("role") == "user" and str(message["content"]).startswith("{")
+            )
             cells = json.loads(messages[user_index]["content"])["cells"]
             step = sum(message.get("role") == "tool" for message in messages[user_index + 1:])
-            wants_tool = step < len(cells)
+            wants_tool = step < len(cells) and body.get("tool_choice") != "none"
             function = {"name": "execute_code", "arguments": json.dumps({"code": cells[step]} if wants_tool else {})}
             # {"questions": [...]} in place of a source asks the user.
             if wants_tool and isinstance(cells[step], dict):
