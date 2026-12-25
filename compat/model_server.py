@@ -150,6 +150,18 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.write(data)
                     return
                 self.server.refused = 0
+            # {"cells": [...], "drop": N}: N answers begin and break off, as when the server restarts.
+            drop = re.search(r'"drop": (\d+)', str(last["content"])) if last["role"] == "user" else None
+            if drop:
+                self.server.dropped = getattr(self.server, "dropped", 0) + 1
+                if self.server.dropped <= int(drop[1]):
+                    event = {"choices": [{"index": 0, "delta": {"reasoning_content": "hm"}, "finish_reason": None}]}
+                    data = b"data: " + json.dumps(event).encode() + b"\n\n"
+                    self.wfile.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n"
+                                     b"Transfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n" % (len(data), data))
+                    self.close_connection = True
+                    return
+                self.server.dropped = 0
         if self.server.scenario == "stall":
             time.sleep(30)
             return

@@ -136,6 +136,9 @@ pub enum CompactionOutcome {
     Applied,
 }
 
+/// How often one step asks again after its answer broke off.
+const MAX_INTERRUPTIONS: u64 = 2;
+
 fn is_timeout_provider_error(error: &ProviderError) -> bool {
     matches!(error, ProviderError::Http(err) if err.is_timeout())
         || matches!(error, ProviderError::HttpStatus(408 | 429 | 502 | 504))
@@ -787,6 +790,65 @@ fn messages_have_image_url(messages: &[Value]) -> bool {
                     .any(|part| part.get("type").and_then(Value::as_str) == Some("image_url"))
             })
     })
+}
+
+/// Every request carries all pictures the tools have shown in this turn, and servers limit their
+/// size after unpacking (vLLM: about 700 MB).
+const MAX_TOOL_IMAGE_BYTES: usize = 400_000_000;
+const TOOL_IMAGES_CAPTION: &str = "Attached image(s) from the tool call above";
+const OLD_IMAGE_NOTE: &str = "[A picture shown here earlier was removed, because the pictures of one request may not exceed a size limit. To see it again, call vision_analyze with its path. When you look through many pictures, write down what you need from each one before opening the next.]";
+
+/// Bytes of the picture after unpacking, four for each pixel.
+fn unpacked_image_bytes(part: &Value) -> usize {
+    let url = part["image_url"]["url"].as_str().unwrap_or("");
+    let Some((_, data)) = url.split_once(";base64,") else {
+        return 0;
+    };
+    // The size is written at the beginning.
+    let head = data.get(..data.len().min(256 * 1024) / 4 * 4);
+    let size = head
+        .and_then(crate::providers::oauth::base64_decode_flexible)
+        .and_then(|head| imagesize::blob_size(&head).ok());
+    size.map_or(data.len().saturating_mul(8), |s| {
+        s.width.saturating_mul(s.height).saturating_mul(4)
+    })
+}
+
+/// Replace the oldest pictures shown by tools with a note until the rest fits. The newest one
+/// always stays.
+fn drop_old_tool_images(messages: &mut [Value], limit: usize) -> bool {
+    let (mut total, mut kept, mut dropped) = (0usize, 0usize, false);
+    for message in messages.iter_mut().rev() {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let from_tool = parts
+            .first()
+            .and_then(|part| part["text"].as_str())
+            .is_some_and(|text| text.starts_with(TOOL_IMAGES_CAPTION));
+        if !from_tool {
+            continue;
+        }
+        for part in parts.iter_mut().rev() {
+            if part["type"] != "image_url" {
+                continue;
+            }
+            total = total.saturating_add(unpacked_image_bytes(part));
+            if kept > 0 && total > limit {
+                *part = json!({"type": "text", "text": OLD_IMAGE_NOTE});
+                dropped = true;
+            } else {
+                kept += 1;
+            }
+        }
+    }
+    dropped
+}
+
+fn tool_image_bytes(messages: &[Value]) -> usize {
+    let parts = messages.iter().filter_map(|m| m["content"].as_array());
+    let images = parts.flatten().filter(|part| part["type"] == "image_url");
+    images.map(unpacked_image_bytes).sum()
 }
 
 fn strip_images_from_messages(
@@ -1570,6 +1632,7 @@ where
         if stopped() {
             interrupt!(String::new());
         }
+        let mut interruptions = 0;
         let mut stripped_images_this_step = false;
         let mut pending_image_omission: Option<(bool, String)> = None;
         let result = loop {
@@ -1755,16 +1818,39 @@ where
                     {
                         let permanent =
                             matches!(error, ProviderError::ImageInputUnsupported { .. });
+                        // Perhaps there are only too many of them.
+                        let half = tool_image_bytes(&sent) / 2;
+                        if !permanent && drop_old_tool_images(&mut sent, half) {
+                            continue;
+                        }
                         let reason = error.short_reason();
                         stripped_images_this_step = true;
                         pending_image_omission = Some((permanent, reason));
                         continue;
                     }
-                    if emitted_text || !error.allows_fallback() {
-                        fail!(TurnError::Provider(error));
-                    }
-                    let Some(next) = fallback_routes.next() else {
-                        fail!(TurnError::Provider(error));
+                    let next = if emitted_text || !error.allows_fallback() {
+                        None
+                    } else {
+                        fallback_routes.next()
+                    };
+                    let Some(next) = next else {
+                        // One broken connection must not cost the work of the whole turn.
+                        if !error.is_interrupted() || interruptions == MAX_INTERRUPTIONS {
+                            fail!(TurnError::Provider(error));
+                        }
+                        interruptions += 1;
+                        let pause = std::time::Duration::from_secs(interruptions);
+                        if until_cancelled(cancel, tokio::time::sleep(pause))
+                            .await
+                            .is_none()
+                        {
+                            interrupt!(partial);
+                        }
+                        if emitted_text {
+                            // The answer starts over below the part that was already shown.
+                            on_event(TurnEvent::Text("\n\n"));
+                        }
+                        continue;
                     };
                     let reason = error.short_reason();
                     route = next;
@@ -2247,12 +2333,9 @@ where
                 }
             }
             let caption = if labels.is_empty() {
-                "Attached image(s) from the tool call above:".to_owned()
+                format!("{TOOL_IMAGES_CAPTION}:")
             } else {
-                format!(
-                    "Attached image(s) from the tool call above ({}):",
-                    labels.join("; ")
-                )
+                format!("{TOOL_IMAGES_CAPTION} ({}):", labels.join("; "))
             };
             parts.push(json!({"type": "text", "text": caption}));
             for img in &attached_images {
@@ -2270,6 +2353,10 @@ where
             }
             if parts.len() > 1 {
                 sent.push(json!({"role": "user", "content": parts}));
+                // Down to a half at once: each removal makes the server read the conversation anew.
+                if tool_image_bytes(&sent) > MAX_TOOL_IMAGE_BYTES {
+                    drop_old_tool_images(&mut sent, MAX_TOOL_IMAGE_BYTES / 2);
+                }
             }
         }
     }
@@ -2645,6 +2732,38 @@ mod tests {
         );
         assert!(combined.starts_with("Base prompt\n\n## MCP Server Instructions"));
         assert!(combined.contains("### a3_ds\nCall ds_overview first."));
+    }
+
+    #[test]
+    fn old_tool_images_give_way_to_new_ones() {
+        use crate::turn::*;
+        let png = |width: u32, height: u32| {
+            let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+            bytes.extend(width.to_be_bytes());
+            bytes.extend(height.to_be_bytes());
+            bytes.extend([8, 2, 0, 0, 0, 0, 0, 0, 0]);
+            let data = crate::providers::oauth::base64_encode(&bytes);
+            json!({"type": "image_url", "image_url": {"url": format!("data:image/png;base64,{data}")}})
+        };
+        let shown = |parts: Vec<Value>| {
+            let caption = json!({"type": "text", "text": format!("{TOOL_IMAGES_CAPTION}:")});
+            let content = [vec![caption], parts].concat();
+            json!({"role": "user", "content": content})
+        };
+        let mut messages = vec![
+            json!({"role": "user", "content": [{"type": "text", "text": "Q"}, png(50, 10)]}),
+            shown(vec![png(100, 10), png(100, 20)]),
+            shown(vec![png(100, 30)]),
+        ];
+        assert_eq!(tool_image_bytes(&messages), 26_000);
+        assert!(!drop_old_tool_images(&mut messages, 24_000));
+        assert!(drop_old_tool_images(&mut messages, 20_000));
+        assert_eq!(messages[1]["content"][1]["text"], OLD_IMAGE_NOTE);
+        assert_eq!(messages[1]["content"][2]["type"], "image_url");
+        // The newest picture and those of the person stay.
+        assert!(drop_old_tool_images(&mut messages, 0));
+        assert!(!drop_old_tool_images(&mut messages, 0));
+        assert_eq!(tool_image_bytes(&messages), 14_000);
     }
 
     #[test]

@@ -209,7 +209,7 @@ fn patch_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFuture<'
     edit_call(PATCH, cx, args)
 }
 
-const PACKAGE_INSTALL_BLOCKED_ERROR: &str = "Package installation (pip/uv/conda install) is blocked while embedded RustPython is active: installed PyPI packages cannot be imported into execute_code. Use Python stdlib or built-in hermes_tools helpers (docx_read/docx_write/docx_edit, xlsx_read/xlsx_write, pptx_read/pptx_write, pdf_read, pdf_extract_images, vision_analyze, http_request) inside execute_code instead.";
+const PACKAGE_INSTALL_BLOCKED_ERROR: &str = "Package installation (pip/uv/conda install) is blocked while embedded RustPython is active: installed PyPI packages cannot be imported into execute_code. Use Python stdlib or built-in hermes_tools helpers (docx_read/docx_write/docx_edit, xlsx_read/xlsx_write, pptx_read/pptx_write, pdf_read, pdf_extract_images, dwg_read, dwg_edit, image_edit, vision_analyze, http_request) inside execute_code instead.";
 
 fn blocked_package_install_response() -> Value {
     json!({

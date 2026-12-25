@@ -1169,6 +1169,11 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
                     "Сервер модели перегружен: превышен лимит запросов. Файлы сохранены. "
                     "Подождите пару минут и напишите «продолжай»."
                 )
+            elif user.model_status >= 500:
+                problem = (
+                    "Сервер модели не отвечает или обрывает связь. Файлы сохранены. "
+                    "Подождите пару минут и напишите «продолжай»."
+                )
     elif not problem:
         problem = "Песочница прервала работу (возможно, не хватило памяти)."
     await send(
@@ -1233,29 +1238,41 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
     headers = {"Accept-Encoding": "identity"}
     if s.upstream_key:
         headers["Authorization"] = f"Bearer {s.upstream_key}"
-    async with broker.http.post(
-        f"{s.upstream_url}/chat/completions", json=body, headers=headers, ssl=s.upstream_tls
-    ) as upstream:
-        kept = {
-            k: upstream.headers[k]
-            for k in ("Content-Type", "Retry-After")
-            if k in upstream.headers
-        }
-        user.model_status = upstream.status
-        response = web.StreamResponse(status=upstream.status, headers=kept)
-        await response.prepare(request)
-        if upstream.status >= 400:
-            said = await upstream.read()
-            text = said[:300].decode(errors="replace")
-            if s.upstream_key:
-                text = text.replace(s.upstream_key, "***")
-            log.warning("model server: HTTP %s: %s", upstream.status, text)
-            await delivered(response.write(said))
-        async for chunk in upstream.content.iter_any():
-            user.progress()
-            if not await delivered(response.write(chunk)):
-                return response
-        await delivered(response.write_eof())
+    response = None
+    try:
+        async with broker.http.post(
+            f"{s.upstream_url}/chat/completions", json=body, headers=headers, ssl=s.upstream_tls
+        ) as upstream:
+            kept = {
+                k: upstream.headers[k]
+                for k in ("Content-Type", "Retry-After")
+                if k in upstream.headers
+            }
+            user.model_status = upstream.status
+            response = web.StreamResponse(status=upstream.status, headers=kept)
+            await response.prepare(request)
+            if upstream.status >= 400:
+                said = await upstream.read()
+                text = said[:300].decode(errors="replace")
+                if s.upstream_key:
+                    text = text.replace(s.upstream_key, "***")
+                log.warning("model server: HTTP %s: %s", upstream.status, text)
+                await delivered(response.write(said))
+            async for chunk in upstream.content.iter_any():
+                user.progress()
+                if not await delivered(response.write(chunk)):
+                    return response
+            await delivered(response.write_eof())
+            return response
+    except (aiohttp.ClientError, TimeoutError) as error:
+        user.model_status = 502
+        log.warning("model server: the connection broke: %s: %s", type(error).__name__, error)
+        if response is None or not response.prepared:
+            message = "the model server does not answer"
+            return web.json_response({"error": {"message": message}}, status=502)
+        # The answer has begun, so no other can be sent: break off as well, `hsr` asks again.
+        if request.transport is not None:
+            request.transport.close()
         return response
 
 

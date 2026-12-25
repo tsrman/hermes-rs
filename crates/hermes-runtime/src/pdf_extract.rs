@@ -1752,7 +1752,7 @@ fn composite_layer(
     }
 }
 
-fn rotate_rgb_buffer(src: &[u8], w: u32, h: u32, rotate_cw: i32) -> (u32, u32, Vec<u8>) {
+pub(crate) fn rotate_rgb_buffer(src: &[u8], w: u32, h: u32, rotate_cw: i32) -> (u32, u32, Vec<u8>) {
     let wu = w as usize;
     let hu = h as usize;
     match rotate_cw {
