@@ -2660,6 +2660,7 @@ async fn execute_run(
                         "run_id": entry.run_id,
                         "status": "failed",
                         "error": err,
+                        "iteration_limit": res.iteration_limit,
                     }),
                 );
             }
