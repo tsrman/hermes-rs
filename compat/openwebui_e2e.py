@@ -137,11 +137,11 @@ class WebUi:
         kind = f"multipart/form-data; boundary={edge}"
         return self.json("POST", "/api/v1/files/?process=false", data=body, kind=kind)["id"]
 
-    def ask(self, content, files=(), timeout=120) -> str:
+    def ask(self, content, files=(), timeout=120, earlier=()) -> str:
         body = {
             "model": "hsr_files",
             "stream": False,
-            "messages": [{"role": "user", "content": content}],
+            "messages": [*earlier, {"role": "user", "content": content}],
             "files": [{"type": "file", "id": i, "name": n} for i, n in files],
         }
         reply = self.json("POST", "/api/chat/completions", body, timeout=timeout)
@@ -300,6 +300,14 @@ def checks(project: str, port: int) -> None:
     expect("files at the top are listed first", "](" in answer and "[z.txt]" in answer, answer)
     alice.ask("/delete a")
     alice.ask("/delete z.txt")
+
+    # The model does not see the links of earlier answers, or it would write such links itself.
+    link = "[a\\_b.docx](/api/v1/files/0000/content?attachment=true)"
+    earlier = [{"role": "user", "content": "first"},
+               {"role": "assistant", "content": f"Done: {link}\n\n**Файлы:**\n\n- {link} (1.0 КБ)"}]
+    alice.cells("print(1)", earlier=earlier)
+    said = [m["content"] for m in last_request()["messages"] if m["role"] == "assistant"]
+    expect("earlier links are not shown to the model", said[0] == "Done: a_b.docx", said)
 
     # Users are separated, and the provider key is not in the sandbox.
     probe = (

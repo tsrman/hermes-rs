@@ -264,6 +264,18 @@ def named_files(text: str, files: Iterable[str]) -> list[str]:
     return sorted(found, key=found.__getitem__)
 
 
+def without_links(text: str) -> str:
+    """An earlier answer without the download links of the Pipe: a model that sees them writes
+    its own ones, with made-up addresses."""
+    text = re.sub(
+        r"\[((?:\\.|[^\[\]\\\n])*)\]\([^()\s]*/api/v1/files/[^()\s]*\)",
+        lambda link: re.sub(r"\\(.)", r"\1", link[1]),
+        text,
+    )
+    rest = re.sub(r"\s*^\*\*Файлы:\*\*[ \t]*\n(?:\s*^- .*$)+", "", text, flags=re.MULTILINE)
+    return rest if rest.strip() else text
+
+
 def matches(path: str, mask: str) -> bool:
     """Shell-like: `*` and `?` stay inside one folder, a `**` part is any number of folders."""
     parts = path.split("/")
@@ -860,7 +872,10 @@ async def create_run(request: web.Request) -> web.StreamResponse:
     broker, user = request.app[broker_key], request["user"]
     try:
         body = await request.json()
-        history = body.get("history") or None
+        history = [
+            {**m, "content": without_links(m["content"])} if m["role"] == "assistant" else m
+            for m in body.get("history") or []
+        ] or None
         chat = str(body["chat_id"])
         turn = {
             "input": body["input"],
