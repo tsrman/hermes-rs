@@ -189,7 +189,8 @@ class Pipe:
             self._broker("/v1/files/content"), params={"path": path}, headers=self._auth(user_id)
         ) as source:
             await self._check(source)
-            form = aiohttp.FormData()
+            # Quoted, a Russian name would be stored as "%D0%98…" and saved garbled.
+            form = aiohttp.FormData(quote_fields=False)
             form.add_field(
                 "file",
                 source.content,

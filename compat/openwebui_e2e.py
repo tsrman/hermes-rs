@@ -400,6 +400,11 @@ def checks(project: str, port: int) -> None:
     expect("/files", "result.xlsx" in listing and "Занято" in listing, listing)
     expect("/get", "/api/v1/files/" in alice.ask("/get result.xlsx"))
     expect("/get refuses to leave the workspace", "/api/" not in alice.ask("/get ../etc/passwd"))
+    alice.cells("open('Отчёт за год 100%.txt', 'w').write('x')")
+    saved = alice.ask("/get Отчёт за год 100%.txt").split("/api/v1/files/")[1].split("/")[0]
+    name = alice.json("GET", f"/api/v1/files/{saved}")["filename"]
+    expect("a Russian file name is kept", name == "Отчёт за год 100%.txt", name)
+    alice.ask("/delete Отчёт за год 100%.txt")
     alice.ask("/delete result.xlsx")
     expect("/delete", "result.xlsx" not in alice.ask("/files"))
 
