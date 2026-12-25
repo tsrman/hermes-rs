@@ -76,6 +76,9 @@ fn ffmpeg() -> Result<Command, String> {
     let mut command = Command::new(program);
     command
         .args(["-hide_banner", "-nostdin", "-threads", "2"])
+        // By default filters start a thread per processor, and a server with many of them goes
+        // over the process limit of a sandbox.
+        .args(["-filter_threads", "1"])
         // A playlist or a container must not make it open other files or addresses.
         .args(["-protocol_whitelist", "file,pipe"])
         .stdin(Stdio::null())
@@ -703,11 +706,12 @@ async fn grab(video: &Path, time: f64, width: u64, file: &Path) -> Result<Vec<u8
         .arg(format!(
             "scale='min({width},iw)':-2:out_range=full,format=yuvj420p"
         ))
-        .args(["-q:v", "3", "-update", "1", "-f", "image2"])
+        // `-threads` before the input is only for the decoder.
+        .args(["-threads", "1", "-q:v", "3", "-update", "1", "-f", "image2"])
         .arg(input_arg(file))
         .args(["-map", "0:v:0", "-frames:v", "1", "-vf"])
         .arg(format!("scale={}:{},format=gray", THUMB.0, THUMB.1))
-        .args(["-f", "rawvideo", "pipe:1"]);
+        .args(["-threads", "1", "-f", "rawvideo", "pipe:1"]);
     let output = tokio::time::timeout(FRAME_TIMEOUT, command.output())
         .await
         .map_err(|_| "took too long".to_owned())?
