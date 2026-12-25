@@ -16,7 +16,7 @@
 //!   system `python3`.
 //!
 //! All backends also expose native pure-Rust Office/Document/HTTP helpers (`xlsx_read`,
-//! `xlsx_write`, `docx_read`, `docx_write`, `pptx_read`, `pptx_write`, `pdf_read`,
+//! `xlsx_write`, `docx_read`, `docx_write`, `docx_edit`, `pptx_read`, `pptx_write`, `pdf_read`,
 //! `http_request`) via `from hermes_tools import ...`.
 
 use crate::paths::PathExt;
@@ -140,9 +140,9 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
         if embedded_python {
             let has_vision = tools.contains(&"vision_analyze");
             let helper_imports = if has_vision {
-                "xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images, vision_analyze, http_request"
+                "xlsx_read, xlsx_write, docx_read, docx_write, docx_edit, pptx_read, pptx_write, pdf_read, pdf_extract_images, vision_analyze, http_request"
             } else {
-                "xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images, http_request"
+                "xlsx_read, xlsx_write, docx_read, docx_write, docx_edit, pptx_read, pptx_write, pdf_read, pdf_extract_images, http_request"
             };
             let vision_line = if has_vision {
                 "\n- vision_analyze(image_url, question='Describe this image in detail.', region=None): call the configured vision LLM (`auxiliary.vision` or the active vision-capable model) on a local image path, extracted PDF page image, `data:` URL, or `http(s)` URL and return `{'success': True, 'analysis': '...'}` directly to Python (ideal for batch OCR over images or scanned PDFs)."
@@ -150,11 +150,11 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
                 ""
             };
             text.push_str(&format!(
-                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets=None, rows=None, sheet_name=None, headers=None): `xlsx_read` returns `{{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {{name: [[...]]}}, 'truncated': bool}}` (no `'content'` key); `xlsx_write` writes .xlsx workbooks (`sheets={{'Sheet1': [[...]]}}` or `[{{'name': 'Sheet1', 'headers': [...], 'rows': [[...]]}}]`, or `rows=[[...]], sheet_name='...'`; formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): `docx_read` returns `{{'status': 'ok', 'path': str, 'paragraphs': [...], 'tables': [...], 'paragraph_count': int, 'table_count': int, 'truncated': bool}}`; `docx_write` creates formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break); pictures (PNG/JPEG/GIF files): `{{'type': 'image', 'path': 'shot.png', 'caption': '...', 'width_cm': 12}}` or `![caption](shot.png)` on its own Markdown line.\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): `pptx_read` returns `{{'status': 'ok', 'path': str, 'slide_count': int, 'slides': [...], 'truncated': bool}}`; `pptx_write` creates formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None): extract text from a workspace .pdf file (optional `pages` list/`range`/`'1-5'` or `first_page`/`last_page`); returns `{{'status': 'ok', 'path': str, 'page_count': int, 'text': str, 'chars': int, 'truncated': bool}}` (plus `needs_ocr=True` and `hint` for scanned PDFs).\n- pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None): pure-Rust extraction of embedded page images (JPEG/PNG) from scanned PDFs into `<profile>/cache/images/` (or workspace `out_dir`); returns `{{'status': 'ok', 'page_count': int, 'images': [{{'page': int, 'path': str, 'width': int, 'height': int, ...}}]}}` — iterate `for img in res['images']: vision_analyze(img['path'], ...)` (do NOT install `pypdf` or run `tesseract`). All Office/PDF helpers return `{{'status': 'error', 'error': str}}` on failure.{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
+                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets=None, rows=None, sheet_name=None, headers=None): `xlsx_read` returns `{{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {{name: [[...]]}}, 'truncated': bool}}` (no `'content'` key); `xlsx_write` writes .xlsx workbooks (`sheets={{'Sheet1': [[...]]}}` or `[{{'name': 'Sheet1', 'headers': [...], 'rows': [[...]]}}]`, or `rows=[[...]], sheet_name='...'`; formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): `docx_read` returns `{{'status': 'ok', 'path': str, 'paragraphs': [...], 'tables': [...], 'paragraph_count': int, 'table_count': int, 'truncated': bool}}`; `docx_write` creates formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break); pictures (PNG/JPEG/GIF files): `{{'type': 'image', 'path': 'shot.png', 'caption': '...', 'width_cm': 12}}` or `![caption](shot.png)` on its own Markdown line. To change an existing .docx (translate it, fill in a form, correct it) and keep its formatting, never edit its XML: `docx_read(path, segments=True)` returns `'segments': [{{'id', 'text', ...}}]` with all paragraphs, also of tables, headers and footnotes, then `docx_edit(path, out_path, replace={{id: 'new text'}}, find_replace={{'old': 'new'}})` puts the text back. Marks like `<1>word</1>` and `<2/>` in a text stand for formatting and objects: keep them around the matching words. Translate by reading the segments yourself and writing the new texts as a dict, in several cells for a long document (collect them in one variable).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): `pptx_read` returns `{{'status': 'ok', 'path': str, 'slide_count': int, 'slides': [...], 'truncated': bool}}`; `pptx_write` creates formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None): extract text from a workspace .pdf file (optional `pages` list/`range`/`'1-5'` or `first_page`/`last_page`); returns `{{'status': 'ok', 'path': str, 'page_count': int, 'text': str, 'chars': int, 'truncated': bool}}` (plus `needs_ocr=True` and `hint` for scanned PDFs).\n- pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None): pure-Rust extraction of embedded page images (JPEG/PNG) from scanned PDFs into `<profile>/cache/images/` (or workspace `out_dir`); returns `{{'status': 'ok', 'page_count': int, 'images': [{{'page': int, 'path': str, 'width': int, 'height': int, ...}}]}}` — iterate `for img in res['images']: vision_analyze(img['path'], ...)` (do NOT install `pypdf` or run `tesseract`). All Office/PDF helpers return `{{'status': 'error', 'error': str}}` on failure.{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
             ));
         } else if cfg!(windows) {
             text.push_str(
-                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, pptx_read, pptx_write, pdf_read, pdf_extract_images`. `xlsx_read` returns `{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {name: [[...]]}, 'truncated': bool}` (no `'content'` key); `xlsx_write(path, sheets={'Sheet1': [[...]]})` also accepts `rows=[[...]], sheet_name='...'`. `docx_read` returns `{'status': 'ok', 'paragraphs': [...], 'tables': [...]}`; `docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None)` accepts Markdown `content` or structured `blocks` (heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break); pictures (PNG/JPEG/GIF files): `{'type': 'image', 'path': 'shot.png', 'caption': '...', 'width_cm': 12}` or `![caption](shot.png)` on its own Markdown line. `pptx_read` returns `{'status': 'ok', 'slide_count': int, 'slides': [...]}`; `pptx_write(path, slides, title=None, author=None, theme='corporate')` takes `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, paragraphs, table, left/right, notes; themes: 'corporate', 'dark', 'minimal'). `pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None)` returns `{'status': 'ok', 'page_count': int, 'text': str, ...}`. `pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None)` returns `{'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}`. All Office/PDF helpers return `{'status': 'error', 'error': str}` on failure. Every helper exposes `__doc__` and works with `inspect.getdoc`/`inspect.getsource`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
+                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, docx_edit, pptx_read, pptx_write, pdf_read, pdf_extract_images`. `xlsx_read` returns `{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {name: [[...]]}, 'truncated': bool}` (no `'content'` key); `xlsx_write(path, sheets={'Sheet1': [[...]]})` also accepts `rows=[[...]], sheet_name='...'`. `docx_read` returns `{'status': 'ok', 'paragraphs': [...], 'tables': [...]}`; `docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None)` accepts Markdown `content` or structured `blocks` (heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break); pictures (PNG/JPEG/GIF files): `{'type': 'image', 'path': 'shot.png', 'caption': '...', 'width_cm': 12}` or `![caption](shot.png)` on its own Markdown line. To change an existing .docx (translate it, fill in a form, correct it) and keep its formatting, never edit its XML: `docx_read(path, segments=True)` returns `'segments': [{'id', 'text', ...}]` with all paragraphs, also of tables, headers and footnotes, then `docx_edit(path, out_path, replace={id: 'new text'}, find_replace={'old': 'new'})` puts the text back. Marks like `<1>word</1>` and `<2/>` in a text stand for formatting and objects: keep them around the matching words. Translate by reading the segments yourself and writing the new texts as a dict, in several cells for a long document (collect them in one variable). `pptx_read` returns `{'status': 'ok', 'slide_count': int, 'slides': [...]}`; `pptx_write(path, slides, title=None, author=None, theme='corporate')` takes `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, paragraphs, table, left/right, notes; themes: 'corporate', 'dark', 'minimal'). `pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None)` returns `{'status': 'ok', 'page_count': int, 'text': str, ...}`. `pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None)` returns `{'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}`. All Office/PDF helpers return `{'status': 'error', 'error': str}` on failure. Every helper exposes `__doc__` and works with `inspect.getdoc`/`inspect.getsource`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
             );
         }
         function["description"] = Value::String(text);
@@ -195,7 +195,7 @@ def retry(fn, max_attempts=3, delay=2):
 
 "#;
 
-    const STUBS: [(&str, &str); 19] = [
+    const STUBS: [(&str, &str); 20] = [
         (
             "web_search",
             r#"def web_search(query, limit=5):
@@ -322,13 +322,16 @@ def retry(fn, max_attempts=3, delay=2):
         ),
         (
             "docx_read",
-            r#"def docx_read(path, max_paragraphs=5000):
+            r#"def docx_read(path, max_paragraphs=5000, segments=False):
     """Read paragraphs and tables from a .docx Word document inside the workspace.
 
-    Returns {'status': 'ok', 'path': str, 'paragraphs': [str], 'tables': [...], 'paragraph_count': int,
+    segments=True numbers all paragraphs for docx_edit and returns {'status': 'ok',
+    'segments': [{'id': int, 'text': str, 'where': 'table', 'style': str, 'marks': {'1': 'bold'}}],
+    'segment_count': int, 'truncated': bool}. Otherwise
+    returns {'status': 'ok', 'path': str, 'paragraphs': [str], 'tables': [...], 'paragraph_count': int,
     'table_count': int, 'truncated': bool}, or {'status': 'error', 'error': str} on failure.
     """
-    return _call('docx_read', {'path': path, 'max_paragraphs': max_paragraphs})
+    return _call('docx_read', {'path': path, 'max_paragraphs': max_paragraphs, 'segments': segments})
 
 
 "#,
@@ -353,6 +356,30 @@ def retry(fn, max_attempts=3, delay=2):
     Returns {'status': 'ok', 'path': str, 'blocks_written': int, 'images_written': int}.
     """
     return _call('docx_write', {'path': path, 'content': content, 'title': title, 'subtitle': subtitle, 'blocks': blocks, 'author': author})
+
+
+"#,
+        ),
+        (
+            "docx_edit",
+            r#"def docx_edit(path, out_path, replace=None, find_replace=None):
+    """Change text in an existing .docx and keep everything else: styles, tables, pictures, headers.
+
+    For a translation, a filled-in form or corrections. Never edit the XML by hand.
+
+    Args:
+        path: The document.
+        out_path: The new document.
+        replace: {id: new text} with the ids of docx_read(path, segments=True). Numbered marks
+            in a text keep formatting: <1>words</1> is text formatted differently, <2/> is an
+            object such as a picture or a footnote. Keep the marks around the matching words.
+        find_replace: {'find': 'replacement'}, in all paragraphs not named in replace.
+
+    Returns {'status': 'ok', 'path': str, 'segments_changed': int, 'segments_unchanged': int,
+    'unchanged_ids': [int], 'replacements': int, 'not_found': [str], 'warnings': [str]}. If a mark
+    or an id is wrong, nothing is written and 'error' names the segments.
+    """
+    return _call('docx_edit', {'path': path, 'out_path': out_path, 'replace': replace, 'find_replace': find_replace})
 
 
 "#,
@@ -489,6 +516,7 @@ def retry(fn, max_attempts=3, delay=2):
                     | "xlsx_write"
                     | "docx_read"
                     | "docx_write"
+                    | "docx_edit"
                     | "pptx_read"
                     | "pptx_write"
                     | "pdf_read"
@@ -517,6 +545,7 @@ fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
         "xlsx_write",
         "docx_read",
         "docx_write",
+        "docx_edit",
         "pptx_read",
         "pptx_write",
         "pdf_read",
@@ -2217,7 +2246,10 @@ async fn dispatch_sandbox_tool(
         }
         return sandbox_http_request(raw_args, Some(web), deadline).await;
     }
-    if matches!(name, "xlsx_write" | "docx_write" | "pptx_write") {
+    if matches!(
+        name,
+        "xlsx_write" | "docx_write" | "docx_edit" | "pptx_write"
+    ) {
         *calls += 1;
         if !cx.options.can_write_files() {
             return Ok(excel_tools::with_status(approval_error(
@@ -2230,12 +2262,17 @@ async fn dispatch_sandbox_tool(
             )));
         };
         let default_name = match name {
-            "docx_write" => "document.docx",
+            "docx_write" | "docx_edit" => "document.docx",
             "pptx_write" => "presentation.pptx",
             _ => "workbook.xlsx",
         };
+        let written = if name == "docx_edit" {
+            "out_path"
+        } else {
+            "path"
+        };
         let target = raw_args
-            .get("path")
+            .get(written)
             .and_then(Value::as_str)
             .unwrap_or(default_name)
             .to_owned();
@@ -2263,6 +2300,7 @@ async fn dispatch_sandbox_tool(
         }
         return Ok(match name {
             "docx_write" => office_tools::docx_write(workspace_root, cx.options.profile, raw_args),
+            "docx_edit" => office_tools::docx_edit(workspace_root, cx.options.profile, raw_args),
             "pptx_write" => office_tools::pptx_write(workspace_root, cx.options.profile, raw_args),
             _ => excel_tools::xlsx_write(workspace_root, cx.options.profile, raw_args),
         });
@@ -2295,6 +2333,7 @@ async fn dispatch_sandbox_tool(
             "xlsx_write",
             "docx_read",
             "docx_write",
+            "docx_edit",
             "pptx_read",
             "pptx_write",
             "pdf_read",
@@ -2979,6 +3018,11 @@ mod tests {
                 json!({"path": "out/report.docx", "content": "hello"}),
             ),
             (
+                "docx_edit",
+                "out/edited.docx",
+                json!({"path": "in.docx", "out_path": "out/edited.docx", "find_replace": {"a": "b"}}),
+            ),
+            (
                 "pptx_write",
                 "out/deck.pptx",
                 json!({"path": "out/deck.pptx", "slides": [{"title": "hi"}]}),
@@ -3071,6 +3115,13 @@ mod tests {
 
             // 3. Approved first write requests CreateFile; overwriting requests ReplaceFile.
             {
+                if tool_name == "docx_edit" {
+                    let source = json!({"path": "in.docx", "content": "a"});
+                    assert_eq!(
+                        office_tools::docx_write(dir.path(), None, &source)["status"],
+                        "ok"
+                    );
+                }
                 let options = test_turn_options(dir.path(), &policy, &intent_ack, Some(5));
                 let mut files = FileWorkspace::new(dir.path(), None);
                 let mut memory_turn = MemoryTurn::default();

@@ -668,7 +668,7 @@ pub(crate) fn find_descendants<'a>(node: &'a XmlNode, local: &str, out: &mut Vec
     }
 }
 
-fn decode_xml_entities(raw: &str) -> String {
+pub(crate) fn decode_xml_entities(raw: &str) -> String {
     if !raw.contains('&') {
         return raw.to_owned();
     }

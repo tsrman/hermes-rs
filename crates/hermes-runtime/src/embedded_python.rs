@@ -1971,11 +1971,18 @@ mod _hermes_bridge {
     fn call_tool(tool: String, args_json: String, vm: &VirtualMachine) -> PyResult<String> {
         let tracked_write_target = if matches!(
             tool.as_str(),
-            "write_file" | "xlsx_write" | "docx_write" | "pptx_write"
+            "write_file" | "xlsx_write" | "docx_write" | "docx_edit" | "pptx_write"
         ) {
             serde_json::from_str::<Value>(&args_json)
                 .ok()
-                .and_then(|v| v.get("path").and_then(Value::as_str).map(str::to_owned))
+                .and_then(|v| {
+                    let written = if tool == "docx_edit" {
+                        "out_path"
+                    } else {
+                        "path"
+                    };
+                    v.get(written).and_then(Value::as_str).map(str::to_owned)
+                })
                 .filter(|p| !p.trim().is_empty())
                 .map(|raw| {
                     let resolved = resolve_in_session(Some(raw));
@@ -2319,6 +2326,7 @@ fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
         "xlsx_write",
         "docx_read",
         "docx_write",
+        "docx_edit",
         "pptx_read",
         "pptx_write",
         "pdf_read",
@@ -3721,7 +3729,7 @@ def _install_subprocess_shim():
                 "Package installation (pip/uv/conda) is disabled inside embedded RustPython: "
                 "third-party PyPI packages cannot be imported into this RustPython kernel. "
                 "Do NOT run pip install — use Python stdlib or built-in hermes_tools helpers "
-                "(xlsx_read/xlsx_write, docx_read/docx_write, pptx_read/pptx_write, pdf_read, "
+                "(xlsx_read/xlsx_write, docx_read/docx_write/docx_edit, pptx_read/pptx_write, pdf_read, "
                 "pdf_extract_images, vision_analyze, http_request) instead."
             )
 

@@ -1,5 +1,5 @@
 //! Pure-Rust Word (`.docx`) and PowerPoint (`.pptx`) helpers exposed to `execute_code`
-//! scripts via `from hermes_tools import docx_read, docx_write, pptx_read, pptx_write`.
+//! scripts via `from hermes_tools import docx_read, docx_write, docx_edit, pptx_read, pptx_write`.
 //!
 //! Runs natively inside `hermes-runtime` on every platform (Windows, Linux GNU/musl, macOS) with
 //! zero external Python packages (`python-docx`, `python-pptx`, MS Office) required.
@@ -904,10 +904,12 @@ pub(super) fn parse_structured_doc_blocks(
 }
 
 mod docx;
+mod docx_edit;
 mod docx_image;
 mod pptx;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use docx::{docx_read, docx_write};
+pub(crate) use docx_edit::docx_edit;
 pub(crate) use pptx::{pptx_read, pptx_write};
