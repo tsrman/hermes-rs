@@ -586,13 +586,16 @@ def checks(project: str, port: int) -> None:
     expect("the volume name in README is right", f"{project}-ws-{run(*argv).strip()}" in volumes, volumes)
 
     # Sandboxes that this broker does not know are removed, those of another broker are not.
+    # The broker waits meanwhile: it could remove a network before its container exists.
     lost = {}
+    run("docker", "pause", f"{project}-hsr-broker-1")
     for instance in (project, f"{project}-old", f"{project}-other"):
         name = lost[instance] = f"{instance}-{'0' * 8}"
         label = f"hsr-broker.instance={instance}"
         run("docker", "network", "create", "--label", label, name)
         run("docker", "run", "-d", "--name", name, "--label", label, "--network", name,
             "--entrypoint", "sleep", "pgvector/pgvector:pg17", "600")
+    run("docker", "unpause", f"{project}-hsr-broker-1")
     time.sleep(8)
     alive = run("docker", "ps", "-a", "--format", "{{.Names}}").split()
     nets = run("docker", "network", "ls", "--format", "{{.Name}}").split()
