@@ -75,7 +75,7 @@ def main(address: str, token: str) -> None:
         attach("with a command.txt")
         send("/files")
         try:
-            page.get_by_text("Занято").first.wait_for(timeout=30_000)
+            page.get_by_text(" used.").first.wait_for(timeout=30_000)
             listed = True
         except Exception:
             listed = False
@@ -115,7 +115,7 @@ def main(address: str, token: str) -> None:
         if asked:
             page.get_by_role("button", name="Cancel").last.click()
         check("browser: a closed form skips the question",
-              asked and shown(page.get_by_text("без ответа")), page.inner_text("body"))
+              asked and shown(page.get_by_text("no answer")), page.inner_text("body"))
         page.wait_for_timeout(1500)
         # A tool of an MCP server: allowed until the end of the answer, once, and refused.
         def call(name: str, client: str) -> dict:
@@ -134,10 +134,10 @@ def main(address: str, token: str) -> None:
             call("search", "Anna"), call("search", "Boris"), call("delete", "Clara"),
             call("delete", "Dmitri"), "open('called.txt', 'w').write('x')",
         ]}))
-        check("browser: an MCP call waits for a permission", press("Разрешить этот инструмент", "Anna"),
+        check("browser: an MCP call waits for a permission", press("Allow this tool", "Anna"),
               page.inner_text("body"))
-        check("browser: another tool asks again", press("Разрешить один раз", "Clara"), page.inner_text("body"))
-        check("browser: a call allowed once asks again", press("Отклонить", "Dmitri"), page.inner_text("body"))
+        check("browser: another tool asks again", press("Allow once", "Clara"), page.inner_text("body"))
+        check("browser: a call allowed once asks again", press("Decline", "Dmitri"), page.inner_text("body"))
         check("browser: the answer goes on after a refusal",
               shown(page.get_by_role("link", name="called.txt")), page.inner_text("body"))
         page.wait_for_timeout(1500)
@@ -158,11 +158,20 @@ def main(address: str, token: str) -> None:
         attach("temporary.txt")
         send("hi")
         try:
-            page.get_by_text("Откройте обычный чат").wait_for(timeout=30_000)
+            page.get_by_text("Open a regular chat").wait_for(timeout=30_000)
             warned = True
         except Exception:
             warned = False
         check("browser: a temporary chat explains the missing file", warned, page.inner_text("body"))
+
+        # A person whose browser is Russian and who has never chosen a language.
+        context = playwright.chromium.launch().new_context(locale="ru-RU")
+        context.add_init_script(f"localStorage.token = {json.dumps(token)}")
+        page = context.new_page()
+        go(f"{address}/?models=hsr_files")
+        send("/files")
+        check("browser: Russian messages in a Russian interface", shown(page.get_by_text("Занято")),
+              page.inner_text("body"))
 
 
 if __name__ == "__main__":

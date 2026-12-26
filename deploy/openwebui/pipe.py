@@ -1,8 +1,8 @@
 """
-title: Работа с файлами (hsr)
+title: Files (hsr) / Работа с файлами (hsr)
 description: Runs hsr in a private sandbox of the current user and returns the files it made.
 required_open_webui_version: 0.12.0
-version: 0.7.0
+version: 0.8.0
 """
 
 # Open WebUI Pipe for the hsr broker. Tested with Open WebUI 0.12.5.
@@ -22,7 +22,9 @@ import os
 import re
 import time
 import uuid
+from dataclasses import dataclass
 from fnmatch import fnmatchcase
+from typing import Literal
 from urllib.parse import quote
 
 import aiohttp
@@ -30,9 +32,12 @@ import jwt
 from pydantic import BaseModel, Field
 
 HELP = (
+    "Commands: `/files` lists the files, `/get path` downloads a file, "
+    "`/delete path` deletes a file or a folder, `/clear` deletes everything. "
+    "Masks: `*.pdf` at the top, `uploads/*` in a folder, `**/*.pdf` everywhere, `tmp*/` for folders.",
     "Команды: `/files` — список файлов, `/get путь` — скачать файл, "
     "`/delete путь` — удалить файл или папку, `/clear` — удалить всё. "
-    "Маски: `*.pdf` — в корне, `uploads/*` — в папке, `**/*.pdf` — везде, `tmp*/` — папки."
+    "Маски: `*.pdf` — в корне, `uploads/*` — в папке, `**/*.pdf` — везде, `tmp*/` — папки.",
 )
 INSTRUCTIONS = """You work with the user's files in the current directory, which persists between chats.
 Attachments are in `uploads/`. Do not overwrite them unless the user asks: save results as new files
@@ -82,10 +87,30 @@ def without_file_tags(text: str) -> str:
     return re.sub(r"\A<attached_files>\n.*?\n</attached_files>\n\n", "", text, flags=re.DOTALL)
 
 
-def size_of(size: int) -> str:
-    if size < 1024:
-        return f"{size} Б"
-    return f"{size / 1024:.1f} КБ" if size < 1024**2 else f"{size / 1024**2:.1f} МБ"
+@dataclass(frozen=True)
+class Person:
+    """Who asks, and the language of the messages for them: "en" or "ru"."""
+
+    id: str
+    language: str
+
+    def say(self, english: str, russian: str) -> str:
+        return russian if self.language == "ru" else english
+
+    def size(self, size: int) -> str:
+        if size < 1024:
+            return f"{size} {self.say('B', 'Б')}"
+        if size < 1024**2:
+            return f"{size / 1024:.1f} {self.say('KB', 'КБ')}"
+        return f"{size / 1024**2:.1f} {self.say('MB', 'МБ')}"
+
+
+def language_of(setting: str, metadata: dict) -> str:
+    """The interface language of the person; only the chat page tells it, not the API."""
+    if setting in ("en", "ru"):
+        return setting
+    chosen = (metadata.get("variables") or {}).get("{{USER_LANGUAGE}}")
+    return "ru" if not chosen or str(chosen).lower().startswith("ru") else "en"
 
 
 def markdown_text(name: str) -> str:
@@ -151,26 +176,42 @@ def plain_result(blocks: list) -> str:
 
 class Pipe:
     class Valves(BaseModel):
+        language: Literal["auto", "en", "ru"] = Field(
+            default="auto",
+            description="Language of the messages: auto (Russian with a Russian interface of Open "
+            "WebUI, otherwise English), en or ru | Язык сообщений: auto — русский при русском "
+            "интерфейсе Open WebUI, иначе английский; en или ru",
+        )
         max_result_files: int = Field(
-            default=10, description="Сколько файлов результата возвращать за один ответ"
+            default=10,
+            description="How many result files to return with one answer | "
+            "Сколько файлов результата возвращать за один ответ",
         )
         history_messages: int = Field(
-            default=40, description="Сколько прошлых сообщений чата передавать модели"
+            default=40,
+            description="How many earlier messages of the chat the model gets | "
+            "Сколько прошлых сообщений чата передавать модели",
         )
         webui_tools: str = Field(
             default=KNOWLEDGE_TOOLS,
-            description="Встроенные инструменты Open WebUI, доступные агенту, через запятую. "
+            description="Built-in tools of Open WebUI for the agent, separated by commas. By "
+            "default they only read knowledge bases; an empty value turns them off | "
+            "Встроенные инструменты Open WebUI, доступные агенту, через запятую. "
             "По умолчанию — только чтение баз знаний; пустая строка отключает",
         )
         mcp_tools: str = Field(
             default="*",
-            description="Инструменты внешних серверов MCP, доступные агенту: имена вида "
+            description="Tools of external MCP servers for the agent: names like `server_tool`, "
+            "separated by commas, `*` stands for any part of a name. An empty value turns them "
+            "off | Инструменты внешних серверов MCP, доступные агенту: имена вида "
             "`сервер_инструмент` через запятую, `*` заменяет любую часть имени. "
             "Пустая строка отключает",
         )
         mcp_without_asking: str = Field(
             default="",
-            description="Инструменты MCP, которые агент вызывает без разрешения пользователя, "
+            description="MCP tools that the agent calls without the person's permission, in the "
+            "same form, for example `wiki_*, crm_search`. List only those that change and send "
+            "nothing | Инструменты MCP, которые агент вызывает без разрешения пользователя, "
             "в том же виде, например `wiki_*, crm_search`. Указывайте только те, что ничего "
             "не меняют и не отправляют",
         )
@@ -184,27 +225,35 @@ class Pipe:
     def _broker(self, path: str) -> str:
         return os.environ.get("HSR_BROKER_URL", "http://hsr-broker:8080").rstrip("/") + path
 
-    def _auth(self, user_id: str) -> dict:
+    def _auth(self, person: Person) -> dict:
         secret = os.environ.get("HSR_BROKER_SECRET", "")
         if len(secret) < 32:
-            raise PipeError("Функция не настроена: не задан HSR_BROKER_SECRET.")
+            raise PipeError(
+                person.say(
+                    "The function is not configured: HSR_BROKER_SECRET is not set.",
+                    "Функция не настроена: не задан HSR_BROKER_SECRET.",
+                )
+            )
         now = int(time.time())
         claims = {
             "iss": "open-webui-hsr-pipe",
             "aud": "hsr-broker",
-            "sub": user_id,
+            "sub": person.id,
             "iat": now,
             "exp": now + 60,
         }
-        return {"Authorization": f"Bearer {jwt.encode(claims, secret, algorithm='HS256')}"}
+        return {
+            "Authorization": f"Bearer {jwt.encode(claims, secret, algorithm='HS256')}",
+            "Accept-Language": person.language,  # of the broker's messages
+        }
 
-    async def _check(self, response: aiohttp.ClientResponse) -> None:
+    async def _check(self, person: Person, response: aiohttp.ClientResponse) -> None:
         if response.status < 400:
             return
         try:
             message = (await response.json())["error"]
         except (ValueError, KeyError, TypeError, aiohttp.ClientError):
-            message = f"код {response.status}"
+            message = person.say(f"code {response.status}", f"код {response.status}")
         raise PipeError(str(message))
 
     # ---- Open WebUI files, always with the rights of the person who asks ----
@@ -212,7 +261,7 @@ class Pipe:
     def _webui(self, path: str) -> str:
         return f"http://127.0.0.1:{os.environ.get('PORT') or 8080}{path}"
 
-    def _webui_auth(self, request) -> dict:
+    def _webui_auth(self, person: Person, request) -> dict:
         header = request.headers.get("Authorization", "") if request else ""
         token = header[7:] if header.startswith("Bearer ") else ""
         if not token and request:
@@ -220,7 +269,12 @@ class Pipe:
         if not token and request:
             token = getattr(getattr(request.state, "token", None), "credentials", "") or ""
         if not token:
-            raise PipeError("Нет данных входа: откройте чат в браузере и повторите запрос.")
+            raise PipeError(
+                person.say(
+                    "You are not signed in: open the chat in a browser and repeat the request.",
+                    "Нет данных входа: откройте чат в браузере и повторите запрос.",
+                )
+            )
         headers = {"Authorization": f"Bearer {token}"}
         # With sign-in through a trusted proxy header, Open WebUI checks it on every request.
         trusted = os.environ.get("WEBUI_AUTH_TRUSTED_EMAIL_HEADER")
@@ -228,21 +282,28 @@ class Pipe:
             headers[trusted] = request.headers[trusted]
         return headers
 
-    async def _put(self, http, user_id: str, file_id: str, name: str, data) -> str:
+    async def _put(self, http, person: Person, file_id: str, name: str, data) -> str:
         path = f"/v1/files/{quote(file_id, safe='')}/{quote(name.replace('/', '_'), safe='')}"
-        async with http.put(self._broker(path), data=data, headers=self._auth(user_id)) as reply:
-            await self._check(reply)
+        async with http.put(self._broker(path), data=data, headers=self._auth(person)) as reply:
+            await self._check(person, reply)
             return (await reply.json())["path"]
 
-    async def _attach(self, http, request, user_id: str, files: list) -> list[str]:
+    async def _attach(self, http, request, person: Person, files: list) -> list[str]:
         """Copy the chat's attachments into the workspace; the broker skips those already there."""
         # A temporary chat extracts the text in the browser and never uploads the file itself.
         lost = [f for f in files if f.get("type") == "text" and "content" in f and not f.get("url")]
         if lost:
-            names = ", ".join(f"«{markdown_text(f.get('name') or 'file')}»" for f in lost)
+            names = ", ".join(
+                person.say("“{}”", "«{}»").format(markdown_text(f.get("name") or "file"))
+                for f in lost
+            )
             raise PipeError(
-                f"Во временном чате Open WebUI не передаёт сам файл: {names}. "
-                "Откройте обычный чат и приложите файл там."
+                person.say(
+                    f"In a temporary chat Open WebUI does not pass the file itself: {names}. "
+                    "Open a regular chat and attach the file there.",
+                    f"Во временном чате Open WebUI не передаёт сам файл: {names}. "
+                    "Откройте обычный чат и приложите файл там.",
+                )
             )
         paths = []
         for item in files:
@@ -254,14 +315,19 @@ class Pipe:
                 continue
             name = item.get("name") or stored.get("filename") or "file"
             url = self._webui(f"/api/v1/files/{quote(str(file_id), safe='')}/content")
-            async with http.get(url, headers=self._webui_auth(request)) as source:
+            async with http.get(url, headers=self._webui_auth(person, request)) as source:
                 if source.status != 200:
-                    raise PipeError(f"Не удалось прочитать вложение «{name}».")
+                    raise PipeError(
+                        person.say(
+                            f"Could not read the attachment “{name}”.",
+                            f"Не удалось прочитать вложение «{name}».",
+                        )
+                    )
                 data = source.content.iter_chunked(256 * 1024)
-                paths.append(await self._put(http, user_id, str(file_id), name, data))
+                paths.append(await self._put(http, person, str(file_id), name, data))
         return paths
 
-    async def _attach_images(self, http, user_id: str, message_id: str, content) -> list[str]:
+    async def _attach_images(self, http, person: Person, message_id: str, content) -> list[str]:
         """Pictures come inside the message as data URIs."""
         paths = []
         for index, part in enumerate(content if isinstance(content, list) else [], 1):
@@ -275,16 +341,16 @@ class Pipe:
             except binascii.Error:
                 continue
             name = f"image-{index}.{IMAGE_TYPES[kind]}"
-            paths.append(await self._put(http, user_id, message_id, name, data))
+            paths.append(await self._put(http, person, message_id, name, data))
         return paths
 
-    async def _deliver(self, http, request, user_id: str, path: str) -> str:
+    async def _deliver(self, http, request, person: Person, path: str) -> str:
         """Copy one workspace file into Open WebUI and return a Markdown download link."""
         name = path.rsplit("/", 1)[-1]
         async with http.get(
-            self._broker("/v1/files/content"), params={"path": path}, headers=self._auth(user_id)
+            self._broker("/v1/files/content"), params={"path": path}, headers=self._auth(person)
         ) as source:
-            await self._check(source)
+            await self._check(person, source)
             # Quoted, a Russian name would be stored as "%D0%98…" and saved garbled.
             form = aiohttp.FormData(quote_fields=False)
             form.add_field(
@@ -297,70 +363,92 @@ class Pipe:
                 self._webui("/api/v1/files/"),
                 params={"process": "false"},
                 data=form,
-                headers=self._webui_auth(request),
+                headers=self._webui_auth(person, request),
             ) as saved:
                 if saved.status != 200:
-                    raise PipeError(f"Open WebUI не принял файл «{name}».")
+                    raise PipeError(
+                        person.say(
+                            f"Open WebUI did not accept the file “{name}”.",
+                            f"Open WebUI не принял файл «{name}».",
+                        )
+                    )
                 file_id = (await saved.json())["id"]
         return f"[{markdown_text(path)}](/api/v1/files/{file_id}/content?attachment=true)"
 
     # ---- chat ----
 
-    async def _command(self, http, request, user_id: str, text: str) -> str | None:
+    async def _command(self, http, request, person: Person, text: str) -> str | None:
         command, _, argument = text.strip().partition(" ")
         argument = argument.strip().strip("`")
         if command == "/files":
             async with http.get(
                 self._broker("/v1/files"),
                 params={"mask": argument} if argument else {},
-                headers=self._auth(user_id),
+                headers=self._auth(person),
             ) as reply:
-                await self._check(reply)
+                await self._check(person, reply)
                 listing = await reply.json()
             files = listing["files"]
             used = listing.get("used", sum(f["size"] for f in files))
-            rows = [f"- {markdown_text(f['path'])} — {size_of(f['size'])}" for f in files[:200]]
+            rows = [f"- {markdown_text(f['path'])} — {person.size(f['size'])}" for f in files[:200]]
             if len(files) > 200:
-                rows.append(f"- … и ещё {len(files) - 200}")
-            total = f"Занято {size_of(used)} из {size_of(listing['quota'])}."
-            return "\n".join([*(rows or ["Файлов нет."]), "", total, "", HELP])
+                rows.append(person.say(f"- … and {len(files) - 200} more", f"- … и ещё {len(files) - 200}"))
+            total = person.say("{} of {} used.", "Занято {} из {}.").format(
+                person.size(used), person.size(listing["quota"])
+            )
+            return "\n".join(
+                [
+                    *(rows or [person.say("No files.", "Файлов нет.")]),
+                    "",
+                    total,
+                    "",
+                    person.say(*HELP),
+                ]
+            )
         if command == "/get" and argument:
-            return await self._deliver(http, request, user_id, argument)
+            return await self._deliver(http, request, person, argument)
         if command == "/delete" and argument:
             async with http.delete(
-                self._broker("/v1/files"), params={"path": argument}, headers=self._auth(user_id)
+                self._broker("/v1/files"), params={"path": argument}, headers=self._auth(person)
             ) as reply:
-                await self._check(reply)
+                await self._check(person, reply)
                 deleted = await reply.json()
             files, folders = deleted.get("files", [argument]), deleted.get("folders", [])
             if not folders and len(files) == 1:
-                return f"Удалён файл {markdown_text(files[0])}."
+                return person.say("Deleted {}.", "Удалён файл {}.").format(markdown_text(files[0]))
             rows = [f"- {markdown_text(path)}/" for path in folders]
             rows = (rows or [f"- {markdown_text(path)}" for path in files])
             if len(rows) > 50:
-                rows[50:] = [f"- … и ещё {len(rows) - 50}"]
-            title = f"Удалено папок: {len(folders)}, файлов в них" if folders else "Удалено файлов"
+                rows[50:] = [person.say(f"- … and {len(rows) - 50} more", f"- … и ещё {len(rows) - 50}")]
+            title = person.say("Files deleted", "Удалено файлов")
+            if folders:
+                title = person.say("Folders deleted: {}, files in them", "Удалено папок: {}, файлов в них")
+                title = title.format(len(folders))
             return "\n".join([f"{title}: {len(files)}.", "", *rows])
         if command == "/clear":
-            return await self._clear(http, user_id, argument.lower() == "да")
-        return HELP if command in ("/get", "/delete") else None
+            return await self._clear(http, person, argument.lower() in ("yes", "да"))
+        return person.say(*HELP) if command in ("/get", "/delete") else None
 
-    async def _clear(self, http, user_id: str, confirmed: bool) -> str:
+    async def _clear(self, http, person: Person, confirmed: bool) -> str:
         if confirmed:
             async with http.delete(
-                self._broker("/v1/workspace"), headers=self._auth(user_id)
+                self._broker("/v1/workspace"), headers=self._auth(person)
             ) as reply:
-                await self._check(reply)
-            return "Рабочая папка очищена."
-        async with http.get(self._broker("/v1/files"), headers=self._auth(user_id)) as reply:
+                await self._check(person, reply)
+            return person.say("The workspace is empty now.", "Рабочая папка очищена.")
+        async with http.get(self._broker("/v1/files"), headers=self._auth(person)) as reply:
             # With too many files there is no listing, and clearing is needed all the more.
             amount = ""
             if reply.status == 200:
                 files = (await reply.json())["files"]
-                amount = f" Файлов: {len(files)}, {size_of(sum(f['size'] for f in files))}."
-        return (
+                amount = person.say(" Files: {}, {}.", " Файлов: {}, {}.").format(
+                    len(files), person.size(sum(f["size"] for f in files))
+                )
+        return person.say(
+            f"All your files will be deleted for good, including attachments.{amount}\n\n"
+            "To confirm, send `/clear yes`.",
             f"Будут безвозвратно удалены все ваши файлы, включая вложения.{amount}\n\n"
-            "Чтобы подтвердить, отправьте `/clear да`."
+            "Чтобы подтвердить, отправьте `/clear да`.",
         )
 
     async def pipe(
@@ -379,8 +467,9 @@ class Pipe:
         # Admin Settings > Interface to get real ones.
         if __task__:
             return ""
+        person = Person(__user__["id"], language_of(self.valves.language, __metadata__ or {}))
         return self._answer(
-            body, __user__["id"], __request__, __metadata__ or {}, __files__ or [],
+            body, person, __request__, __metadata__ or {}, __files__ or [],
             __event_emitter__, __event_call__, self._tools(__tools__),
         )
 
@@ -422,23 +511,29 @@ class Pipe:
             text += "".join(f"\n{note[:4000]}" for note in sorted(filter(None, told)))
         return text
 
-    async def _allowed(self, caller, tool: dict, arguments: dict) -> str:
+    async def _allowed(self, person: Person, caller, tool: dict, arguments: dict) -> str:
         """Ask the person about a call: "once", "always", "no", or "" when nobody answers."""
         details = "\n".join(
             f"{key}: {value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)}"
             for key, value in arguments.items()
         )
         if len(details) > 1500:
-            details = details[:1500] + "\n… (показано не всё)"
+            details = details[:1500] + person.say("\n… (not shown in full)", "\n… (показано не всё)")
         answers = {
-            "Разрешить один раз": "once",
-            "Разрешить этот инструмент до конца ответа": "always",
-            "Отклонить": "no",
+            person.say("Allow once", "Разрешить один раз"): "once",
+            person.say(
+                "Allow this tool until the end of the answer",
+                "Разрешить этот инструмент до конца ответа",
+            ): "always",
+            person.say("Decline", "Отклонить"): "no",
         }
         form = {
             "id": "answer",
-            "header": "Разрешение",
-            "question": f"Агент хочет вызвать «{tool['title']}» внешнего сервера.\n{details}",
+            "header": person.say("Permission", "Разрешение"),
+            "question": person.say(
+                "The agent wants to call “{}” of an external server.",
+                "Агент хочет вызвать «{}» внешнего сервера.",
+            ).format(tool["title"]) + f"\n{details}",
             "options": [{"label": label, "description": ""} for label in answers],
             "allow_other": False,
         }
@@ -453,7 +548,7 @@ class Pipe:
         except Exception:  # closed, timed out, or a browser without this form
             return ""
 
-    async def _call_tool(self, tools: dict, event: dict, emitter, caller) -> dict:
+    async def _call_tool(self, person: Person, tools: dict, event: dict, emitter, caller) -> dict:
         name, tool = event["name"], tools.get(event["name"])
         if tool is None:
             return {"id": event["id"], "result": "unknown tool", "error": True}
@@ -463,7 +558,7 @@ class Pipe:
             arguments = {k: v for k, v in arguments.items() if k in known}
         elif tool["ask"]:
             silent = caller is None or any(t.get("silent") for t in tools.values())
-            allowed = "" if silent else await self._allowed(caller, tool, arguments)
+            allowed = "" if silent else await self._allowed(person, caller, tool, arguments)
             if allowed == "always":
                 tool["ask"] = False
             elif not allowed:
@@ -485,14 +580,17 @@ class Pipe:
             result = result[:MAX_TOOL_CHARS] + "\n[the rest is cut off]"
         return {"id": event["id"], "result": result}
 
-    async def _ask(self, caller, event: dict) -> str | None:
+    async def _ask(self, person: Person, caller, event: dict) -> str | None:
         """Show a question of the model in the chat's own form; None when there is no answer."""
         question = event["question"]
         if event["multi_select"]:
-            question += "\n(Можно выбрать несколько: перечислите их в своём ответе.)"
+            question += person.say(
+                "\n(You can choose several: list them in your answer.)",
+                "\n(Можно выбрать несколько: перечислите их в своём ответе.)",
+            )
         form = {
             "id": "answer",
-            "header": "Вопрос",
+            "header": person.say("Question", "Вопрос"),
             "question": question,
             # The form marks the first option as recommended itself.
             "options": [
@@ -513,18 +611,18 @@ class Pipe:
         except Exception:  # closed, timed out, or a browser without this form
             return None
 
-    async def _stop(self, user_id: str, run_id: str) -> None:
+    async def _stop(self, person: Person, run_id: str) -> None:
         """Tell the broker: through a proxy it does not notice that nobody listens any more."""
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as http:
                 async with http.post(
-                    self._broker("/v1/runs/stop"), json={"id": run_id}, headers=self._auth(user_id)
+                    self._broker("/v1/runs/stop"), json={"id": run_id}, headers=self._auth(person)
                 ):
                     pass
         except (PipeError, aiohttp.ClientError, TimeoutError):
             pass  # the broker stops the run by its own limits
 
-    async def _answer(self, body, user_id, request, metadata, files, emitter, caller, tools):
+    async def _answer(self, body, person, request, metadata, files, emitter, caller, tools):
         async def status(text: str, done: bool = False) -> None:
             if emitter:
                 data = {"description": text, "done": done}
@@ -533,7 +631,7 @@ class Pipe:
         turns = [m for m in body.get("messages", []) if m.get("role") in ("user", "assistant")]
         last = next((i for i in reversed(range(len(turns))) if turns[i]["role"] == "user"), None)
         if last is None:
-            yield "Напишите запрос."
+            yield person.say("Write a request.", "Напишите запрос.")
             return
         run_id, unfinished = uuid.uuid4().hex, False
         # The raw prompt: with "File Context" on, the message itself also carries retrieved text.
@@ -550,15 +648,15 @@ class Pipe:
         timeout = aiohttp.ClientTimeout(total=None, connect=10, sock_read=300)
         try:
             async with aiohttp.ClientSession(timeout=timeout) as http:
-                answer = await self._command(http, request, user_id, prompt)
+                answer = await self._command(http, request, person, prompt)
                 if answer is not None:
                     yield answer
                     return
 
-                await status("Готовлю рабочую папку…")
-                paths = await self._attach(http, request, user_id, files)
+                await status(person.say("Preparing the workspace…", "Готовлю рабочую папку…"))
+                paths = await self._attach(http, request, person, files)
                 paths += await self._attach_images(
-                    http, user_id, str(metadata.get("message_id") or int(time.time())),
+                    http, person, str(metadata.get("message_id") or int(time.time())),
                     turns[last].get("content"),
                 )
                 instructions = INSTRUCTIONS + self._about(tools)
@@ -573,20 +671,21 @@ class Pipe:
                     instructions += f"\n\nFiles attached to this chat:\n{listed}"
                 run = {
                     "id": run_id,
-                    "input": prompt.strip() or "Посмотри приложенные файлы.",
+                    "input": prompt.strip()
+                    or person.say("Look at the attached files.", "Посмотри приложенные файлы."),
                     "chat_id": metadata.get("chat_id") or "temporary",
                     "instructions": instructions,
                     "history": history,
                     "can_ask": caller is not None,
                     "tools": self._offered(tools),
                 }
-                await status("Думаю…")
+                await status(person.say("Thinking…", "Думаю…"))
                 done, streamed, separate = None, False, False
                 unfinished = True
                 async with http.post(
-                    self._broker("/v1/runs"), json=run, headers=self._auth(user_id)
+                    self._broker("/v1/runs"), json=run, headers=self._auth(person)
                 ) as events:
-                    await self._check(events)
+                    await self._check(person, events)
                     buffer = b""
                     async for chunk in events.content.iter_any():
                         *lines, buffer = (buffer + chunk).split(b"\n")
@@ -601,8 +700,8 @@ class Pipe:
                                 streamed = streamed or bool(event["delta"].strip())
                                 yield event["delta"]
                             elif event["event"] == "question":
-                                await status("Жду вашего ответа…")
-                                answer = await self._ask(caller, event) if caller else None
+                                await status(person.say("Waiting for your answer…", "Жду вашего ответа…"))
+                                answer = await self._ask(person, caller, event) if caller else None
                                 if answer is None:
                                     # Nobody is there: do not make the next questions wait too.
                                     caller = None
@@ -610,24 +709,28 @@ class Pipe:
                                 async with http.post(
                                     self._broker("/v1/runs/answer"),
                                     json=reply,
-                                    headers=self._auth(user_id),
+                                    headers=self._auth(person),
                                 ):
                                     pass  # a question that is already closed needs no answer
                                 # Keep it in the chat: the form disappears, and the next turn
                                 # knows only the text.
                                 asked = " ".join(event["question"].split())
-                                said = " ".join((answer or "без ответа").split())
+                                said = " ".join((answer or person.say("no answer", "без ответа")).split())
                                 yield f"\n\n> **{asked}**\n>\n> {said}\n\n"
                                 separate = False
-                                await status("Думаю…")
+                                await status(person.say("Thinking…", "Думаю…"))
                             elif event["event"] == "tool.call":
                                 if (tools.get(event["name"]) or {}).get("ask"):
-                                    await status("Жду вашего разрешения…")
-                                reply = await self._call_tool(tools, event, emitter, caller)
+                                    await status(
+                                        person.say(
+                                            "Waiting for your permission…", "Жду вашего разрешения…"
+                                        )
+                                    )
+                                reply = await self._call_tool(person, tools, event, emitter, caller)
                                 async with http.post(
                                     self._broker("/v1/runs/tool"),
                                     json=reply,
-                                    headers=self._auth(user_id),
+                                    headers=self._auth(person),
                                 ):
                                     pass  # the run may have ended in the meantime
                             elif event["event"] == "tool.started":
@@ -637,7 +740,12 @@ class Pipe:
                                 tool = event["tool"].removeprefix("mcp__openwebui__")
                                 await status(f"{tool}: {preview}".rstrip(": "))
                 if done is None:
-                    raise PipeError("Связь с песочницей прервалась. Повторите запрос.")
+                    raise PipeError(
+                        person.say(
+                            "The connection to the sandbox was lost. Repeat the request.",
+                            "Связь с песочницей прервалась. Повторите запрос.",
+                        )
+                    )
                 # The text has been shown already, unless this `hsr` or model does not stream.
                 if not streamed and done["output"]:
                     yield ("\n\n" if separate else "") + done["output"]
@@ -648,23 +756,29 @@ class Pipe:
                 changed = sorted(done["files"], key=lambda item: item["path"].count("/"))
                 shown = changed[: max(0, self.valves.max_result_files)]
                 if shown:
-                    await status("Сохраняю файлы…")
-                    yield "\n\n**Файлы:**\n"
+                    await status(person.say("Saving files…", "Сохраняю файлы…"))
+                    yield person.say("\n\n**Files:**\n", "\n\n**Файлы:**\n")
                     for item in shown:
                         try:
-                            link = await self._deliver(http, request, user_id, item["path"])
+                            link = await self._deliver(http, request, person, item["path"])
                         except PipeError as error:
                             link = f"{markdown_text(item['path'])}: {error}"
-                        yield f"\n- {link} ({size_of(item['size'])})"
+                        yield f"\n- {link} ({person.size(item['size'])})"
                     if len(changed) > len(shown):
-                        yield f"\n- … и ещё {len(changed) - len(shown)}: `/files`"
+                        yield person.say(
+                            f"\n- … and {len(changed) - len(shown)} more: `/files`",
+                            f"\n- … и ещё {len(changed) - len(shown)}: `/files`",
+                        )
         except PipeError as error:
             yield f"\n\n**{error}**"
         except (aiohttp.ClientError, TimeoutError):
-            yield "\n\n**Сервис работы с файлами недоступен. Попробуйте позже.**"
+            yield person.say(
+                "\n\n**The file service is unavailable. Try again later.**",
+                "\n\n**Сервис работы с файлами недоступен. Попробуйте позже.**",
+            )
         finally:
             if unfinished:
-                task = asyncio.create_task(self._stop(user_id, run_id))
+                task = asyncio.create_task(self._stop(person, run_id))
                 self._stopping.add(task)
                 task.add_done_callback(self._stopping.discard)
-            await status("Готово", done=True)
+            await status(person.say("Done", "Готово"), done=True)

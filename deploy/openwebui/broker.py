@@ -41,6 +41,7 @@ import tempfile
 import time
 from collections.abc import Callable, Iterable
 from contextlib import suppress
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 import aiohttp
@@ -58,9 +59,27 @@ JWT_ISSUER = "open-webui-hsr-pipe"
 JWT_AUDIENCE = "hsr-broker"
 JWT_MAX_LIFETIME = 120
 MB = 1024 * 1024
+# Of the messages for the person whose request is being served; the Pipe names it.
+LANGUAGE: ContextVar[str] = ContextVar("language", default="ru")
+
+
+def say(english: str, russian: str) -> str:
+    return english if LANGUAGE.get() == "en" else russian
+
+
 BUSY = (
+    "Your previous request is still running, perhaps in another chat. The agent works on one request "
+    "at a time: wait for the answer or press Stop in that chat, then try again.",
     "Ваш предыдущий запрос ещё выполняется, возможно, в другом чате. Агент работает только над одним "
-    "запросом за раз: дождитесь ответа или нажмите «Стоп» в том чате, затем повторите."
+    "запросом за раз: дождитесь ответа или нажмите «Стоп» в том чате, затем повторите.",
+)
+FULL = (
+    "The workspace is full. Delete what you do not need: /files, /delete path",
+    "Рабочая папка заполнена. Удалите лишнее: /files, /delete путь",
+)
+LOST = (
+    "The sandbox stopped working (perhaps it ran out of memory).",
+    "Песочница прервала работу (возможно, не хватило памяти).",
 )
 # The form in Open WebUI closes after 4 minutes at most, and the Pipe then skips the question.
 ANSWER_SECONDS = 300
@@ -305,7 +324,7 @@ def without_links(text: str) -> str:
         lambda link: re.sub(r"\\(.)", r"\1", link[1]),
         text,
     )
-    rest = re.sub(r"\s*^\*\*Файлы:\*\*[ \t]*\n(?:\s*^- .*$)+", "", text, flags=re.MULTILINE)
+    rest = re.sub(r"\s*^\*\*(?:Files|Файлы):\*\*[ \t]*\n(?:\s*^- .*$)+", "", text, flags=re.MULTILINE)
     return rest if rest.strip() else text
 
 
@@ -538,7 +557,13 @@ class Broker:
             return
         idle = [u for u in active if not u.running and not u.lock.locked()]
         if not idle:
-            raise Refused(503, "Все места заняты. Повторите запрос через несколько минут.")
+            raise Refused(
+                503,
+                say(
+                    "All places are taken. Try again in a few minutes.",
+                    "Все места заняты. Повторите запрос через несколько минут.",
+                ),
+            )
         oldest = min(idle, key=lambda u: u.last_used)
         async with oldest.lock:
             await self.destroy(oldest)
@@ -571,7 +596,13 @@ class Broker:
                 if "overlap" not in str(error).lower():
                     self.subnets.discard(text)
                     raise
-        raise Refused(503, "Нет свободных подсетей для новой песочницы.")
+        raise Refused(
+            503,
+            say(
+                "There are no free subnets for a new sandbox.",
+                "Нет свободных подсетей для новой песочницы.",
+            ),
+        )
 
     async def create(self, user: User) -> Sandbox:
         s = self.settings
@@ -724,7 +755,13 @@ class Broker:
                     if response.status == 200:
                         return
             await asyncio.sleep(0.2)
-        raise Refused(503, "Песочница не запустилась. Обратитесь к администратору.")
+        raise Refused(
+            503,
+            say(
+                "The sandbox did not start. Contact your administrator.",
+                "Песочница не запустилась. Обратитесь к администратору.",
+            ),
+        )
 
     async def discard(self, container: str, network: str, subnet: str) -> None:
         if container:
@@ -746,7 +783,13 @@ class Broker:
         _, raw, cut = await self.docker.exec(sandbox.container, argv, MAX_LISTING_BYTES)
         files = parse_listing(raw)
         if not partial and (cut or len(files) > MAX_LISTED_FILES):
-            raise Refused(507, "В рабочей папке слишком много файлов.")
+            raise Refused(
+                507,
+                say(
+                    "There are too many files in the workspace.",
+                    "В рабочей папке слишком много файлов.",
+                ),
+            )
         return files
 
     async def folders(self, sandbox: Sandbox) -> list[str]:
@@ -763,7 +806,10 @@ class Broker:
             await asyncio.sleep(5)
             try:
                 if self.over_quota(await self.listing(sandbox)):
-                    return "Рабочая папка превысила допустимый размер, запуск остановлен."
+                    return say(
+                        "The workspace went over its size limit, the run was stopped.",
+                        "Рабочая папка превысила допустимый размер, запуск остановлен.",
+                    )
             except Refused as refused:
                 return str(refused)
             except (DockerError, aiohttp.ClientError):
@@ -775,13 +821,19 @@ broker_key: web.AppKey[Broker] = web.AppKey("broker", Broker)
 
 @web.middleware
 async def errors(request: web.Request, handler):
+    # An older Pipe does not name a language. Tasks started for the request inherit it.
+    chosen = request.headers.get("Accept-Language", "ru")
+    LANGUAGE.set("en" if chosen.lower().startswith("en") else "ru")
     try:
         return await handler(request)
     except Refused as refused:
         return web.json_response({"error": str(refused)}, status=refused.status)
     except (DockerError, aiohttp.ClientError):
         log.exception("request failed")
-        return web.json_response({"error": "Внутренняя ошибка песочницы."}, status=502)
+        return web.json_response(
+            {"error": say("Internal error of the sandbox.", "Внутренняя ошибка песочницы.")},
+            status=502,
+        )
 
 
 @web.middleware
@@ -825,7 +877,13 @@ async def put_file(request: web.Request) -> web.Response:
         async for chunk in request.content.iter_chunked(256 * 1024):
             size += len(chunk)
             if size > limit:
-                raise Refused(413, f"Файл больше {limit // MB} МБ.")
+                raise Refused(
+                    413,
+                    say(
+                        f"The file is larger than {limit // MB} MB.",
+                        f"Файл больше {limit // MB} МБ.",
+                    ),
+                )
             await asyncio.to_thread(body.write, chunk)
         body.seek(0)
         async with user.lock:
@@ -836,7 +894,7 @@ async def put_file(request: web.Request) -> web.Response:
             if path in files:
                 return web.json_response({"path": path, "stored": False})
             if sum(s for s, _ in files.values()) + size > broker.settings.quota_bytes:
-                raise Refused(507, "Рабочая папка заполнена. Удалите лишнее: /files, /delete путь")
+                raise Refused(507, say(*FULL))
 
             async def tar_stream():
                 folder = tarfile.TarInfo("uploads")
@@ -890,20 +948,26 @@ async def get_file(request: web.Request) -> web.StreamResponse:
                 params={"path": f"{WORKSPACE}/{path}"},
             ) as source:
                 if source.status == 404:
-                    raise Refused(404, "Файл не найден.")
+                    raise Refused(404, say("File not found.", "Файл не найден."))
                 await broker.docker.check(source)
                 total = 0
                 async for chunk in source.content.iter_chunked(256 * 1024):
                     total += len(chunk)
                     if total > limit + MB:
-                        raise Refused(413, f"Файл больше {limit // MB} МБ.")
+                        raise Refused(
+                            413,
+                            say(
+                                f"The file is larger than {limit // MB} MB.",
+                                f"Файл больше {limit // MB} МБ.",
+                            ),
+                        )
                     await asyncio.to_thread(spool.write, chunk)
         spool.seek(0)
         with tarfile.open(fileobj=spool, mode="r:") as tar:
             member = tar.next()
             # A symlink or a directory is never followed.
             if member is None or not member.isreg():
-                raise Refused(404, "Файл не найден.")
+                raise Refused(404, say("File not found.", "Файл не найден."))
             data = tar.extractfile(member)
             assert data is not None
             response = web.StreamResponse(headers={"Content-Type": "application/octet-stream"})
@@ -922,7 +986,7 @@ async def delete_files(request: web.Request) -> web.Response:
     path, only_folders = workspace_path(raw.removesuffix("/")), raw.endswith("/")
     masked = "*" in path or "?" in path
     if user.running:
-        raise Refused(409, BUSY)
+        raise Refused(409, say(*BUSY))
     async with user.lock:
         sandbox = await broker.ensure(user)
 
@@ -948,14 +1012,24 @@ async def delete_files(request: web.Request) -> web.Response:
             inside = tuple(f"{folder}/" for folder in folders)
             chosen = sorted(p for p in files if p.startswith(inside))
         if not chosen and not folders:
-            what = "Ничего не подходит под маску." if masked else "Файл или папка не найдены."
+            what = (
+                say("Nothing matches the mask.", "Ничего не подходит под маску.")
+                if masked
+                else say("File or folder not found.", "Файл или папка не найдены.")
+            )
             raise Refused(404, what)
         # In parts, because the length of a command line is limited.
         targets = folders or chosen
         for start in range(0, len(targets), 300):
             part = (f"{WORKSPACE}/{p}" for p in targets[start : start + 300])
             if not await remove(*(["-r"] if folders else []), "--", *part):
-                raise Refused(500, "Удалено не всё. Проверьте список: /files")
+                raise Refused(
+                    500,
+                    say(
+                        "Not everything was deleted. Check the list: /files",
+                        "Удалено не всё. Проверьте список: /files",
+                    ),
+                )
     return web.json_response({"files": chosen, "folders": folders})
 
 
@@ -963,7 +1037,7 @@ async def clear_workspace(request: web.Request) -> web.Response:
     """Drop the whole volume: this works whatever it contains. The next request makes a new one."""
     broker, user = request.app[broker_key], request["user"]
     if user.running:
-        raise Refused(409, BUSY)
+        raise Refused(409, say(*BUSY))
     async with user.lock:
         await broker.destroy(user)
         await broker.docker.remove(f"/volumes/{broker.volume(user)}")
@@ -994,7 +1068,7 @@ async def create_run(request: web.Request) -> web.StreamResponse:
         raise Refused(400, "invalid run request") from error
     # Changed files are found by comparing the workspace, so one user has one run at a time.
     if user.running:
-        raise Refused(409, BUSY)
+        raise Refused(409, say(*BUSY))
     user.running, user.model_calls, user.audio_requests = True, 0, 0
     user.model_status = user.tool_calls = 0
     user.run_id, user.run_task = str(body.get("id") or ""), asyncio.current_task()
@@ -1006,7 +1080,7 @@ async def create_run(request: web.Request) -> web.StreamResponse:
             sandbox = await broker.ensure(user)
             before = await broker.listing(sandbox)
             if broker.over_quota(before):
-                raise Refused(507, "Рабочая папка заполнена. Удалите лишнее: /files, /delete путь")
+                raise Refused(507, say(*FULL))
             await broker.offer_tools(sandbox, tools)
         response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
         await response.prepare(request)
@@ -1055,7 +1129,7 @@ async def answer_question(request: web.Request) -> web.Response:
     question, user.question = user.question, None
     if not question or question["id"] != asked:
         user.question = question
-        raise Refused(409, "Вопрос уже закрыт.")
+        raise Refused(409, say("The question is already closed.", "Вопрос уже закрыт."))
     await send_answer(broker, question, answer)
     return web.json_response({"answered": True})
 
@@ -1104,7 +1178,13 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
                 if made.status >= 300:
                     detail = (await made.text())[:300]
                     log.error("run was not accepted: %s %s", made.status, detail)
-                    raise Refused(502, "Песочница не приняла запрос.")
+                    raise Refused(
+                        502,
+                        say(
+                            "The sandbox did not accept the request.",
+                            "Песочница не приняла запрос.",
+                        ),
+                    )
                 run_url = f"{sandbox.url}/v1/runs/{(await made.json())['run_id']}"
             async with broker.http.get(f"{run_url}/events", headers=headers) as events:
                 events.raise_for_status()
@@ -1175,15 +1255,24 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
                             progress()
     except TimeoutError:
         if now() >= ends + user.paused:
-            problem = "Превышено общее время работы, запуск остановлен."
+            problem = say(
+                "The total time limit was reached, the run was stopped.",
+                "Превышено общее время работы, запуск остановлен.",
+            )
         else:
-            problem = "Модель или инструмент долго не отвечают, запуск остановлен."
-        problem += " Файлы сохранены, чтобы продолжить, напишите «продолжай»."
+            problem = say(
+                "The model or a tool has not responded for a long time, the run was stopped.",
+                "Модель или инструмент долго не отвечают, запуск остановлен.",
+            )
+        problem += say(
+            " Your files are saved; to go on, write “continue”.",
+            " Файлы сохранены, чтобы продолжить, напишите «продолжай».",
+        )
     except Refused as refused:
         problem = str(refused)
     except aiohttp.ClientError:
         log.exception("sandbox connection lost")
-        problem = "Песочница прервала работу (возможно, не хватило памяти)."
+        problem = say(*LOST)
     finally:
         quota.cancel()
         user.question, user.progress, user.send = None, lambda: None, None
@@ -1222,30 +1311,41 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
         log.warning("changed files are unknown: %s", error)
     if final is not None:
         if final.get("iteration_limit"):
-            problem = (
+            problem = say(
+                "The work is not finished: the step limit of one request was reached. Your files are "
+                "saved; to go on, write “continue”.",
                 "Работа не закончена: достигнут предел шагов на один запрос. Файлы сохранены, "
-                "чтобы продолжить, напишите «продолжай»."
+                "чтобы продолжить, напишите «продолжай».",
             )
         elif final["event"] == "run.failed":
             log.error("run failed: %s", str(final.get("error"))[:500])
-            problem = "Модель или инструмент вернули ошибку. Попробуйте ещё раз."
+            problem = say(
+                "The model or a tool returned an error. Try again.",
+                "Модель или инструмент вернули ошибку. Попробуйте ещё раз.",
+            )
             if user.model_calls > broker.settings.max_model_calls:
-                problem = (
+                problem = say(
+                    "The limit of model calls for one request was reached. Your files are saved; "
+                    "to go on, write “continue”.",
                     "Достигнут предел обращений к модели на один запрос. Файлы сохранены, "
-                    "чтобы продолжить, напишите «продолжай»."
+                    "чтобы продолжить, напишите «продолжай».",
                 )
             elif user.model_status == 429:
-                problem = (
+                problem = say(
+                    "The model server is overloaded: request limit exceeded. Your files are saved. "
+                    "Wait a couple of minutes and write “continue”.",
                     "Сервер модели перегружен: превышен лимит запросов. Файлы сохранены. "
-                    "Подождите пару минут и напишите «продолжай»."
+                    "Подождите пару минут и напишите «продолжай».",
                 )
             elif user.model_status >= 500:
-                problem = (
+                problem = say(
+                    "The model server does not respond or drops the connection. Your files are saved. "
+                    "Wait a couple of minutes and write “continue”.",
                     "Сервер модели не отвечает или обрывает связь. Файлы сохранены. "
-                    "Подождите пару минут и напишите «продолжай»."
+                    "Подождите пару минут и напишите «продолжай».",
                 )
     elif not problem:
-        problem = "Песочница прервала работу (возможно, не хватило памяти)."
+        problem = say(*LOST)
     await send(
         {
             "event": "done",
