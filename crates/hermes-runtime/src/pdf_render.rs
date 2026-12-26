@@ -134,7 +134,38 @@ fn draw(data: &[u8], number: usize, dpi: f64, clip: Option<[f64; 4]>) -> Option<
     draw_area(page, number, area, dpi)
 }
 
+/// A page as RGBA pixels: width, height and the rows from the top.
+pub(crate) fn page_pixels(data: &[u8], number: usize, dpi: f64) -> Option<(usize, usize, Vec<u8>)> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let pdf = Pdf::new(data.to_vec()).ok()?;
+        let page = pdf.pages().get(number.checked_sub(1)?)?;
+        let (width, height) = page.render_dimensions();
+        let area = Area {
+            x0: 0.0,
+            y0: 0.0,
+            x1: f64::from(width),
+            y1: f64::from(height),
+        };
+        let (pixmap, _) = rasterize(page, area, dpi)?;
+        let (width, height) = (pixmap.width().into(), pixmap.height().into());
+        Some((width, height, pixmap.data_as_u8_slice().to_vec()))
+    }))
+    .ok()
+    .flatten()
+}
+
 fn draw_area(page: &Page<'_>, number: usize, area: Area, dpi: f64) -> Option<RenderedPage> {
+    let (pixmap, scale) = rasterize(page, area, dpi)?;
+    Some(RenderedPage {
+        page: number,
+        width: u32::from(pixmap.width()),
+        height: u32::from(pixmap.height()),
+        dpi: (scale * 72.0).round(),
+        png: pixmap.into_png().ok()?,
+    })
+}
+
+fn rasterize(page: &Page<'_>, area: Area, dpi: f64) -> Option<(Pixmap, f64)> {
     if !(area.width() >= 1.0 && area.height() >= 1.0) {
         return None;
     }
@@ -162,13 +193,7 @@ fn draw_area(page: &Page<'_>, number: usize, area: Area, dpi: f64) -> Option<Ren
             ..Default::default()
         },
     );
-    Some(RenderedPage {
-        page: number,
-        width: u32::from(pixmap.width()),
-        height: u32::from(pixmap.height()),
-        dpi: (scale * 72.0).round(),
-        png: pixmap.into_png().ok()?,
-    })
+    Some((pixmap, scale))
 }
 
 /// Smaller pictures are logos, icons and rules.

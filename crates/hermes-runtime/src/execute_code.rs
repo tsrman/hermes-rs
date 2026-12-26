@@ -140,21 +140,21 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
         if embedded_python {
             let has_vision = tools.contains(&"vision_analyze");
             let helper_imports = if has_vision {
-                "xlsx_read, xlsx_write, docx_read, docx_write, docx_edit, pptx_read, pptx_write, pdf_read, pdf_extract_images, dwg_read, dwg_edit, image_edit, vision_analyze, http_request"
+                "xlsx_read, xlsx_write, docx_read, docx_write, docx_edit, pptx_read, pptx_write, pdf_read, pdf_extract_images, pdf_texts, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit, vision_analyze, http_request"
             } else {
-                "xlsx_read, xlsx_write, docx_read, docx_write, docx_edit, pptx_read, pptx_write, pdf_read, pdf_extract_images, dwg_read, dwg_edit, image_edit, http_request"
+                "xlsx_read, xlsx_write, docx_read, docx_write, docx_edit, pptx_read, pptx_write, pdf_read, pdf_extract_images, pdf_texts, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit, http_request"
             };
             let vision_line = if has_vision {
-                "\n- vision_analyze(image_url, question='Describe this image in detail.', region=None): call the configured vision LLM (`auxiliary.vision` or the active vision-capable model) on a local image path, extracted PDF page image, `data:` URL, or `http(s)` URL and return `{'success': True, 'analysis': '...'}` directly to Python (ideal for batch OCR over images or scanned PDFs)."
+                "\n- vision_analyze(image_url, question='Describe this image in detail.', region=None): call the configured vision LLM (`auxiliary.vision` or the active vision-capable model) on a local image path, extracted PDF page image, `data:` URL, or `http(s)` URL and return `{'success': True, 'analysis': '...'}` directly to Python (ideal for batch OCR over images or PDF pages, scanned or vector)."
             } else {
                 ""
             };
             text.push_str(&format!(
-                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets=None, rows=None, sheet_name=None, headers=None): `xlsx_read` returns `{{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {{name: [[...]]}}, 'truncated': bool}}` (no `'content'` key); `xlsx_write` writes .xlsx workbooks (`sheets={{'Sheet1': [[...]]}}` or `[{{'name': 'Sheet1', 'headers': [...], 'rows': [[...]]}}]`, or `rows=[[...]], sheet_name='...'`; formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): `docx_read` returns `{{'status': 'ok', 'path': str, 'paragraphs': [...], 'tables': [...], 'paragraph_count': int, 'table_count': int, 'truncated': bool}}`; `docx_write` creates formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break); pictures (PNG/JPEG/GIF files): `{{'type': 'image', 'path': 'shot.png', 'caption': '...', 'width_cm': 12}}` or `![caption](shot.png)` on its own Markdown line. To change an existing .docx (translate it, fill in a form, correct it) and keep its formatting, never edit its XML: `docx_read(path, segments=True)` returns `'segments': [{{'id', 'text', ...}}]` with all paragraphs, also of tables, headers and footnotes, then `docx_edit(path, out_path, replace={{id: 'new text'}}, find_replace={{'old': 'new'}})` puts the text back. Marks like `<1>word</1>` and `<2/>` in a text stand for formatting and objects: keep them around the matching words. Translate by reading the segments yourself and writing the new texts as a dict, in several cells for a long document (collect them in one variable).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): `pptx_read` returns `{{'status': 'ok', 'path': str, 'slide_count': int, 'slides': [...], 'truncated': bool}}`; `pptx_write` creates formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None): extract text from a workspace .pdf file (optional `pages` list/`range`/`'1-5'` or `first_page`/`last_page`); returns `{{'status': 'ok', 'path': str, 'page_count': int, 'text': str, 'chars': int, 'truncated': bool}}` (plus `needs_ocr=True` and `hint` for scanned PDFs).\n- pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None, render=False, dpi=200, clip=None, figures=False): page images (JPEG/PNG) of PDFs without a text layer, saved into `<profile>/cache/images/` (or workspace `out_dir`); returns `{{'status': 'ok', 'page_count': int, 'images': [{{'page': int, 'path': str, 'width': int, 'height': int, ...}}]}}` — iterate `for img in res['images']: vision_analyze(img['path'], ...)` (do NOT install `pypdf` or run `tesseract`). It takes the pictures inside the PDF and draws pages that have none (text as outlines); `render=True` draws any page as it looks, for drawings and diagrams. `figures=True` gives each chart, photo or diagram of the pages as a separate file, for use in another document; `clip=[left, top, right, bottom]` (fractions 0..1) draws only a part of a page, such as a chart drawn with lines. Never write a PDF rasterizer or image decoder yourself.\n- image_edit(path, out_path, crop=None, rotate=0, max_side=None): crop (`[left, top, right, bottom]` in pixels), turn (90/180/270 clockwise) or shrink a PNG/JPEG picture, saved as PNG.\n- dwg_read(path, layer=None, layout=None, search=None): read an AutoCAD .dwg/.dxf drawing: `{{'layouts', 'layers', 'blocks', 'texts': [{{'text', 'layer', 'layout', 'x', 'y'}}], 'dimensions', 'tables', 'inserts': [{{'name', 'attributes'}}], 'notes'}}`; lines and shapes are only counted.\n- dwg_edit(path, out_path, replace): save a copy of the drawing with other texts, `replace={{old: new}}` with whole texts as dwg_read gives them; for translating a drawing in place. Lines and shapes cannot be changed. All Office/PDF helpers return `{{'status': 'error', 'error': str}}` on failure.{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
+                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets=None, rows=None, sheet_name=None, headers=None): `xlsx_read` returns `{{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {{name: [[...]]}}, 'truncated': bool}}` (no `'content'` key); `xlsx_write` writes .xlsx workbooks (`sheets={{'Sheet1': [[...]]}}` or `[{{'name': 'Sheet1', 'headers': [...], 'rows': [[...]]}}]`, or `rows=[[...]], sheet_name='...'`; formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): `docx_read` returns `{{'status': 'ok', 'path': str, 'paragraphs': [...], 'tables': [...], 'paragraph_count': int, 'table_count': int, 'truncated': bool}}`; `docx_write` creates formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break); pictures (PNG/JPEG/GIF files): `{{'type': 'image', 'path': 'shot.png', 'caption': '...', 'width_cm': 12}}` or `![caption](shot.png)` on its own Markdown line. To change an existing .docx (translate it, fill in a form, correct it) and keep its formatting, never edit its XML: `docx_read(path, segments=True)` returns `'segments': [{{'id', 'text', ...}}]` with all paragraphs, also of tables, headers and footnotes, then `docx_edit(path, out_path, replace={{id: 'new text'}}, find_replace={{'old': 'new'}})` puts the text back. Marks like `<1>word</1>` and `<2/>` in a text stand for formatting and objects: keep them around the matching words. Translate by reading the segments yourself and writing the new texts as a dict, in several cells for a long document (collect them in one variable).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): `pptx_read` returns `{{'status': 'ok', 'path': str, 'slide_count': int, 'slides': [...], 'truncated': bool}}`; `pptx_write` creates formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None): extract text from a workspace .pdf file (optional `pages` list/`range`/`'1-5'` or `first_page`/`last_page`); returns `{{'status': 'ok', 'path': str, 'page_count': int, 'text': str, 'chars': int, 'truncated': bool}}` (plus `needs_ocr=True` and `hint` for PDFs without a text layer, scanned or vector).\n- pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None, render=False, dpi=200, clip=None, figures=False): page images (JPEG/PNG) of any PDF, scanned or vector (a PDF without a text layer is not always a scan: CAD drawings and \"Print to PDF\" files often have their text as outlines), saved into `<profile>/cache/images/` (or workspace `out_dir`); returns `{{'status': 'ok', 'page_count': int, 'images': [{{'page': int, 'path': str, 'width': int, 'height': int, ...}}]}}` — iterate `for img in res['images']: vision_analyze(img['path'], ...)` (do NOT install `pypdf` or run `tesseract`). It takes the pictures inside the PDF and draws pages that have none (text as outlines); `render=True` draws any page as it looks, for drawings and diagrams. `figures=True` gives each chart, photo or diagram of the pages as a separate file, for use in another document; `clip=[left, top, right, bottom]` (fractions 0..1) draws only a part of a page, such as a chart drawn with lines. Never write a PDF rasterizer or image decoder yourself.\n- image_edit(path, out_path, crop=None, rotate=0, max_side=None): crop (`[left, top, right, bottom]` in pixels), turn (90/180/270 clockwise) or shrink a PNG/JPEG picture, saved as PNG.\n- pdf_write(path, content=None, title=None, blocks=None, page_size='A4', landscape=False, page_numbers=False): create a PDF from Markdown or the blocks of docx_write; `{{'type': 'pdf', 'path': 'a.pdf', 'pages': '1-3'}}` blocks join PDF files.\n- pdf_texts(path, pages=None) / pdf_edit(path, out_path, replace=None, texts=None, images=None, pages=None): change an existing PDF, for example translate a drawing or a form in place. `pdf_texts` gives `'texts': [{{'page', 'text', 'box', 'size'}}]`; `replace={{old line: new line}}` writes over them; `texts=[{{'page', 'box': [left, top, right, bottom], 'text', 'background': 'auto'}}]` (fractions 0..1) writes anywhere, also over pages that are only a picture (boxes from vision_analyze). For letters drawn as outlines, as in CAD drawings, `pdf_texts` gives the exact boxes in `'drawn'` and says in `'note'` how to replace them. Check the result with pdf_extract_images(render=True). Fonts with Cyrillic are built in. Never write PDF or font code yourself.\n- mail_read(path, save_dir=None): read an Outlook .msg or .eml letter: `{{'subject', 'from', 'to', 'cc', 'date', 'body', 'attachments': [{{'name', 'bytes', 'path'}}]}}`; `save_dir='folder'` saves the attachments.\n- dwg_read(path, layer=None, layout=None, search=None): read an AutoCAD .dwg/.dxf drawing: `{{'layouts', 'layers', 'blocks', 'texts': [{{'text', 'layer', 'layout', 'x', 'y'}}], 'dimensions', 'tables', 'inserts': [{{'name', 'attributes'}}], 'notes'}}`; lines and shapes are only counted.\n- dwg_edit(path, out_path, replace): save a copy of the drawing with other texts, `replace={{old: new}}` with whole texts as dwg_read gives them; for translating a drawing in place. Lines and shapes cannot be changed. All Office/PDF helpers return `{{'status': 'error', 'error': str}}` on failure.{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
             ));
         } else if cfg!(windows) {
             text.push_str(
-                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, docx_edit, pptx_read, pptx_write, pdf_read, pdf_extract_images, dwg_read, dwg_edit, image_edit`. `xlsx_read` returns `{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {name: [[...]]}, 'truncated': bool}` (no `'content'` key); `xlsx_write(path, sheets={'Sheet1': [[...]]})` also accepts `rows=[[...]], sheet_name='...'`. `docx_read` returns `{'status': 'ok', 'paragraphs': [...], 'tables': [...]}`; `docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None)` accepts Markdown `content` or structured `blocks` (heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break); pictures (PNG/JPEG/GIF files): `{'type': 'image', 'path': 'shot.png', 'caption': '...', 'width_cm': 12}` or `![caption](shot.png)` on its own Markdown line. To change an existing .docx (translate it, fill in a form, correct it) and keep its formatting, never edit its XML: `docx_read(path, segments=True)` returns `'segments': [{'id', 'text', ...}]` with all paragraphs, also of tables, headers and footnotes, then `docx_edit(path, out_path, replace={id: 'new text'}, find_replace={'old': 'new'})` puts the text back. Marks like `<1>word</1>` and `<2/>` in a text stand for formatting and objects: keep them around the matching words. Translate by reading the segments yourself and writing the new texts as a dict, in several cells for a long document (collect them in one variable). `pptx_read` returns `{'status': 'ok', 'slide_count': int, 'slides': [...]}`; `pptx_write(path, slides, title=None, author=None, theme='corporate')` takes `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, paragraphs, table, left/right, notes; themes: 'corporate', 'dark', 'minimal'). `pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None)` returns `{'status': 'ok', 'page_count': int, 'text': str, ...}`. `pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None, render=False, dpi=200)` returns `{'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}`; `render=True` draws the pages as they look, `clip=[left, top, right, bottom]` (fractions) only a part of them, `figures=True` gives each picture of the pages separately. `image_edit(path, out_path, crop=None, rotate=0, max_side=None)` crops, turns and shrinks PNG/JPEG. `dwg_read(path, layer=None, layout=None, search=None)` reads the texts, dimensions, tables and block attributes of an AutoCAD .dwg/.dxf drawing. All Office/PDF helpers return `{'status': 'error', 'error': str}` on failure. Every helper exposes `__doc__` and works with `inspect.getdoc`/`inspect.getsource`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
+                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, docx_edit, pptx_read, pptx_write, pdf_read, pdf_extract_images, pdf_texts, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit`. `xlsx_read` returns `{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {name: [[...]]}, 'truncated': bool}` (no `'content'` key); `xlsx_write(path, sheets={'Sheet1': [[...]]})` also accepts `rows=[[...]], sheet_name='...'`. `docx_read` returns `{'status': 'ok', 'paragraphs': [...], 'tables': [...]}`; `docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None)` accepts Markdown `content` or structured `blocks` (heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break); pictures (PNG/JPEG/GIF files): `{'type': 'image', 'path': 'shot.png', 'caption': '...', 'width_cm': 12}` or `![caption](shot.png)` on its own Markdown line. To change an existing .docx (translate it, fill in a form, correct it) and keep its formatting, never edit its XML: `docx_read(path, segments=True)` returns `'segments': [{'id', 'text', ...}]` with all paragraphs, also of tables, headers and footnotes, then `docx_edit(path, out_path, replace={id: 'new text'}, find_replace={'old': 'new'})` puts the text back. Marks like `<1>word</1>` and `<2/>` in a text stand for formatting and objects: keep them around the matching words. Translate by reading the segments yourself and writing the new texts as a dict, in several cells for a long document (collect them in one variable). `pptx_read` returns `{'status': 'ok', 'slide_count': int, 'slides': [...]}`; `pptx_write(path, slides, title=None, author=None, theme='corporate')` takes `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, paragraphs, table, left/right, notes; themes: 'corporate', 'dark', 'minimal'). `pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None)` returns `{'status': 'ok', 'page_count': int, 'text': str, ...}`. `pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None, render=False, dpi=200)` returns `{'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}`; It works for scanned and vector PDFs (CAD drawings, text as outlines): pages without text or a large picture are drawn; `render=True` draws any page as it looks, `clip=[left, top, right, bottom]` (fractions) only a part of them, `figures=True` gives each picture of the pages separately. `image_edit(path, out_path, crop=None, rotate=0, max_side=None)` crops, turns and shrinks PNG/JPEG. `pdf_write(path, content=None, title=None, blocks=None, page_size='A4', landscape=False, page_numbers=False)` creates a PDF from Markdown or the blocks of docx_write; `{'type': 'pdf', 'path': 'a.pdf', 'pages': '1-3'}` blocks join PDF files. To change an existing PDF, `pdf_texts(path, pages=None)` gives its lines with their boxes, and `pdf_edit(path, out_path, replace={old line: new line}, texts=[{'page', 'box', 'text', 'background': 'auto'}], images=None, pages=None)` writes over them, also over pages that are only a picture. `mail_read(path, save_dir=None)` reads an Outlook .msg or .eml letter and saves its attachments. `dwg_read(path, layer=None, layout=None, search=None)` reads the texts, dimensions, tables and block attributes of an AutoCAD .dwg/.dxf drawing. `dwg_edit(path, out_path, replace={old: new})` saves a copy with other texts, for example their translation. All Office/PDF helpers return `{'status': 'error', 'error': str}` on failure. Every helper exposes `__doc__` and works with `inspect.getdoc`/`inspect.getsource`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
             );
         }
         function["description"] = Value::String(text);
@@ -195,7 +195,7 @@ def retry(fn, max_attempts=3, delay=2):
 
 "#;
 
-    const STUBS: [(&str, &str); 23] = [
+    const STUBS: [(&str, &str); 27] = [
         (
             "web_search",
             r#"def web_search(query, limit=5):
@@ -429,7 +429,7 @@ def retry(fn, max_attempts=3, delay=2):
     Optional page filtering: pass pages as a list of 1-based page numbers, range(...),
     or string range like '1-5' / '1,3,5-7', or first_page/last_page (start_page/end_page).
     Returns {'status': 'ok', 'path': str, 'page_count': int, 'text': str, 'chars': int,
-    'truncated': bool} (plus needs_ocr=True and hint for scanned PDFs), or
+    'truncated': bool} (plus needs_ocr=True and hint for PDFs without a text layer, scanned or vector), or
     {'status': 'error', 'error': str} on failure.
     """
     if pages is None:
@@ -478,6 +478,83 @@ def retry(fn, max_attempts=3, delay=2):
 "#,
         ),
         (
+            "pdf_texts",
+            r#"def pdf_texts(path, pages=None, max_items=1000):
+    """Read the lines of text of a PDF with their places, for pdf_edit.
+
+    Returns {'status': 'ok', 'page_count', 'pages': [{'page', 'width', 'height'}],
+    'texts': [{'page', 'text', 'box': [left, top, right, bottom], 'size', 'angle'?}],
+    'pages_without_text'?, 'drawn'?, 'truncated', 'note'?}. 'drawn' gives the places of lines whose
+    letters are drawn as outlines (CAD, "Print to PDF"); 'note' says how to read and replace them.
+    box is in fractions of the page from 0 to 1, size
+    in points, angle in degrees counterclockwise (90 reads upwards). Use pdf_read for plain text.
+    """
+    if isinstance(pages, range):
+        pages = list(pages)
+    return _call('pdf_texts', {'path': path, 'pages': pages, 'max_items': max_items})
+
+
+"#,
+        ),
+        (
+            "pdf_edit",
+            r#"def pdf_edit(path, out_path, replace=None, texts=None, images=None, pages=None, font=None):
+    """Save a copy of a PDF with other texts, new texts or pictures over its pages. Lines and pictures
+    of the pages stay as sharp as they were. Letters of any European language work: a font is built in.
+
+    replace={old: new}: whole lines exactly as pdf_texts gives them, for example with their
+    translation. A longer text takes the free space after the old one,
+    then it is made narrower and smaller.
+    texts=[{'page': 1, 'box': [left, top, right, bottom], 'text': '...', 'size': None, 'align': 'left',
+    'angle': 0, 'color': '#000000', 'background': 'auto', 'bold': False}]: a text inside a box
+    (fractions of the page from 0 to 1), broken into lines, as large as fits unless size is given.
+    background 'auto' paints over what is there with the color of the page; without it the page
+    shows through. For pages whose text is a picture or lines: find the boxes with vision_analyze.
+    images=[{'page', 'box', 'path'}] puts a PNG or JPEG into a box, in proportion.
+    pages=[3, 1] or '1-5' keeps only these pages, in this order.
+    font: a .ttf file for scripts other than Latin, Cyrillic and Greek.
+    Returns {'status': 'ok', 'path', 'page_count', 'replaced', 'added', 'not_found': [...],
+    'condensed', 'too_long': [...], 'notes'?}: give 'too_long' texts a shorter wording.
+    """
+    if isinstance(pages, range):
+        pages = list(pages)
+    return _call('pdf_edit', {'path': path, 'out_path': out_path, 'replace': replace, 'texts': texts, 'images': images, 'pages': pages, 'font': font})
+
+
+"#,
+        ),
+        (
+            "pdf_write",
+            r#"def pdf_write(path, content=None, title=None, blocks=None, page_size='A4', landscape=False, margin_cm=2.0, page_numbers=False, font=None):
+    """Create a PDF from Markdown (content) or from the same blocks as docx_write takes.
+
+    blocks: heading, paragraph, bullets, numbered, table {'headers': [...], 'rows': [[...]]}, image
+    {'path', 'caption', 'width_cm'}, quote, code, rule, page_break; and {'type': 'pdf', 'path':
+    'other.pdf', 'pages': '1-3'} puts pages of another PDF there: this is how files are joined.
+    A font with Latin, Cyrillic and Greek letters is built in; font takes a .ttf file for others.
+    Returns {'status': 'ok', 'path', 'page_count', 'blocks_written', 'images_written', 'notes'?}.
+    """
+    return _call('pdf_write', {'path': path, 'content': content, 'title': title, 'blocks': blocks, 'page_size': page_size, 'landscape': landscape, 'margin_cm': margin_cm, 'page_numbers': page_numbers, 'font': font})
+
+
+"#,
+        ),
+        (
+            "mail_read",
+            r#"def mail_read(path, save_dir=None):
+    """Read a letter saved from a mail program: Outlook .msg or .eml.
+
+    Returns {'status': 'ok', 'subject', 'from', 'to': [...], 'cc'?, 'date', 'body',
+    'attachments': [{'name', 'bytes', 'mime_type'?, 'inline'?, 'path'?}], 'attached_letters'?: [...]}.
+    save_dir='folder' saves the attachments there and gives their 'path'. 'inline' marks pictures
+    of the text itself, such as logos.
+    """
+    return _call('mail_read', {'path': path, 'save_dir': save_dir})
+
+
+"#,
+        ),
+        (
             "dwg_read",
             r#"def dwg_read(path, layer=None, layout=None, search=None, max_items=5000, encoding=None):
     """Read what is written in an AutoCAD drawing (.dwg or .dxf), also inside blocks.
@@ -500,9 +577,9 @@ def retry(fn, max_attempts=3, delay=2):
         (
             "pdf_extract_images",
             r#"def pdf_extract_images(path, pages=None, max_images=30, out_dir=None, output_dir=None, first_page=None, last_page=None, start_page=None, end_page=None, render=False, dpi=200, clip=None, figures=False):
-    """Get page images (JPEG/PNG) from a PDF for OCR via vision_analyze.
+    """Get page images (JPEG/PNG) from any PDF, scanned or vector, for vision_analyze.
 
-    Takes the pictures inside the PDF. Pages with neither text nor a large picture (text drawn as
+    Takes the pictures inside the PDF (scans). Vector pages work too: pages with neither text nor a large picture (text drawn as
     outlines, as "Print to PDF" and CAD programs do) are drawn, marked with 'rendered': True.
     render=True draws all the pages as they look, for drawings, diagrams and layouts.
     clip=[left, top, right, bottom] draws only that part of the pages, in fractions from 0 to 1.
@@ -579,6 +656,10 @@ def retry(fn, max_attempts=3, delay=2):
                     | "pptx_write"
                     | "pdf_read"
                     | "pdf_extract_images"
+                    | "pdf_texts"
+                    | "pdf_edit"
+                    | "pdf_write"
+                    | "mail_read"
                     | "dwg_read"
                     | "dwg_edit"
                     | "image_edit"
@@ -611,6 +692,10 @@ fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
         "pptx_write",
         "pdf_read",
         "pdf_extract_images",
+        "pdf_texts",
+        "pdf_edit",
+        "pdf_write",
+        "mail_read",
         "dwg_read",
         "dwg_edit",
         "image_edit",
@@ -1720,7 +1805,7 @@ fn pdf_read_tool_inner(workspace_root: &Path, profile: Option<&Path>, args: &Val
             if needs_ocr {
                 result["needs_ocr"] = json!(true);
                 result["hint"] = json!(
-                    "This PDF appears to be scanned (no selectable text layer). Do NOT import pypdf or run tesseract — call pdf_extract_images(path, first_page=1, last_page=30) (returns {'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}) and vision_analyze(img['path'], question='...') directly inside execute_code."
+                    "This PDF has no text layer. That does not mean it is a scan: it may be a vector PDF whose text is drawn as outlines (CAD drawings, \"Print to PDF\"). pdf_extract_images works for both: it takes the pictures of scans and draws vector pages. Do NOT import pypdf or run tesseract — call pdf_extract_images(path, first_page=1, last_page=30) (returns {'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}) and vision_analyze(img['path'], question='...') directly inside execute_code."
                 );
             }
             result
@@ -2224,6 +2309,61 @@ pub(crate) async fn sandbox_http_request(
     Ok(json!({"error": format!("too many redirects (limit {MAX_HTTP_REDIRECTS})")}))
 }
 
+/// May the script write to `target`?
+async fn approve_write(
+    cx: &mut ToolContext<'_, '_>,
+    workspace_root: &Path,
+    target: &str,
+    args: &Value,
+) -> ApprovalDecision {
+    let Some(timeout_secs) = cx.options.approval_timeout_secs else {
+        return ApprovalDecision::Unavailable;
+    };
+    if !cx.options.can_write_files() {
+        return ApprovalDecision::Unavailable;
+    }
+    let action = if workspace_root.join(target).exists() {
+        ApprovalAction::ReplaceFile
+    } else {
+        ApprovalAction::CreateFile
+    };
+    let mut ask = |request: ApprovalRequest| (cx.approve)(request);
+    request_approval(
+        ApprovalRequest {
+            target: target.to_owned(),
+            content: args.to_string(),
+            action,
+            timeout_secs,
+            argv: None,
+        },
+        cx.options.approval_policy,
+        &mut ask,
+    )
+    .await
+}
+
+/// Run a helper that may take long away from the async threads, within the time of the script.
+async fn run_document_helper(
+    work: fn(&Path, Option<&Path>, &Value) -> Value,
+    name: &str,
+    workspace_root: &Path,
+    profile: Option<&Path>,
+    args: &Value,
+    deadline: Instant,
+) -> Result<Value, ()> {
+    let root = workspace_root.to_path_buf();
+    let profile = profile.map(Path::to_path_buf);
+    let args = args.clone();
+    let task = tokio::task::spawn_blocking(move || work(&root, profile.as_deref(), &args));
+    match tokio::time::timeout_at(deadline.into(), task).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Ok(excel_tools::with_status(
+            json!({"error": format!("{name} worker failed: {err}")}),
+        )),
+        Err(_) => Err(()),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_sandbox_tool(
     name: &str,
@@ -2286,6 +2426,30 @@ async fn dispatch_sandbox_tool(
             )),
         };
     }
+    if matches!(name, "pdf_texts" | "mail_read") {
+        *calls += 1;
+        let folder = raw_args["save_dir"].as_str().map(str::trim);
+        if let Some(folder) = folder.filter(|dir| name == "mail_read" && !dir.is_empty()) {
+            let decision = approve_write(cx, workspace_root, folder, raw_args).await;
+            if !matches!(decision, ApprovalDecision::Approved) {
+                return Ok(excel_tools::with_status(approval_error(decision)));
+            }
+        }
+        let read = if name == "mail_read" {
+            crate::mail::mail_read
+        } else {
+            crate::pdf_edit::pdf_texts
+        };
+        return run_document_helper(
+            read,
+            name,
+            workspace_root,
+            cx.options.profile,
+            raw_args,
+            deadline,
+        )
+        .await;
+    }
     if name == "pdf_read" {
         *calls += 1;
         let ws = workspace_root.to_path_buf();
@@ -2318,35 +2482,7 @@ async fn dispatch_sandbox_tool(
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            if !cx.options.can_write_files() {
-                return Ok(excel_tools::with_status(approval_error(
-                    ApprovalDecision::Unavailable,
-                )));
-            }
-            let Some(timeout_secs) = cx.options.approval_timeout_secs else {
-                return Ok(excel_tools::with_status(approval_error(
-                    ApprovalDecision::Unavailable,
-                )));
-            };
-            let action = if workspace_root.join(out_dir).exists() {
-                ApprovalAction::ReplaceFile
-            } else {
-                ApprovalAction::CreateFile
-            };
-            let summary = raw_args.to_string();
-            let mut ask = |request: ApprovalRequest| (cx.approve)(request);
-            let decision = request_approval(
-                ApprovalRequest {
-                    target: out_dir.to_owned(),
-                    content: summary,
-                    action,
-                    timeout_secs,
-                    argv: None,
-                },
-                cx.options.approval_policy,
-                &mut ask,
-            )
-            .await;
+            let decision = approve_write(cx, workspace_root, out_dir, raw_args).await;
             if !matches!(decision, ApprovalDecision::Approved) {
                 return Ok(excel_tools::with_status(approval_error(decision)));
             }
@@ -2451,7 +2587,14 @@ async fn dispatch_sandbox_tool(
     }
     if matches!(
         name,
-        "xlsx_write" | "docx_write" | "docx_edit" | "pptx_write" | "image_edit" | "dwg_edit"
+        "xlsx_write"
+            | "docx_write"
+            | "docx_edit"
+            | "pptx_write"
+            | "image_edit"
+            | "dwg_edit"
+            | "pdf_edit"
+            | "pdf_write"
     ) {
         *calls += 1;
         if !cx.options.can_write_files() {
@@ -2469,9 +2612,10 @@ async fn dispatch_sandbox_tool(
             "pptx_write" => "presentation.pptx",
             "image_edit" => "image.png",
             "dwg_edit" => "drawing.dwg",
+            "pdf_edit" | "pdf_write" => "document.pdf",
             _ => "workbook.xlsx",
         };
-        let written = if matches!(name, "docx_edit" | "image_edit" | "dwg_edit") {
+        let written = if matches!(name, "docx_edit" | "image_edit" | "dwg_edit" | "pdf_edit") {
             "out_path"
         } else {
             "path"
@@ -2507,20 +2651,22 @@ async fn dispatch_sandbox_tool(
             "docx_write" => office_tools::docx_write(workspace_root, cx.options.profile, raw_args),
             "docx_edit" => office_tools::docx_edit(workspace_root, cx.options.profile, raw_args),
             "pptx_write" => office_tools::pptx_write(workspace_root, cx.options.profile, raw_args),
-            "dwg_edit" => {
-                let ws = workspace_root.to_path_buf();
-                let profile = cx.options.profile.map(Path::to_path_buf);
-                let args = raw_args.clone();
-                let task = tokio::task::spawn_blocking(move || {
-                    crate::cad_edit::dwg_edit(&ws, profile.as_deref(), &args)
-                });
-                match tokio::time::timeout_at(deadline.into(), task).await {
-                    Ok(Ok(value)) => value,
-                    Ok(Err(err)) => excel_tools::with_status(
-                        json!({"error": format!("dwg_edit worker failed: {err}")}),
-                    ),
-                    Err(_) => return Err(()),
-                }
+            "dwg_edit" | "pdf_edit" | "pdf_write" => {
+                let work = match name {
+                    "dwg_edit" => crate::cad_edit::dwg_edit,
+                    "pdf_edit" => crate::pdf_edit::pdf_edit,
+                    _ => office_tools::pdf_write,
+                };
+                let profile = cx.options.profile;
+                return run_document_helper(
+                    work,
+                    name,
+                    workspace_root,
+                    profile,
+                    raw_args,
+                    deadline,
+                )
+                .await;
             }
             "image_edit" => {
                 crate::vision_tool::image_edit(workspace_root, cx.options.profile, raw_args)
@@ -2561,6 +2707,10 @@ async fn dispatch_sandbox_tool(
             "pptx_write",
             "pdf_read",
             "pdf_extract_images",
+            "pdf_texts",
+            "pdf_edit",
+            "pdf_write",
+            "mail_read",
             "dwg_read",
             "dwg_edit",
             "image_edit",
@@ -3254,6 +3404,21 @@ mod tests {
                 json!({"path": "out/deck.pptx", "slides": [{"title": "hi"}]}),
             ),
             (
+                "pdf_write",
+                "out/report.pdf",
+                json!({"path": "out/report.pdf", "content": "hello"}),
+            ),
+            (
+                "pdf_edit",
+                "out/edited.pdf",
+                json!({"path": "in.pdf", "out_path": "out/edited.pdf", "pages": [1]}),
+            ),
+            (
+                "mail_read",
+                "out/files",
+                json!({"path": "in.eml", "save_dir": "out/files"}),
+            ),
+            (
                 "xlsx_write",
                 "out/book.xlsx",
                 json!({"path": "out/book.xlsx", "sheets": {"S1": [["a", 1]]}}),
@@ -3348,6 +3513,15 @@ mod tests {
                         "ok"
                     );
                 }
+                let source = json!({"path": "in.pdf", "content": "a"});
+                let written = office_tools::pdf_write(dir.path(), None, &source);
+                assert_eq!(written["status"], "ok", "{written}");
+                let letter = "Subject: a\r\nMIME-Version: 1.0\r\n\
+                    Content-Type: multipart/mixed; boundary=b\r\n\r\n\
+                    --b\r\nContent-Type: text/plain\r\n\r\ntext\r\n\
+                    --b\r\nContent-Type: text/plain\r\n\
+                    Content-Disposition: attachment; filename=a.txt\r\n\r\nfile\r\n--b--\r\n";
+                std::fs::write(dir.path().join("in.eml"), letter).unwrap();
                 let options = test_turn_options(dir.path(), &policy, &intent_ack, Some(5));
                 let mut files = FileWorkspace::new(dir.path(), None);
                 let mut memory_turn = MemoryTurn::default();
@@ -4412,7 +4586,7 @@ mod tests {
         assert!(with_desc.contains("pdf_extract_images"));
         assert!(with_desc.contains("- vision_analyze("));
         assert!(with_desc.contains(
-            "pdf_extract_images, dwg_read, dwg_edit, image_edit, vision_analyze, http_request"
+            "pdf_extract_images, pdf_texts, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit, vision_analyze, http_request"
         ));
 
         let without_vision = schema(&["read_file"], true);
@@ -4420,7 +4594,7 @@ mod tests {
         assert!(without_desc.contains("pdf_extract_images"));
         assert!(!without_desc.contains("- vision_analyze("));
         assert!(without_desc
-            .contains("pdf_extract_images, dwg_read, dwg_edit, image_edit, http_request"));
+            .contains("pdf_extract_images, pdf_texts, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit, http_request"));
     }
 
     #[test]
