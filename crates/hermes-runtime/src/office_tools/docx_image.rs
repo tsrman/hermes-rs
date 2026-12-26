@@ -122,7 +122,7 @@ impl Pictures {
 }
 
 /// A workspace file, or one that `pdf_extract_images` left in the profile's image cache.
-fn resolve_image_path(
+pub(crate) fn resolve_image_path(
     workspace_root: &Path,
     profile: Option<&Path>,
     path: &str,

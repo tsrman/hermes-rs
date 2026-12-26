@@ -1978,16 +1978,20 @@ mod _hermes_bridge {
                 | "pptx_write"
                 | "image_edit"
                 | "dwg_edit"
+                | "pdf_edit"
+                | "pdf_write"
         ) {
             serde_json::from_str::<Value>(&args_json)
                 .ok()
                 .and_then(|v| {
-                    let written =
-                        if matches!(tool.as_str(), "docx_edit" | "image_edit" | "dwg_edit") {
-                            "out_path"
-                        } else {
-                            "path"
-                        };
+                    let written = if matches!(
+                        tool.as_str(),
+                        "docx_edit" | "image_edit" | "dwg_edit" | "pdf_edit"
+                    ) {
+                        "out_path"
+                    } else {
+                        "path"
+                    };
                     v.get(written).and_then(Value::as_str).map(str::to_owned)
                 })
                 .filter(|p| !p.trim().is_empty())
@@ -2338,6 +2342,10 @@ fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
         "pptx_write",
         "pdf_read",
         "pdf_extract_images",
+        "pdf_texts",
+        "pdf_edit",
+        "pdf_write",
+        "mail_read",
         "dwg_read",
         "dwg_edit",
         "image_edit",
@@ -3740,7 +3748,7 @@ def _install_subprocess_shim():
                 "third-party PyPI packages cannot be imported into this RustPython kernel. "
                 "Do NOT run pip install — use Python stdlib or built-in hermes_tools helpers "
                 "(xlsx_read/xlsx_write, docx_read/docx_write/docx_edit, pptx_read/pptx_write, pdf_read, "
-                "pdf_extract_images, dwg_read, dwg_edit, image_edit, vision_analyze, http_request) instead."
+                "pdf_extract_images, pdf_texts, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit, vision_analyze, http_request) instead."
             )
 
     def run(args, *, stdin=None, input=None, stdout=None, stderr=None, capture_output=False,
@@ -4670,6 +4678,10 @@ mod tests {
                         "pptx_write" => crate::office_tools::pptx_write(dir, None, &args),
                         "pptx_read" => crate::office_tools::pptx_read(dir, None, &args),
                         "pdf_read" => crate::execute_code::pdf_read_tool(dir, None, &args),
+                        "pdf_texts" => crate::pdf_edit::pdf_texts(dir, None, &args),
+                        "pdf_edit" => crate::pdf_edit::pdf_edit(dir, None, &args),
+                        "pdf_write" => crate::office_tools::pdf_write(dir, None, &args),
+                        "mail_read" => crate::mail::mail_read(dir, None, &args),
                         "dwg_edit" => crate::cad_edit::dwg_edit(dir, None, &args),
                         "image_edit" => crate::vision_tool::image_edit(dir, None, &args),
                         "dwg_read" => crate::cad::dwg_read(dir, None, &args),

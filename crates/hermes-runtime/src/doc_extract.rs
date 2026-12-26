@@ -37,11 +37,11 @@ const PDF_GAP_MAP_MAX_ENTRIES: usize = 20;
 const GAP_CONTEXT_CHARS: usize = 60;
 
 pub(crate) const EXTRACTABLE_EXTENSIONS: &[&str] = &[
-    ".ipynb", ".docx", ".xlsx", ".pptx", ".pdf", ".db", ".sqlite", ".sqlite3",
+    ".ipynb", ".docx", ".xlsx", ".pptx", ".pdf", ".db", ".sqlite", ".sqlite3", ".msg", ".eml",
 ];
 
 pub(crate) const BINARY_DOCUMENT_EXTENSIONS: &[&str] = &[
-    ".docx", ".xlsx", ".pptx", ".pdf", ".db", ".sqlite", ".sqlite3",
+    ".docx", ".xlsx", ".pptx", ".pdf", ".db", ".sqlite", ".sqlite3", ".msg",
 ];
 
 pub(crate) fn lower_extension(path: &Path) -> String {
@@ -89,6 +89,10 @@ pub(crate) fn extract_document_bytes(
         ".pptx" => extract_pptx(data),
         ".db" | ".sqlite" | ".sqlite3" => extract_sqlite(data),
         ".pdf" => extract_pdf(data, display_path),
+        ".msg" => crate::mail::letter_text(data, display_path),
+        // A damaged one is still a text.
+        ".eml" => crate::mail::letter_text(data, display_path)
+            .or_else(|_| Ok(String::from_utf8_lossy(data).into_owned())),
         other => Err(format!("Unsupported document type: '{other}'")),
     }
 }
@@ -1661,11 +1665,11 @@ fn pdf_coverage_note(pages: &[&str], display_path: &str) -> String {
     }
     format!(
         "[EXTRACTION COVERAGE WARNING: {n_empty} of {total} pages in this PDF yielded no text. \
-Those pages are likely scanned images, drawn outlines or blank — their content is MISSING from the extracted text below, \
+Those pages are scanned images, vector drawings (text as outlines) or blank — their content is MISSING from the extracted text below, \
 even where section headers appear with empty bodies. Unreadable gaps, each labeled with the last text extracted before it:\n\
 {}\n\
 Decide which gaps you actually need — do NOT OCR or render everything. For the gaps that matter, use `execute_code` with \
-`from hermes_tools import pdf_extract_images, vision_analyze` (pure-Rust, works without Poppler/Python), or render with \
+`from hermes_tools import pdf_extract_images, vision_analyze` (works for scanned and vector pages, without Poppler/Python), or render with \
 `pdftoppm -jpeg -r 150 -f <first> -l <last> {} $TMPDIR/page` and inspect each image with the vision_analyze tool, or use the \
 ocr-and-documents skill (marker-pdf) for bulk OCR of large ranges.]\n",
         gap_lines.join("\n"),
@@ -1759,9 +1763,9 @@ pub(crate) fn extract_pdf_with_pages(
         }
         return Ok((
             format!(
-                "[NEEDS OCR: selected pages of this PDF ({total_pages} pages total) are scans or drawn outlines with no text layer — their content is MISSING below. \
+                "[NEEDS OCR: selected pages of this PDF ({total_pages} pages total) have no text layer: scans or vector pages with text as outlines, such as CAD drawings — their content is MISSING below. \
 If the missing pages matter: get page images in `execute_code` via `from hermes_tools import pdf_extract_images, vision_analyze` \
-(works on all platforms without Poppler), or render with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
+(works for scanned and vector pages, on all platforms without Poppler), or render with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
 and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n"
             ),
             total_pages,
@@ -1779,9 +1783,9 @@ and inspect via vision_analyze, or check whether an OCR skill is available (skil
         if !pages.is_empty() {
             return Ok((
                 format!(
-                    "[NEEDS OCR: all {} pages of this PDF are scans or drawn outlines with no text layer — their content is MISSING below. \
+                    "[NEEDS OCR: all {} pages of this PDF have no text layer: scans or vector pages with text as outlines, such as CAD drawings — their content is MISSING below. \
 If the missing pages matter: get page images in `execute_code` via `from hermes_tools import pdf_extract_images, vision_analyze` \
-(works on all platforms without Poppler), or render with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
+(works for scanned and vector pages, on all platforms without Poppler), or render with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
 and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n",
                     pages.len()
                 ),
@@ -1808,9 +1812,9 @@ and inspect via vision_analyze, or check whether an OCR skill is available (skil
     if !pages.is_empty() {
         return Ok((
             format!(
-                "[NEEDS OCR: all {} pages of this PDF are scans or drawn outlines with no text layer — their content is MISSING below. \
+                "[NEEDS OCR: all {} pages of this PDF have no text layer: scans or vector pages with text as outlines, such as CAD drawings — their content is MISSING below. \
 If the missing pages matter: get page images in `execute_code` via `from hermes_tools import pdf_extract_images, vision_analyze` \
-(works on all platforms without Poppler), or render with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
+(works for scanned and vector pages, on all platforms without Poppler), or render with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
 and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n",
                 pages.len()
             ),
@@ -1819,9 +1823,9 @@ and inspect via vision_analyze, or check whether an OCR skill is available (skil
     }
     Ok((
         format!(
-            "[NEEDS OCR: pages unknown of this PDF are scans or drawn outlines with no text layer (or `pdftotext` is not installed) — their content is MISSING below. \
+            "[NEEDS OCR: pages unknown of this PDF have no text layer: scans or vector pages with text as outlines, such as CAD drawings (or `pdftotext` is not installed) — their content is MISSING below. \
 If the missing pages matter: get page images in `execute_code` via `from hermes_tools import pdf_extract_images, vision_analyze` \
-(works on all platforms without Poppler), or render just those pages with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
+(works for scanned and vector pages, on all platforms without Poppler), or render just those pages with `pdftoppm -jpeg -r 150 -f <first> -l <last> {quoted} $TMPDIR/page` \
 and inspect via vision_analyze, or check whether an OCR skill is available (skills_list).]\n"
         ),
         total_pages,

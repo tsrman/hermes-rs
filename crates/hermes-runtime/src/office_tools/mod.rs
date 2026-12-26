@@ -906,10 +906,13 @@ pub(super) fn parse_structured_doc_blocks(
 mod docx;
 mod docx_edit;
 mod docx_image;
+mod pdf;
 mod pptx;
 #[cfg(test)]
 mod tests;
 
 pub(crate) use docx::{docx_read, docx_write};
 pub(crate) use docx_edit::docx_edit;
+pub(crate) use docx_image::resolve_image_path;
+pub(crate) use pdf::pdf_write;
 pub(crate) use pptx::{pptx_read, pptx_write};

@@ -158,7 +158,7 @@ fn read_file_schema() -> Value {
         "type": "function",
         "function": {
             "name": READ_FILE,
-            "description": "Read a text file, directory listing, or extractable document within the current working directory with line numbers. Pass a directory path to list its entries, or `tail` to read the last N lines of a file. Auto-extracts .ipynb, Office (.docx/.xlsx/.pptx), PDF, and SQLite (.db/.sqlite/.sqlite3) into readable paginated text, and loads images (PNG/JPEG/GIF/WebP) for vision inspection. To create or modify Office documents (.xlsx/.docx/.pptx), query SQLite programmatically, or batch-OCR scanned PDFs, use `execute_code` (`hermes_tools`).",
+            "description": "Read a text file, directory listing, or extractable document within the current working directory with line numbers. Pass a directory path to list its entries, or `tail` to read the last N lines of a file. Auto-extracts .ipynb, Office (.docx/.xlsx/.pptx), PDF, letters (.msg/.eml), and SQLite (.db/.sqlite/.sqlite3) into readable paginated text, and loads images (PNG/JPEG/GIF/WebP) for vision inspection. To create or modify Office documents (.xlsx/.docx/.pptx) and PDF, query SQLite programmatically, or batch-OCR PDFs without a text layer (scanned or vector), use `execute_code` (`hermes_tools`).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -209,7 +209,7 @@ fn patch_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFuture<'
     edit_call(PATCH, cx, args)
 }
 
-const PACKAGE_INSTALL_BLOCKED_ERROR: &str = "Package installation (pip/uv/conda install) is blocked while embedded RustPython is active: installed PyPI packages cannot be imported into execute_code. Use Python stdlib or built-in hermes_tools helpers (docx_read/docx_write/docx_edit, xlsx_read/xlsx_write, pptx_read/pptx_write, pdf_read, pdf_extract_images, dwg_read, dwg_edit, image_edit, vision_analyze, http_request) inside execute_code instead.";
+const PACKAGE_INSTALL_BLOCKED_ERROR: &str = "Package installation (pip/uv/conda install) is blocked while embedded RustPython is active: installed PyPI packages cannot be imported into execute_code. Use Python stdlib or built-in hermes_tools helpers (docx_read/docx_write/docx_edit, xlsx_read/xlsx_write, pptx_read/pptx_write, pdf_read, pdf_extract_images, pdf_texts, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit, vision_analyze, http_request) inside execute_code instead.";
 
 fn blocked_package_install_response() -> Value {
     json!({

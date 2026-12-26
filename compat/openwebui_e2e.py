@@ -25,6 +25,8 @@ import urllib.error
 import urllib.request
 import uuid
 
+from compat import openwebui_mcp
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UPSTREAM_KEY = "UPSTREAM-CANARY-KEY"
 SPEECH_KEY = "SPEECH-CANARY-KEY"
@@ -41,7 +43,9 @@ MODEL_SERVER = (
     "threading.Thread(target=t.serve_forever, daemon=True).start(); "
     # Speech-to-text is another server with another key.
     "v = m.ThreadingHTTPServer(('0.0.0.0', 9001), m.Handler); v.requests = []; "
-    "threading.Thread(target=v.serve_forever, daemon=True).start(); s.serve_forever()"
+    "threading.Thread(target=v.serve_forever, daemon=True).start(); "
+    "import openwebui_mcp as o; threading.Thread(target=o.server().serve_forever, daemon=True).start(); "
+    "s.serve_forever()"
 )
 
 
@@ -149,7 +153,7 @@ class WebUi:
             raise RuntimeError(reply)
         return reply["choices"][0]["message"]["content"]
 
-    def start_chat(self, content, files=(), folder=None) -> tuple[str, str]:
+    def start_chat(self, content, files=(), folder=None, tools=()) -> tuple[str, str]:
         """Send a message the way the browser does: a saved chat answered by a background task."""
         question, answer = str(uuid.uuid4()), str(uuid.uuid4())
         attached = [{"type": "file", "id": i, "name": n} for i, n in files]
@@ -160,6 +164,7 @@ class WebUi:
             "session_id": uuid.uuid4().hex, "user_message": message, "files": attached,
             "messages": [{"role": "user", "content": content}],
             **({"folder_id": folder} if folder else {}),
+            **({"tool_ids": list(tools)} if tools else {}),
         })
         return reply["chat_id"], answer
 
@@ -328,7 +333,7 @@ def checks(project: str, port: int) -> None:
         admin.json("POST", f"/api/v1/knowledge/{base}/file/add", {"file_id": file})
         return base, file
 
-    def tool(name: str, **arguments) -> dict:
+    def tool(name: str, /, **arguments) -> dict:
         return {"tool": f"mcp__openwebui__{name}", "arguments": arguments}
 
     knowledge([alice], "Регламенты", "отпуск.txt", "Заявление на отпуск подают за 14 дней.")
@@ -365,6 +370,33 @@ def checks(project: str, port: int) -> None:
     results = last_results()
     expect("the knowledge of the folder is read", "Столовая" in results and "борщ" in results, results)
     expect("other bases are not mixed in", "за 14 дней" not in results, results)
+
+    # Servers of MCP that the admin has connected; nobody can allow a call here.
+    reader = alice.json("GET", "/api/v1/auths/")["id"]
+    form = {"TOOL_SERVER_CONNECTIONS": [openwebui_mcp.connection(reader)]}
+    admin.json("POST", "/api/v1/configs/tool_servers", form)
+    valves = {"mcp_without_asking": "wiki_*, crm_search"}
+    admin.json("POST", "/api/v1/functions/id/hsr_files/valves/update", valves)
+
+    def crm_calls() -> list[str]:
+        script = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9002/calls').read().decode())"
+        return json.loads(run("docker", "exec", f"{project}-fake-1", "python", "-c", script))
+
+    crm = ["server:mcp:crm"]
+    cells = [tool("crm_delete", name="Иванов"), tool("crm_search", name="Петров")]
+    alice.wait_message(*alice.start_chat(json.dumps({"cells": cells}), tools=crm))
+    request, results = last_request(), last_results()
+    offered = {t["function"]["name"] for t in request["tools"]}
+    expect("tools of an MCP server are offered", "mcp__openwebui__crm_search" in offered, offered)
+    expect("their names fit a model server", max(map(len, offered)) <= 64
+           and any(n.startswith("mcp__openwebui__crm_a_tool") for n in offered), offered)
+    system = str(request["messages"][0]["content"])
+    expect("the model reads about them", "Clients are in the CRM." in system, system[-900:])
+    expect("a listed tool is called", "CRM: search Петров" in results and "only text" in results, results)
+    expect("another needs a permission", "did not allow" in results and crm_calls() == ["search Петров"], results)
+    bob.wait_message(*bob.start_chat(json.dumps({"cells": cells}), tools=crm))
+    offered = {t["function"]["name"] for t in last_request()["tools"]}
+    expect("a server of others is not offered", not any("crm" in n for n in offered) and len(crm_calls()) == 1, offered)
 
     alice.cells("print(1)")
     offered = {t["function"]["name"] for t in last_request()["tools"]}
@@ -553,6 +585,23 @@ def checks(project: str, port: int) -> None:
     volumes = run("docker", "volume", "ls", "-q", "--filter", f"label=hsr-broker.workspace={project}")
     expect("the volume name in README is right", f"{project}-ws-{run(*argv).strip()}" in volumes, volumes)
 
+    # Sandboxes that this broker does not know are removed, those of another broker are not.
+    lost = {}
+    for instance in (project, f"{project}-old", f"{project}-other"):
+        name = lost[instance] = f"{instance}-{'0' * 8}"
+        label = f"hsr-broker.instance={instance}"
+        run("docker", "network", "create", "--label", label, name)
+        run("docker", "run", "-d", "--name", name, "--label", label, "--network", name,
+            "--entrypoint", "sleep", "pgvector/pgvector:pg17", "600")
+    time.sleep(8)
+    alive = run("docker", "ps", "-a", "--format", "{{.Names}}").split()
+    nets = run("docker", "network", "ls", "--format", "{{.Name}}").split()
+    other = lost.pop(f"{project}-other")
+    expect("lost sandboxes are removed", not any(n in alive or n in nets for n in lost.values()), alive)
+    expect("those of another broker stay", other in alive and other in nets, alive)
+    run("docker", "rm", "-f", other)
+    run("docker", "network", "rm", other)
+
     # An idle sandbox goes away and the files stay.
     deadline = time.monotonic() + 60
     while run(*chosen).split() and time.monotonic() < deadline:
@@ -594,6 +643,9 @@ def browser_checks(port: int) -> None:
     })
     user = {"name": "carol", "email": "carol@example.com", "password": "synthetic-pass-1", "role": "user"}
     token = admin.json("POST", "/api/v1/auths/add", user)["token"]
+    reader = WebUi(port, token).json("GET", "/api/v1/auths/")["id"]
+    form = {"TOOL_SERVER_CONNECTIONS": [openwebui_mcp.connection(reader)]}
+    admin.json("POST", "/api/v1/configs/tool_servers", form)
     # The rich text editor would change the JSON that the scripted model expects.
     settings = {"ui": {"richTextInput": False}}
     WebUi(port, token).json("POST", "/api/v1/users/user/settings/update", settings)
@@ -608,7 +660,7 @@ def browser_checks(port: int) -> None:
         "bash", "-c", script, "_", f"http://127.0.0.1:{port}", token, check=False, timeout=600,
     )
     print(output, end="")
-    expect("all browser checks ran", output.count("ok    browser") + output.count("FAIL  browser") >= 14, output)
+    expect("all browser checks ran", output.count("ok    browser") + output.count("FAIL  browser") >= 18, output)
     expect.failed += [line for line in output.splitlines() if line.startswith("FAIL")]
 
 
@@ -663,6 +715,8 @@ def main() -> None:
             f"HSR_INSTANCE={project}",
             f"HSR_SUBNET_POOL=10.214.{76 if args.browser else 77}.0/24",
             "HSR_IDLE_SECONDS=20",
+            "HSR_CLEANUP_SECONDS=3",
+            f"HSR_CLEANUP_INSTANCES={project}-old",
             "HSR_WORKSPACE_MB=20",
             "HSR_MAX_MODEL_CALLS_PER_RUN=20",
             # The browser check answers a question later than this.

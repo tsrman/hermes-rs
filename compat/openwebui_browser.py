@@ -117,6 +117,30 @@ def main(address: str, token: str) -> None:
         check("browser: a closed form skips the question",
               asked and shown(page.get_by_text("без ответа")), page.inner_text("body"))
         page.wait_for_timeout(1500)
+        # A tool of an MCP server: allowed until the end of the answer, once, and refused.
+        def call(name: str, client: str) -> dict:
+            return {"tool": f"mcp__openwebui__crm_{name}", "arguments": {"name": client}}
+
+        def press(label: str, client: str) -> bool:
+            button = page.get_by_role("button", name=label)
+            if not shown(page.get_by_text(f"name: {client}")) or not shown(button):
+                return False
+            button.last.click()
+            page.wait_for_timeout(1000)
+            return True
+
+        go(f"{address}/?models=hsr_files&tools=server:mcp:crm")
+        send(json.dumps({"cells": [
+            call("search", "Anna"), call("search", "Boris"), call("delete", "Clara"),
+            call("delete", "Dmitri"), "open('called.txt', 'w').write('x')",
+        ]}))
+        check("browser: an MCP call waits for a permission", press("Разрешить этот инструмент", "Anna"),
+              page.inner_text("body"))
+        check("browser: another tool asks again", press("Разрешить один раз", "Clara"), page.inner_text("body"))
+        check("browser: a call allowed once asks again", press("Отклонить", "Dmitri"), page.inner_text("body"))
+        check("browser: the answer goes on after a refusal",
+              shown(page.get_by_role("link", name="called.txt")), page.inner_text("body"))
+        page.wait_for_timeout(1500)
         choose("plain")
         upload("switched to another model", True)
         choose("hsr_files")

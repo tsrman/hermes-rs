@@ -32,6 +32,7 @@ pub mod harden;
 pub mod image_gen;
 pub mod journal;
 pub mod local_owner;
+mod mail;
 pub mod mcp;
 pub mod mcp_media;
 mod media_tools;
@@ -39,6 +40,8 @@ pub mod memory_tool;
 pub mod model_metadata;
 mod office_tools;
 pub mod paths;
+mod pdf_draw;
+mod pdf_edit;
 mod pdf_extract;
 mod pdf_render;
 #[cfg(unix)]

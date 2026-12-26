@@ -17,6 +17,10 @@ embedded-python = [
 hermes-core = { path = "../hermes-core" }
 dotenvy = "0.15.7"
 hayro = "0.10"
+krilla = { version = "0.8.2", default-features = false, features = ["pdf", "raster-images"] }
+ttf-parser = "0.25"
+cfb = "0.16"
+mail-parser = { version = "1.1", features = ["full_encoding"] }
 icu_normalizer = { version = "2.2", default-features = false, features = ["compiled_data"] }
 regex = "1"
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "stream", "rustls-tls-native-roots"] }
