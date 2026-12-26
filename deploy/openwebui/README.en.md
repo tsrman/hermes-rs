@@ -4,7 +4,7 @@ English | [Русский](README.md)
 
 Every Open WebUI user gets their own `hsr` container with the built-in RustPython and their own workspace. Tested with Open WebUI 0.12.5, Docker 29 and a real model provider.
 
-The function and the broker talk to users in Russian; this guide quotes their messages with a translation.
+The function and the broker talk to each user in the language of their Open WebUI interface: Russian with a Russian interface, otherwise English. Requests through the API do not name a language and get Russian messages. To use one language for everybody, set `language` to `en` or `ru` in the settings of the function (**Admin Panel → Functions → gear icon**). The setting does not affect the answers of the model.
 
 ```
 Open WebUI ─ pipe.py ─► broker.py ─► the user's hsr container ─► /workspace volume
@@ -123,7 +123,7 @@ Attach a file and describe the task. Files are kept between chats. Commands in t
 - `/files` lists the files and the space used;
 - `/get path` gives a link to a file;
 - `/delete path` deletes a file, or a folder with everything in it;
-- `/clear` deletes all your files. It first shows how many there are and deletes them only after `/clear да` (the Russian word for "yes", exactly as written here).
+- `/clear` deletes all your files. It first shows how many there are and deletes them only after `/clear yes`.
 
 `/files` and `/delete` accept a mask instead of a path. `/delete` deletes at once and for good, so look at the same mask with `/files` first.
 
@@ -238,7 +238,7 @@ The agent calls tools of the MCP servers connected to Open WebUI.
 2. The user turns the server on in the chat with the **+** button (tools), or an administrator attaches it to the hsr model in **Workspace → Models**.
 
 - **Access and keys.** Open WebUI itself connects to the server on behalf of the person who writes in the chat. The sandbox gets neither the address of the server nor the keys.
-- **Permission.** Before every call the user sees the name of the tool and its parameters and chooses: allow once ("Разрешить один раз"), allow this tool until the end of the answer ("Разрешить этот инструмент до конца ответа"), or decline ("Отклонить"). A call with no answer within 4 minutes is declined.
+- **Permission.** Before every call the user sees the name of the tool and its parameters and chooses: "Allow once", "Allow this tool until the end of the answer" or "Decline". A call with no answer within 4 minutes is declined.
 - **Without asking.** List the tools that do not change or send anything in the function setting `mcp_without_asking` (**Admin Panel → Functions → gear icon**), for example `wiki_*, crm_search`; `*` stands for any part of a name. The list is empty by default, and the agent asks about every call. A name consists of the server ID and the tool name: `crm_search`.
 - **Which tools are available.** The setting `mcp_tools`, all (`*`) by default; an empty value turns MCP servers off for the agent.
 - The agent gets only text from the answers of a server; images and sound are not passed on. The agent gets at most 128 Open WebUI tools in total.
@@ -358,17 +358,17 @@ Look at the log first: `docker compose -f docker-compose.yml -f hsr/compose.hsr.
 
 | What you see | What to check |
 |---|---|
-| "Функция не настроена: не задан HSR_BROKER_SECRET" (the function is not configured) | Open WebUI was started without `-f hsr/compose.hsr.yaml`, or the secret is shorter than 32 characters |
-| "Сервис работы с файлами недоступен" (the file service is unavailable) | the broker is not running; the reason is at the end of its log |
-| "Модель или инструмент вернули ошибку" (the model or a tool returned an error) | the line `run failed` in the log: `401` means a wrong provider key, `502` means no connection to the provider |
+| "The function is not configured: HSR_BROKER_SECRET is not set" | Open WebUI was started without `-f hsr/compose.hsr.yaml`, or the secret is shorter than 32 characters |
+| "The file service is unavailable" | the broker is not running; the reason is at the end of its log |
+| "The model or a tool returned an error" | the line `run failed` in the log: `401` means a wrong provider key, `502` means no connection to the provider |
 | `CERTIFICATE_VERIFY_FAILED` in the log | you need `HSR_UPSTREAM_CA_FILE` |
-| "Все места заняты" (all places are taken) | raise `HSR_MAX_CONTAINERS` if the host has memory |
+| "All places are taken" | raise `HSR_MAX_CONTAINERS` if the host has memory |
 | The model does not transcribe a recording | `HSR_STT_BASE_URL` and `HSR_STT_MODEL` are set and the containers have been recreated; the line `speech-to-text server` in the log is the answer of the server |
-| "Сервер модели перегружен: превышен лимит запросов" (the model server is overloaded: request limit exceeded) | the provider has been answering 429 for more than a minute; its answer is in the broker log, in the line `model server: HTTP 429`. Raise the request and token limits at the provider: one task with files takes dozens of calls |
-| "Рабочая папка заполнена" (the workspace is full) | delete what you do not need: `/files`, `/delete`, `/clear` |
-| "Во временном чате Open WebUI не передаёт сам файл" (Open WebUI does not pass the file itself in a temporary chat) | open a regular chat and attach the file there |
+| "The model server is overloaded: request limit exceeded" | the provider has been answering 429 for more than a minute; its answer is in the broker log, in the line `model server: HTTP 429`. Raise the request and token limits at the provider: one task with files takes dozens of calls |
+| "The workspace is full" | delete what you do not need: `/files`, `/delete`, `/clear` |
+| "In a temporary chat Open WebUI does not pass the file itself" | open a regular chat and attach the file there |
 | `CERTIFICATE_VERIFY_FAILED` when connecting to the broker over HTTPS | `SSL_CERT_FILE` of the Open WebUI container, see "Broker on a separate host" |
-| "Ваш предыдущий запрос ещё выполняется" (your previous request is still running) | the user already has an agent running, perhaps in another chat: wait for the answer or press Stop there |
+| "Your previous request is still running" | the user already has an agent running, perhaps in another chat: wait for the answer or press Stop there |
 | The agent does not see the tools of an MCP server | the function is updated to 0.7.0 or later; the server is turned on in this chat (the **+** button); `mcp_tools` is not empty; the user has access to the server |
 | The agent does not see knowledge bases | the function is updated to 0.6.0 or later; `webui_tools` is not empty; the model has Builtin Tools and Native function calling enabled; the user has access to the knowledge base |
 | Files for hsr are still processed for RAG | `/static/loader.js` opens and is not empty; the ID of the function is in `MODELS` in `loader.js`; Open WebUI has been restarted; the page has been reloaded with Ctrl+F5; only the hsr model is selected |

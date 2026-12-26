@@ -141,13 +141,15 @@ class WebUi:
         kind = f"multipart/form-data; boundary={edge}"
         return self.json("POST", "/api/v1/files/?process=false", data=body, kind=kind)["id"]
 
-    def ask(self, content, files=(), timeout=120, earlier=()) -> str:
+    def ask(self, content, files=(), timeout=120, earlier=(), language="") -> str:
         body = {
             "model": "hsr_files",
             "stream": False,
             "messages": [*earlier, {"role": "user", "content": content}],
             "files": [{"type": "file", "id": i, "name": n} for i, n in files],
         }
+        if language:  # as the chat page sends it
+            body["variables"] = {"{{USER_LANGUAGE}}": language}
         reply = self.json("POST", "/api/chat/completions", body, timeout=timeout)
         if "choices" not in reply:
             raise RuntimeError(reply)
@@ -570,6 +572,18 @@ def checks(project: str, port: int) -> None:
     logs = subprocess.run(argv, capture_output=True, text=True).stderr
     expect("the broker log has no tracebacks", "Traceback" not in logs, logs[-3000:])
 
+    # Without a language the messages are Russian; with one they follow it, those of the broker too.
+    said = [bob.ask("/files", language=code) for code in ("en-US", "de-DE", "ru-RU")]
+    expect("the messages follow the language", ["used." in x for x in said] == [True, True, False]
+           and ["Занято" in x for x in said] == [False, False, True], said)
+    said = [bob.ask(text, language="en-US") for text in ("/get no.txt", "/delete *.none", "/clear")]
+    expect("messages of the broker are in English", "File not found." in said[0] and "Nothing matches" in said[1]
+           and "/clear yes" in said[2], said)
+    answer = bob.cells("open('en.txt', 'w').write('x')", language="en-US")
+    expect("an answer in English", "**Files:**" in answer and "1 B" in answer and "Файлы" not in answer, answer)
+    answer = bob.ask(json.dumps({"cells": ["print('step')"] * 30, "say": "x"}), language="en-US")
+    expect("a problem of a run in English", "step limit" in answer and "Работа" not in answer, answer)
+
     # Clearing asks first and touches only the person's own files.
     bob.cells("import os\nos.makedirs('d')\nopen('d/f.txt', 'w').write('x')\nos.chmod('d', 0o500)")
     answer = bob.ask("/clear")
@@ -577,6 +591,9 @@ def checks(project: str, port: int) -> None:
     answer = bob.ask("/clear да")
     listing = bob.ask("/files")
     expect("/clear deletes everything", "очищена" in answer and "Файлов нет" in listing, answer)
+    bob.cells("open('again.txt', 'w').write('x')")
+    answer, listing = (bob.ask(text, language="en-US") for text in ("/clear yes", "/files"))
+    expect("/clear yes deletes everything", "empty now" in answer and "No files." in listing, answer)
     bob.cells("open('new.txt', 'w').write('x')")
     expect("works after clearing", "new.txt" in bob.ask("/files"))
     expect("/clear leaves other users alone", "Отчёт" in alice.ask("/files"))
