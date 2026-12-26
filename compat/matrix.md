@@ -22,7 +22,7 @@ P0 относится к первому CLI-релизу, P3 — к заключ
 | P3 | Существующие TUI и Desktop, ACP, dashboard и API server | `ui-tui/`, `apps/desktop/`, `apps/shared/`, `acp_adapter/`, `web/` | Сквозные сценарии каждого заявленного клиента | API server (`hsr gateway run`, `platforms.api_server`): Runs API (`/health`, `/v1/runs`, `/events`, `/stop`, `/clarify`, `/approval`), OpenAI-совместимые эндпоинты (`GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/responses`), встроенный **Web Dashboard** (`GET /`, `/dashboard`, `/v1/dashboard/{status,sessions}`) и **ACP** (`hsr acp`: JSON-RPC 2.0 stdio `initialize`, `session/new`, `session/load`, `session/prompt`, `session/cancel`, `session/update`, `session/request_permission`) реализованы и проверены (`gateway.rs`, `gateway_openai.rs`, `gateway_dashboard.rs`, `acp.rs`, `compat/test_gateway.py`). Существующие TypeScript TUI/Electron Desktop не проверены |
 | P3 | Telegram, Discord, Slack и другие внешние платформы | `plugins/platforms/`, `gateway/` | Имитация платформы, авторизация, повторы, треды и доставка cron | **Telegram** (`platforms.telegram`, голосовые/аудио через STT `stt.rs`), **Discord** (`platforms.discord`, Gateway WS v10 + REST) и **Slack** (`platforms.slack`, Socket Mode WS + Web API) реализованы и проверены на локальных mock-серверах: fail-closed allowlist, роли admin/user, упоминания, треды/топики, команды управления, потоковый вывод и доставка cron (`--deliver telegram\|discord\|slack`). Прочие платформы не проверены |
 
-## Матрица CLI (`hsr`, актуально на `v0.7.74` / `main`)
+## Матрица CLI (`hsr`, актуально на `v0.7.75` / `main`)
 
 Что входит в текущую сборку `hsr` (профиль по умолчанию `~/.hsr`) и что нет. «Проверено» значит, что сквозной тест запускает настоящий `hsr` на временном профиле и локальном имитаторе провайдера (`compat/test_*.py`, `cargo test`); «не поддержано» значит, что функции нет и команда или ключ отвечает ошибкой либо игнорируется, как указано.
 
@@ -141,7 +141,7 @@ Rust-реализация в этом репозитории используе�
 
 При лимите в две итерации оба клиента передали два результата `read_file`, затем добавили запрос на сводку, сохранив историю и определения инструментов. Python вернул `completed=false` с причиной `max_iterations_reached(2/2)`. Rust выводит сводку и возвращает код `1`.
 
-В `stall` прерывание после начала запроса остановило оба клиента до следующего запроса. Python вернул `interrupted_during_api_call`, Rust CLI вернул код `130`. В `partial_tool` Python исполнил `read_file` после обрыва и продолжил ход. Rust требует `finish_reason` и `[DONE]`, поэтому инструмент не запускает, а повторяет запрос до двух раз (с v0.7.74) и лишь затем завершает ход с `IncompleteStream`.
+В `stall` прерывание после начала запроса остановило оба клиента до следующего запроса. Python вернул `interrupted_during_api_call`, Rust CLI вернул код `130`. В `partial_tool` Python исполнил `read_file` после обрыва и продолжил ход. Rust требует `finish_reason` и `[DONE]`, поэтому инструмент не запускает, а повторяет запрос до двух раз (с v0.7.75) и лишь затем завершает ход с `IncompleteStream`.
 
 ## Релизная проверка и замеры CLI
 
