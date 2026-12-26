@@ -1569,7 +1569,9 @@ fn extract_sqlite(data: &[u8]) -> Result<String, String> {
 // ── PDF Extractor ──────────────────────────────────────────────────────────────────────────────
 
 fn run_pdftotext(path: &Path) -> Option<String> {
+    // The one of Git for Windows (Xpdf) writes Latin-1 by default and drops other letters.
     let mut child = Command::new("pdftotext")
+        .args(["-enc", "UTF-8"])
         .arg(path)
         .arg("-")
         .stdin(Stdio::null())
