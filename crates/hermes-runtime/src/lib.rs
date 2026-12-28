@@ -40,10 +40,13 @@ pub mod memory_tool;
 pub mod model_metadata;
 mod office_tools;
 pub mod paths;
+mod pdf_compare;
 mod pdf_draw;
 mod pdf_edit;
 mod pdf_extract;
 mod pdf_render;
+mod pdf_sheets;
+mod pdf_tables;
 #[cfg(unix)]
 pub mod process;
 #[cfg(not(unix))]

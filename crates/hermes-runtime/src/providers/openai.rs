@@ -16,6 +16,8 @@ enum ReasoningClampState {
     Unconstrained,
     Supported(Vec<&'static str>),
     Dropped,
+    /// Only `none` was refused.
+    NoneDropped,
 }
 
 pub struct OpenAiProvider {
@@ -85,6 +87,11 @@ impl OpenAiProvider {
                 ReasoningClampState::Unconstrained => {}
                 ReasoningClampState::Dropped => {
                     strip_request_reasoning_effort(request);
+                }
+                ReasoningClampState::NoneDropped => {
+                    if get_request_reasoning_effort(request).as_deref() == Some("none") {
+                        strip_request_reasoning_effort(request);
+                    }
                 }
                 ReasoningClampState::Supported(levels) => {
                     if let Some(current) = get_request_reasoning_effort(request) {
@@ -162,7 +169,12 @@ impl OpenAiProvider {
                         *self
                             .reasoning_clamp
                             .lock()
-                            .unwrap_or_else(|p| p.into_inner()) = ReasoningClampState::Dropped;
+                            .unwrap_or_else(|p| p.into_inner()) = if current == "none" {
+                            // Quick picture questions send "none"; the session keeps its level.
+                            ReasoningClampState::NoneDropped
+                        } else {
+                            ReasoningClampState::Dropped
+                        };
                         strip_request_reasoning_effort(request);
                         retried_drop = true;
                         continue;

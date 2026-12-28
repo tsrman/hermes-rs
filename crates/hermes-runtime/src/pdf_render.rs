@@ -154,6 +154,39 @@ pub(crate) fn page_pixels(data: &[u8], number: usize, dpi: f64) -> Option<(usize
     .flatten()
 }
 
+/// The widths and heights of the pages as they are seen, in points.
+pub(crate) fn page_sizes(data: &[u8]) -> Option<Vec<(f64, f64)>> {
+    catch_unwind(|| {
+        let pdf = Pdf::new(data.to_vec()).ok()?;
+        let size = |page: &Page<'_>| {
+            let (width, height) = page.render_dimensions();
+            (f64::from(width), f64::from(height))
+        };
+        Some(pdf.pages().iter().map(size).collect())
+    })
+    .ok()
+    .flatten()
+}
+
+/// A part of a page, given in points, as RGBA pixels, and how many pixels a point has become.
+pub(crate) fn part_pixels(
+    data: &[u8],
+    number: usize,
+    [x0, y0, x1, y1]: [f64; 4],
+    dpi: f64,
+) -> Option<(usize, usize, Vec<u8>, f64)> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let pdf = Pdf::new(data.to_vec()).ok()?;
+        let page = pdf.pages().get(number.checked_sub(1)?)?;
+        let (pixmap, scale) = rasterize(page, Area { x0, y0, x1, y1 }, dpi)?;
+        let (width, height) = (pixmap.width().into(), pixmap.height().into());
+        let pixels = pixmap.data_as_u8_slice().to_vec();
+        Some((width, height, pixels, scale))
+    }))
+    .ok()
+    .flatten()
+}
+
 fn draw_area(page: &Page<'_>, number: usize, area: Area, dpi: f64) -> Option<RenderedPage> {
     let (pixmap, scale) = rasterize(page, area, dpi)?;
     Some(RenderedPage {

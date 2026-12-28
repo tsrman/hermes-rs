@@ -588,7 +588,7 @@ pub(crate) async fn execute(
     // Route through `auxiliary.vision` when configured; otherwise attach natively to the active
     // conversation turn so the main model sees the pixels directly.
     if let Some(route) = auxiliary_route {
-        let request = json!({
+        let mut request = json!({
             "model": route.model,
             "messages": [{
                 "role": "user",
@@ -598,7 +598,21 @@ pub(crate) async fn execute(
                 ]
             }]
         });
-        return match route.provider.complete(&request, |_| {}).await {
+        // Reading takes a model that reasons about every letter minutes instead of seconds.
+        let quick = args["quick"] == true;
+        if quick {
+            request["reasoning_effort"] = json!("none");
+        }
+        let mut answer = route.provider.complete(&request, |_| {}).await;
+        if let (true, Err(crate::providers::ProviderError::HttpStatus(400 | 422))) =
+            (quick, &answer)
+        {
+            request
+                .as_object_mut()
+                .map(|fields| fields.remove("reasoning_effort"));
+            answer = route.provider.complete(&request, |_| {}).await;
+        }
+        return match answer {
             Ok(completion) => {
                 let analysis =
                     crate::unicode_sanitize::strip_tags_and_bidi_overrides(&completion.content)
