@@ -1,0 +1,7 @@
+[advisories]
+ignore = [
+    # zbus before 6.9.0: a local program can cut the desktop app off from D-Bus (denial of service).
+    # Only hsr-gui on Linux has it, through gpui 0.2.2, which needs zbus 5; the CLI does not.
+    # Remove this when gpui moves to zbus 6.9.0 or later.
+    "RUSTSEC-2026-0724",
+]
