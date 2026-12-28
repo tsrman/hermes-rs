@@ -2343,6 +2343,10 @@ fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
         "pdf_read",
         "pdf_extract_images",
         "pdf_texts",
+        "pdf_labels",
+        "pdf_translate",
+        "pdf_tables",
+        "pdf_compare",
         "pdf_edit",
         "pdf_write",
         "mail_read",
@@ -3748,7 +3752,7 @@ def _install_subprocess_shim():
                 "third-party PyPI packages cannot be imported into this RustPython kernel. "
                 "Do NOT run pip install — use Python stdlib or built-in hermes_tools helpers "
                 "(xlsx_read/xlsx_write, docx_read/docx_write/docx_edit, pptx_read/pptx_write, pdf_read, "
-                "pdf_extract_images, pdf_texts, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit, vision_analyze, http_request) instead."
+                "pdf_extract_images, pdf_texts, pdf_labels, pdf_translate, pdf_tables, pdf_compare, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit, vision_analyze, http_request) instead."
             )
 
     def run(args, *, stdin=None, input=None, stdout=None, stderr=None, capture_output=False,
@@ -4680,6 +4684,12 @@ mod tests {
                         "pdf_read" => crate::execute_code::pdf_read_tool(dir, None, &args),
                         "pdf_texts" => crate::pdf_edit::pdf_texts(dir, None, &args),
                         "pdf_edit" => crate::pdf_edit::pdf_edit(dir, None, &args),
+                        "pdf_tables" => crate::pdf_tables::pdf_tables(dir, None, &args),
+                        "pdf_compare" => crate::pdf_compare::pdf_compare(dir, None, &args),
+                        "pdf_sheets" => {
+                            let prof = dir.join(".hermes-profile");
+                            crate::pdf_sheets::pdf_sheets(dir, Some(&prof), &args)
+                        }
                         "pdf_write" => crate::office_tools::pdf_write(dir, None, &args),
                         "mail_read" => crate::mail::mail_read(dir, None, &args),
                         "dwg_edit" => crate::cad_edit::dwg_edit(dir, None, &args),
@@ -4735,6 +4745,58 @@ mod tests {
                 EmbeddedEvent::Died => panic!("died"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn embedded_rustpython_translates_compares_and_reads_tables_of_pdfs() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut kernel =
+            EmbeddedKernel::spawn(&["read_file"], Vec::new(), None).expect("spawn embedded kernel");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let code = r#"
+from hermes_tools import pdf_write, pdf_labels, pdf_translate, pdf_tables, pdf_compare, pdf_texts, xlsx_read
+
+rows = [["Name", "Price"], ["Pump", "12,5"], ["Valve", "007"], ["=1+1", "1 200"]]
+made = pdf_write("a.pdf", blocks=[{"type": "paragraph", "text": "Input shaft"}, {"type": "table", "rows": rows}])
+assert made["status"] == "ok", made
+
+found = pdf_tables("a.pdf", "t.xlsx")
+assert [t["rows"] for t in found["tables"]] == [rows], found
+saved = list(xlsx_read("t.xlsx")["sheets"].values())[0]
+assert saved[1][1] == 12.5 and saved[2][1] == "007" and saved[3][1] == 1200, saved
+assert str(saved[3][0]).strip() == "=1+1", saved
+
+labels = pdf_labels("a.pdf")["labels"]
+ids = {item["text"]: item["id"] for item in labels}
+first = pdf_translate("a.pdf", "b.pdf", {ids["Input shaft"]: "Входной вал", "Pump": "Насос", "nothing": "x"})
+assert first["status"] == "ok" and first["changed"] == 2 and first["not_found"] == ["nothing"], first
+assert "Насос" in [t["text"] for t in pdf_texts("b.pdf")["texts"]]
+
+asked = []
+def vision(path, question, quick=False):
+    asked.append(quick)
+    return {"success": True, "analysis": f"**{ids['Input shaft']}**: ВХОДНОЙ BAЛ\n{ids['Pump']}: 口口"}
+pdf_translate.__globals__["vision_analyze"] = vision
+second = pdf_translate("a.pdf", "b.pdf", {ids["Input shaft"]: "Входной вал", ids["Pump"]: "Насос"})
+assert [p["id"] for p in second["problems"]] == [ids["Pump"]] and asked == [True], second
+assert second["look"], second
+
+assert pdf_translate("a.pdf", "a.pdf", {"Pump": "Насос"})["status"] == "error"
+erased = pdf_translate("a.pdf", "d.pdf", {"Pump": ""}, check=False)
+assert erased["status"] == "ok" and erased["changed"] == 1, erased
+gone = pdf_compare("a.pdf", "d.pdf")["changes"]
+assert [c["kind"] for c in gone] == ["removed"], gone
+
+changed = pdf_compare("a.pdf", "b.pdf", "c.pdf")
+assert {c.get("now") for c in changed["changes"]} == {"Входной вал", "Насос"}, changed
+assert pdf_compare("a.pdf", "a.pdf")["changes"] == []
+print("all good")
+"#;
+        let out = run_test_cell(&mut kernel, code, dir.path(), deadline).await;
+        assert!(
+            out["stdout"].as_str().unwrap().contains("all good"),
+            "{out}"
+        );
     }
 
     #[tokio::test]
