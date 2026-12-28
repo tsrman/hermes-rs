@@ -1768,6 +1768,17 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+/// The kernel comes through the standard input: a command line of Windows holds only 32 767
+/// characters. Afterwards the input is empty, as if it had never been there.
+#[cfg(any(windows, test))]
+const READ_KERNEL: &str = "import os, sys
+_source = sys.stdin.buffer.read().decode('utf-8')
+_null = os.open(os.devnull, os.O_RDONLY)
+os.dup2(_null, 0)
+os.close(_null)
+del _null
+exec(compile(_source, '<string>', 'exec'))";
+
 #[cfg(any(windows, test))]
 async fn spawn_tcp_python(
     python: &Path,
@@ -1788,7 +1799,7 @@ async fn spawn_tcp_python(
     command
         .arg("-u")
         .arg("-c")
-        .arg(tcp_kernel_source(tools))
+        .arg(READ_KERNEL)
         .env_clear()
         .envs(env)
         .env("PYTHONUNBUFFERED", "1")
@@ -1797,7 +1808,7 @@ async fn spawn_tcp_python(
         .env("_HERMES_KERNEL_PORT", port.to_string())
         .env("_HERMES_KERNEL_TOKEN", &token)
         .current_dir(directory)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -1826,6 +1837,15 @@ async fn spawn_tcp_python(
             jobs.retain(|w| w.strong_count() > 0);
             jobs.push(Arc::downgrade(&job));
         }
+    }
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let source = tcp_kernel_source(tools);
+        tokio::spawn(async move {
+            // A Python that does not start is reported by the missing handshake.
+            let _ = stdin.write_all(source.as_bytes()).await;
+            let _ = stdin.shutdown().await;
+        });
     }
 
     let raw = Arc::new(StdMutex::new(Vec::new()));
@@ -4727,6 +4747,16 @@ mod tests {
         assert!(!uses_embedded_python(Some(&env_system), None));
         assert!(!uses_embedded_python(Some(&env_cpython), None));
         assert!(!uses_embedded_python(Some(&empty_env), Some("system")));
+    }
+
+    #[test]
+    fn the_kernel_fits_into_an_argument_of_linux() {
+        let tools = ["read_file", "write_file", "vision_analyze", "terminal"];
+        assert!(READ_KERNEL.len() < 1_000);
+        // One argument may have 128 KiB.
+        let size = tcp_kernel_source(&tools).len();
+        assert!(size < 100 * 1024, "{size}");
+        println!("kernel: {size} bytes");
     }
 
     #[tokio::test]
