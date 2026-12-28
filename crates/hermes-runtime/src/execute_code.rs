@@ -509,8 +509,8 @@ def retry(fn, max_attempts=3, delay=2):
     texts=[{'page': 1, 'box': [left, top, right, bottom], 'text': '...', 'size': None, 'align': 'left',
     'angle': 0, 'color': '#000000', 'background': 'auto', 'bold': False}]: a text inside a box
     (fractions of the page from 0 to 1), broken into lines, as large as fits unless size is given.
-    background 'auto' paints over what is there with the color of the page; without it the page
-    shows through. 'angle' turns the text counterclockwise: 90 reads from the bottom to the top, as
+    background 'auto' paints over what is there with the color of the page, also over letters drawn as
+    outlines or in a picture; without it the page shows through. A color works too, such as '#ffffff'. 'angle' turns the text counterclockwise: 90 reads from the bottom to the top, as
     vertical dimensions do, 270 from the top to the bottom. For pages whose text is a picture or lines: find the boxes with vision_analyze.
     images=[{'page', 'box', 'path'}] puts a PNG or JPEG into a box, in proportion.
     pages=[3, 1] or '1-5' keeps only these pages, in this order.
