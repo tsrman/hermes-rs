@@ -426,9 +426,25 @@ fn follows(line: &Line, letter: &Letter) -> bool {
         && gap < allowed * line.size
 }
 
+/// Outlined lines beside real text. A few may be signs or marks and not text.
+fn outlined(mut drawn: Vec<Line>, texts: &[Line]) -> Vec<Line> {
+    if texts.is_empty() {
+        return drawn;
+    }
+    drawn.retain(|line| {
+        let area = line.bounds();
+        texts
+            .iter()
+            .all(|text| text.bounds().intersect(area).area() < 0.2 * area.area())
+    });
+    if drawn.len() < 3 {
+        drawn.clear();
+    }
+    drawn
+}
+
 struct PageText {
     lines: Vec<Line>,
-    /// Found only on pages without text.
     drawn: Vec<Line>,
     width: f64,
     height: f64,
@@ -454,11 +470,7 @@ fn read_page(pdf: &Pdf, index: usize) -> Option<PageText> {
         let lines = reader.lines();
         Some(PageText {
             unreadable,
-            drawn: if lines.is_empty() {
-                drawn_lines(shapes)
-            } else {
-                Vec::new()
-            },
+            drawn: outlined(drawn_lines(shapes), &lines),
             lines,
             width,
             height,
@@ -563,17 +575,23 @@ fn texts(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Str
         }
     }
     let mut out = json!({
-        "path": raw, "page_count": count, "pages": pages, "texts": found, "truncated": truncated,
+        "path": raw, "page_count": count, "pages": pages, "texts": &found, "truncated": truncated,
     });
     if !empty.is_empty() {
         out["pages_without_text"] = json!(empty);
         let clean = "the text of these pages is a picture: read it with pdf_extract_images(render=True) and vision_analyze, then pass texts=[{'page', 'box', 'text', 'background': 'auto'}] to pdf_edit";
         out["note"] = json!(clean);
-        if !drawn.is_empty() {
-            out["drawn"] = json!(drawn);
-            out["note"] = json!("the text of these pages is drawn as lines. 'drawn' gives the exact places of its lines (some may be small parts of the drawing). To learn which is which, do not parse the PDF: d = result['drawn']; pdf_edit(path, 'marks.pdf', texts=[{'page': b['page'], 'box': [max(0, b['box'][0] - 0.04), b['box'][1], max(0.01, b['box'][0] - 0.002), b['box'][3]], 'text': str(i), 'color': 'red', 'align': 'right'} for i, b in enumerate(d)]), then pdf_extract_images('marks.pdf', render=True) and ask vision_analyze for the text right of every red number. Then write the new texts: pdf_edit(path, out_path, texts=[{**d[i], 'text': new} for i, new in translated.items()]): keep box, size and angle as they are, the size fits the old letters. angle 90 reads from the bottom to the top, 270 from the top to the bottom; compare one vertical line with the original in a rendered page, and if it is upside down, turn the vertical ones by 180. Leave out the lines that stay the same, such as numbers and dimensions");
-        }
-    } else if unreadable > 0 {
+    }
+    if !drawn.is_empty() {
+        out["drawn"] = json!(drawn);
+        let whose = if found.is_empty() {
+            "the text of these pages is"
+        } else {
+            "some text of these pages is not in 'texts', because it is"
+        };
+        let how = " drawn as lines. 'drawn' gives the exact places of its lines (some may be small parts of the drawing). To learn which is which, do not parse the PDF: d = result['drawn']; pdf_edit(path, 'marks.pdf', texts=[{'page': b['page'], 'box': [max(0, b['box'][0] - 0.04), b['box'][1], max(0.01, b['box'][0] - 0.002), b['box'][3]], 'text': str(i), 'color': 'red', 'align': 'right'} for i, b in enumerate(d)]), then pdf_extract_images('marks.pdf', render=True) and ask vision_analyze for the text right of every red number. Then write the new texts: pdf_edit(path, out_path, texts=[{**d[i], 'text': new} for i, new in translated.items()]): keep box, size and angle as they are, the size fits the old letters. angle 90 reads from the bottom to the top, 270 from the top to the bottom; compare one vertical line with the original in a rendered page, and if it is upside down, turn the vertical ones by 180. Leave out the lines that stay the same, such as numbers and dimensions";
+        out["note"] = json!(format!("{whose}{how}"));
+    } else if empty.is_empty() && unreadable > 0 {
         out["note"] = json!(format!(
             "{unreadable} letters cannot be read: their font does not say which letters they are"
         ));
@@ -615,8 +633,25 @@ pub(crate) fn page_numbers(value: &Value, count: usize) -> Result<Option<Vec<usi
 }
 
 pub(crate) fn parse_color(value: &Value) -> Result<Option<Color>, String> {
-    let Some(raw) = value.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
+    let raw = match value {
+        Value::Null | Value::Bool(false) => return Ok(None),
+        Value::String(raw) if raw.trim().is_empty() => return Ok(None),
+        Value::String(raw) => raw.trim(),
+        // [255, 255, 255] or [1.0, 1.0, 1.0]
+        other => {
+            let parts: Vec<f64> = other
+                .as_array()
+                .map(|list| list.iter().filter_map(Value::as_f64).collect())
+                .unwrap_or_default();
+            let [r, g, b] = parts[..] else {
+                return Err(format!("{other} is not a color such as '#cc0000'"));
+            };
+            if [r, g, b].iter().any(|part| !(0.0..=255.0).contains(part)) {
+                return Err(format!("{other} is not a color such as '#cc0000'"));
+            }
+            let scale = if r.max(g).max(b) <= 1.0 { 255.0 } else { 1.0 };
+            return Ok(Some([r, g, b].map(|part| (part * scale).round() as u8)));
+        }
     };
     let named = match raw.to_ascii_lowercase().as_str() {
         "black" => Some(BLACK),
@@ -760,6 +795,32 @@ impl Backgrounds {
             reached += 0.5;
         }
         (reached - gap).max(line.length)
+    }
+
+    /// Is there nothing in this place but one color?
+    fn is_plain(&mut self, data: &[u8], number: usize, area: Rect, page: (f64, f64)) -> bool {
+        let color = self.color(data, number, (area, None), page);
+        let Some((width, height, rgba)) = self.page(data, number) else {
+            return true;
+        };
+        let (sx, sy) = (*width as f64 / page.0, *height as f64 / page.1);
+        let range = |from: f64, to: f64, max: usize| {
+            (from.ceil().max(0.0) as usize).min(max)..(to.floor().max(0.0) as usize).min(max)
+        };
+        let columns = range(area.x0 * sx, area.x1 * sx, *width);
+        let (mut all, mut other) = (0, 0);
+        for y in range(area.y0 * sy, area.y1 * sy, *height) {
+            for x in columns.clone() {
+                let at = (y * *width + x) * 4;
+                all += 1;
+                other += usize::from(
+                    rgba.get(at..at + 3)
+                        .is_some_and(|p| p.iter().zip(color).any(|(a, b)| a.abs_diff(b) > 60)),
+                );
+            }
+        }
+        // A line of the drawing may touch the box.
+        other * 50 <= all
     }
 
     /// `ink` is the color of the letters that stand there: bold ones may cover most of the area.
@@ -946,6 +1007,7 @@ fn edit(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Stri
     let texts = args["texts"].as_array().unwrap_or(&no_items);
     let mut drawn: HashMap<usize, Vec<Line>> = HashMap::new();
     let mut ignored = BTreeSet::new();
+    let mut uncovered = Vec::new();
     for (at, item) in texts.iter().enumerate() {
         let what = format!("texts[{at}]");
         let number = page_of(item, &what)?;
@@ -968,7 +1030,11 @@ fn edit(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Stri
             area[2] * width,
             area[3] * height,
         );
-        let background = if item["background"].as_str() == Some("auto") {
+        let auto = item["background"] == true
+            || item["background"]
+                .as_str()
+                .is_some_and(|name| name.trim().eq_ignore_ascii_case("auto"));
+        let background = if auto {
             Some(backgrounds.color(&data, number, (place, None), (width, height)))
         } else {
             parse_color(&item["background"]).map_err(|e| format!("{what}: {e}"))?
@@ -1007,6 +1073,9 @@ fn edit(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Stri
                 .or_default()
                 .push(Over::Text(Box::new(label)));
             continue;
+        }
+        if background.is_none() && !backgrounds.is_plain(&data, number, place, (width, height)) {
+            uncovered.push(at);
         }
         let (label, fits) = in_box(
             item,
@@ -1099,6 +1168,18 @@ fn edit(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Stri
     let mut notes = fonts.notes();
     if replaced > 0 {
         notes.push("the old texts are painted over, not removed: pdf_read and pdf_texts still find them, a person does not see them. Do not use this to hide secrets".to_owned());
+    }
+    if !uncovered.is_empty() {
+        let shown: Vec<_> = uncovered
+            .iter()
+            .take(LISTED)
+            .map(usize::to_string)
+            .collect();
+        notes.push(format!(
+            "{} of texts have no background and stand over something that is already there, which stays visible: texts {}. To cover it, pass 'background': 'auto'",
+            uncovered.len(),
+            shown.join(", ")
+        ));
     }
     if !ignored.is_empty() {
         let names: Vec<_> = ignored.into_iter().take(LISTED).collect();
@@ -1583,6 +1664,73 @@ mod tests {
         assert!(end[0] < end[1], "{end:?}");
         let rest = look(dir.path(), "p.pdf", 1, &json!([0.74, end[0], 0.78, end[1]]));
         assert_eq!(rest, ([255; 3], 0.0));
+    }
+
+    #[test]
+    fn outlined_letters_beside_text_are_found_and_covered() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut page = String::from("0 0 0 rg ");
+        for row in 0..3 {
+            for n in 0..6 {
+                page += &format!("{} {} 6 10 re f ", 40 + n * 8, 150 - row * 40);
+            }
+        }
+        let data = crate::pdf_render::tests::vector_pdf(400, 200, &[&page]);
+        std::fs::write(dir.path().join("o.pdf"), data).unwrap();
+        let area = json!([0.7, 0.2, 0.95, 0.3]);
+        let args = json!({"path": "o.pdf", "out_path": "m.pdf", "texts": [{"box": area, "text": "Real text"}]});
+        let done = pdf_edit(dir.path(), None, &args);
+        assert!(done.get("notes").is_none(), "{done}");
+        let read = pdf_texts(dir.path(), None, &json!({"path": "m.pdf"}));
+        assert_eq!(read["texts"][0]["text"], "Real text", "{read}");
+        assert_eq!(read["drawn"].as_array().unwrap().len(), 3, "{read}");
+        assert!(
+            read["note"].as_str().unwrap().starts_with("some text"),
+            "{read}"
+        );
+
+        // A box from a picture is never exact; every way to name a color covers the letters.
+        let place = json!([0.09, 0.18, 0.24, 0.27]);
+        let put = |background: Value| {
+            let texts = json!([{"box": place, "text": "I", "size": 5, "background": background}]);
+            let args = json!({"path": "m.pdf", "out_path": "n.pdf", "texts": texts});
+            pdf_edit(dir.path(), None, &args)
+        };
+        let right = json!([0.16, 0.2, 0.23, 0.25]);
+        for color in [
+            json!("auto"),
+            json!("Auto"),
+            json!(true),
+            json!("white"),
+            json!("#ffffff"),
+            json!([255, 255, 255]),
+            json!([1, 1, 1]),
+            json!([1.0, 1.0, 1.0]),
+        ] {
+            let done = put(color.clone());
+            assert!(done.get("notes").is_none(), "{color} {done}");
+            assert_eq!(
+                look(dir.path(), "n.pdf", 1, &right),
+                ([255; 3], 0.0),
+                "{color}"
+            );
+        }
+        let done = put(Value::Null);
+        assert!(
+            done["notes"].to_string().contains("'background': 'auto'"),
+            "{done}"
+        );
+        for wrong in [
+            json!([300, 0, 0]),
+            json!({"r": 1}),
+            json!(255),
+            json!([0, 0]),
+        ] {
+            assert!(
+                put(wrong.clone())["error"].to_string().contains("color"),
+                "{wrong}"
+            );
+        }
     }
 
     #[test]
