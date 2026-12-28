@@ -2,7 +2,7 @@
 title: Files (hsr) / Работа с файлами (hsr)
 description: Runs hsr in a private sandbox of the current user and returns the files it made.
 required_open_webui_version: 0.12.0
-version: 0.8.0
+version: 0.8.1
 """
 
 # Open WebUI Pipe for the hsr broker. Tested with Open WebUI 0.12.5.
@@ -10,7 +10,8 @@ version: 0.8.0
 # Environment of the open-webui container:
 #   HSR_BROKER_SECRET  the same value as in the broker (32+ characters). It is read from the
 #                      environment and not from a valve, so it never reaches the database.
-#   HSR_BROKER_URL     optional, http://hsr-broker:8080 by default.
+#   HSR_BROKER_URL     optional, http://hsr-broker:8080 by default. Any address will do, with
+#                      or without a path and /v1: https://example.local/test/broker/v1
 
 import asyncio
 import base64
@@ -25,7 +26,7 @@ import uuid
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 import aiohttp
 import jwt
@@ -223,7 +224,10 @@ class Pipe:
     # ---- broker ----
 
     def _broker(self, path: str) -> str:
-        return os.environ.get("HSR_BROKER_URL", "http://hsr-broker:8080").rstrip("/") + path
+        address = os.environ.get("HSR_BROKER_URL") or "http://hsr-broker:8080"
+        parts = urlsplit(address.strip())
+        base = parts.path.rstrip("/").removesuffix("/v1").rstrip("/")
+        return urlunsplit(parts._replace(path=base + path, fragment=""))
 
     def _auth(self, person: Person) -> dict:
         secret = os.environ.get("HSR_BROKER_SECRET", "")
@@ -771,6 +775,11 @@ class Pipe:
                         )
         except PipeError as error:
             yield f"\n\n**{error}**"
+        except aiohttp.InvalidURL:
+            yield person.say(
+                "\n\n**The function is not configured: HSR_BROKER_URL is not a valid address.**",
+                "\n\n**Функция не настроена: в HSR_BROKER_URL неверный адрес.**",
+            )
         except (aiohttp.ClientError, TimeoutError):
             yield person.say(
                 "\n\n**The file service is unavailable. Try again later.**",

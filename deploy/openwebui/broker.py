@@ -838,7 +838,7 @@ async def errors(request: web.Request, handler):
 
 @web.middleware
 async def authenticate(request: web.Request, handler):
-    if request.path == "/health":
+    if request.match_info.handler is health:
         return await handler(request)
     broker = request.app[broker_key]
     peer = ipaddress.ip_address(request.remote or "0.0.0.0")
@@ -1575,16 +1575,19 @@ async def main() -> None:
 
     control = web.Application(middlewares=[errors, authenticate], client_max_size=8 * MB)
     control[broker_key] = broker
-    control.router.add_get("/health", health)
-    control.router.add_put("/v1/files/{file_id}/{name}", put_file)
-    control.router.add_get("/v1/files", list_files)
-    control.router.add_get("/v1/files/content", get_file)
-    control.router.add_delete("/v1/files", delete_files)
-    control.router.add_delete("/v1/workspace", clear_workspace)
-    control.router.add_post("/v1/runs", create_run)
-    control.router.add_post("/v1/runs/stop", stop_run)
-    control.router.add_post("/v1/runs/answer", answer_question)
-    control.router.add_post("/v1/runs/tool", tool_result)
+    # A proxy may serve the broker under any path, and pass on all of it, a part or nothing. So
+    # whatever stands before these addresses does not matter, /v1 included.
+    for prefix in ("", "/{prefix:.+}"):
+        control.router.add_get(f"{prefix}/health", health)
+        control.router.add_put(f"{prefix}/files/{{file_id}}/{{name}}", put_file)
+        control.router.add_get(f"{prefix}/files", list_files)
+        control.router.add_get(f"{prefix}/files/content", get_file)
+        control.router.add_delete(f"{prefix}/files", delete_files)
+        control.router.add_delete(f"{prefix}/workspace", clear_workspace)
+        control.router.add_post(f"{prefix}/runs", create_run)
+        control.router.add_post(f"{prefix}/runs/stop", stop_run)
+        control.router.add_post(f"{prefix}/runs/answer", answer_question)
+        control.router.add_post(f"{prefix}/runs/tool", tool_result)
 
     models = web.Application(middlewares=[errors], client_max_size=64 * MB)
     models[broker_key] = broker

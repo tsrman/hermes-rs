@@ -49,6 +49,24 @@ MODEL_SERVER = (
 )
 
 
+PROXY = """
+server {
+    listen 443 ssl;
+    ssl_certificate /etc/nginx/tls/server.pem;
+    ssl_certificate_key /etc/nginx/tls/server.key;
+    client_max_body_size 110m;
+    location /test/broker/ {
+        proxy_pass http://hsr-broker:8080/;
+        proxy_http_version 1.1;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 600s;
+        proxy_send_timeout 600s;
+    }
+}
+"""
+
+
 def run(*argv: str, check: bool = True, timeout: int = 120) -> str:
     done = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
     if check and done.returncode:
@@ -68,7 +86,7 @@ def make_certificates(directory: pathlib.Path) -> None:
     openssl("req", "-x509", *key, "-subj", "/CN=Test corporate CA", "-days", "2",
             "-keyout", "ca.key", "-out", "ca.pem", "-addext", "basicConstraints=CA:TRUE")
     openssl("req", "-new", *key, "-subj", "/CN=fake", "-keyout", "server.key", "-out", "server.csr")
-    (directory / "server.ext").write_text("subjectAltName=DNS:fake\n")
+    (directory / "server.ext").write_text("subjectAltName=DNS:fake,DNS:proxy\n")
     openssl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-days", "2",
             "-CAcreateserial", "-extfile", "server.ext", "-out", "server.pem")
 
@@ -690,6 +708,7 @@ def main() -> None:
     parser.add_argument("--webui-image", default="ghcr.io/open-webui/open-webui:v0.12.5-slim")
     parser.add_argument("--port", type=int, default=18099)
     parser.add_argument("--browser", action="store_true", help="check the chat page instead of the API")
+    parser.add_argument("--https", action="store_true", help="reach the broker through an HTTPS proxy")
     args = parser.parse_args()
     project = f"hsre2e{secrets.token_hex(3)}"
     with tempfile.TemporaryDirectory(prefix="hsr-owui-") as directory:
@@ -733,7 +752,7 @@ def main() -> None:
             f"HSR_IMAGE={args.hsr_image}",
             f"HSR_BROKER_IMAGE={project}-broker",
             f"HSR_INSTANCE={project}",
-            f"HSR_SUBNET_POOL=10.214.{76 if args.browser else 77}.0/24",
+            f"HSR_SUBNET_POOL=10.214.{76 if args.browser else 78 if args.https else 77}.0/24",
             "HSR_IDLE_SECONDS=20",
             "HSR_CLEANUP_SECONDS=3",
             f"HSR_CLEANUP_INSTANCES={project}-old",
@@ -743,9 +762,25 @@ def main() -> None:
             f"HSR_STALL_SECONDS={15 if args.browser else 20}",
             f"HSR_RUN_SECONDS={15 if args.browser else 45}",
         ]))
+        # The broker under a path: the proxy takes the path off, and without a proxy it is passed on.
+        over = {}
+        if args.https:
+            (work / "nginx.conf").write_text(PROXY)
+            address = {"HSR_BROKER_URL": "https://proxy/test/broker/v1", "SSL_CERT_FILE": "/tls/ca.pem"}
+            over["open-webui"] = {"environment": address, "volumes": [f"{work / 'tls'}:/tls:ro"]}
+            over["proxy"] = {
+                "image": "nginx:1.29-alpine", "depends_on": ["hsr-broker"],
+                "volumes": [f"{work / 'nginx.conf'}:/etc/nginx/conf.d/default.conf:ro",
+                            f"{work / 'tls'}:/etc/nginx/tls:ro"],
+            }
+        elif not args.browser:
+            address = {"HSR_BROKER_URL": "http://hsr-broker:8080/test/broker/v1/"}
+            over["open-webui"] = {"environment": address}
+        (work / "over.yml").write_text(json.dumps({"services": over}))
         compose = [
             "docker", "compose", "-p", project, "--project-directory", str(work),
             "-f", str(work / "docker-compose.yml"), "-f", str(work / "hsr/compose.hsr.yaml"),
+            "-f", str(work / "over.yml"),
         ]
         try:
             run(*compose, "up", "-d", "--build", timeout=600)

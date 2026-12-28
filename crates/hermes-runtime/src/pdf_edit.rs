@@ -69,6 +69,9 @@ impl Line {
     }
 }
 
+/// A small shape, its color and its number in the order of drawing.
+type Piece = (Rect, Color, usize);
+
 struct Letter {
     text: String,
     start: Spot,
@@ -84,7 +87,7 @@ struct Reader {
     letters: Vec<Letter>,
     unreadable: usize,
     /// Small shapes, which may be letters drawn as outlines.
-    shapes: Vec<(Rect, Color)>,
+    shapes: Vec<Piece>,
 }
 
 /// The gap between words, as a part of the height of the letters next to it.
@@ -124,7 +127,7 @@ impl<'a> Device<'a> for Reader {
             let area = (props.transform * part).bounding_box();
             let longest = area.width().max(area.height());
             if (0.5..=MAX_SHAPE).contains(&longest) {
-                self.shapes.push((area, color));
+                self.shapes.push((area, color, self.shapes.len()));
             }
         }
     }
@@ -252,7 +255,7 @@ fn is_wide(c: char) -> bool {
 }
 
 /// Shapes that stand in a row like the letters of a line, from the left to the right.
-fn rows_of(shapes: &[(Rect, Color)], gap: f64) -> Vec<Vec<(Rect, Color)>> {
+fn rows_of(shapes: &[Piece], gap: f64) -> Vec<Vec<Piece>> {
     let mut order: Vec<usize> = (0..shapes.len()).collect();
     order.sort_by(|&a, &b| shapes[a].0.x0.total_cmp(&shapes[b].0.x0));
     let mut group: Vec<usize> = (0..shapes.len()).collect();
@@ -285,7 +288,7 @@ fn rows_of(shapes: &[(Rect, Color)], gap: f64) -> Vec<Vec<(Rect, Color)>> {
             }
         }
     }
-    let mut rows: BTreeMap<usize, Vec<(Rect, Color)>> = BTreeMap::new();
+    let mut rows: BTreeMap<usize, Vec<Piece>> = BTreeMap::new();
     for i in order {
         let first = root(&mut group, i);
         rows.entry(first).or_default().push(shapes[i]);
@@ -294,22 +297,29 @@ fn rows_of(shapes: &[(Rect, Color)], gap: f64) -> Vec<Vec<(Rect, Color)>> {
 }
 
 /// Places that look like lines of text drawn as outlines or strokes.
-fn drawn_lines(shapes: Vec<(Rect, Color)>) -> Vec<Line> {
+fn drawn_lines(shapes: Vec<Piece>) -> Vec<Line> {
     let turn = |r: Rect| Rect::new(-r.y1, r.x0, -r.y0, r.x1);
     let (mut lines, mut single) = (Vec::new(), Vec::new());
     for row in rows_of(&shapes, WORDS) {
-        match drawn_line(&row, false) {
+        match drawn_line(&row, Reading::Across) {
             Some(line) => lines.push(line),
             None => single.extend(row),
         }
     }
-    let single: Vec<_> = single.into_iter().map(|(r, c)| (turn(r), c)).collect();
-    // The rest may read from the bottom to the top.
-    lines.extend(
-        rows_of(&single, WORDS)
-            .iter()
-            .filter_map(|row| drawn_line(row, true)),
-    );
+    let single: Vec<_> = single
+        .into_iter()
+        .map(|(r, c, n)| (turn(r), c, n))
+        .collect();
+    // The rest may be vertical.
+    lines.extend(rows_of(&single, WORDS).iter().filter_map(|row| {
+        if !is_backwards(row) {
+            return drawn_line(row, Reading::Up);
+        }
+        let over = |r: Rect| Rect::new(-r.x1, -r.y1, -r.x0, -r.y0);
+        let mut row: Vec<_> = row.iter().map(|&(r, c, n)| (over(r), c, n)).collect();
+        row.reverse();
+        drawn_line(&row, Reading::Down)
+    }));
     lines.sort_by(|a, b| a.bounds().center().y.total_cmp(&b.bounds().center().y));
     // From the left to the right within a row.
     for row in lines.chunk_by_mut(|a, b| {
@@ -321,10 +331,33 @@ fn drawn_lines(shapes: Vec<(Rect, Color)>) -> Vec<Line> {
     lines
 }
 
+enum Reading {
+    Across,
+    Up,
+    Down,
+}
+
+/// The outlines of a vertical line do not say where it begins, but programs draw its letters in
+/// the order of reading. The row is sorted as if it read upwards.
+fn is_backwards(row: &[Piece]) -> bool {
+    let count = row.len() as f64;
+    let mut drawn: Vec<usize> = row.iter().map(|shape| shape.2).collect();
+    drawn.sort_unstable();
+    let middle = (count - 1.0) / 2.0;
+    let (mut together, mut whole) = (0.0, 0.0);
+    for (at, shape) in row.iter().enumerate() {
+        let order = drawn.partition_point(|&n| n < shape.2) as f64;
+        together += (at as f64 - middle) * (order - middle);
+        whole += (at as f64 - middle).powi(2);
+    }
+    // The pieces of one letter come in any order.
+    together < -0.5 * whole
+}
+
 /// Hieroglyphs consist of more pieces than letters do.
-fn is_hieroglyphs(row: &[(Rect, Color)]) -> bool {
+fn is_hieroglyphs(row: &[Piece]) -> bool {
     let (mut signs, mut end) = (0, f64::MIN);
-    for (area, _) in row {
+    for (area, ..) in row {
         if area.x0 > end {
             signs += 1;
         }
@@ -333,12 +366,12 @@ fn is_hieroglyphs(row: &[(Rect, Color)]) -> bool {
     row.len() * 10 > signs * 23
 }
 
-fn drawn_line(row: &[(Rect, Color)], turned: bool) -> Option<Line> {
-    let area = row.iter().map(|(r, _)| *r).reduce(|a, b| a.union(b))?;
+fn drawn_line(row: &[Piece], reading: Reading) -> Option<Line> {
+    let area = row.iter().map(|(r, ..)| *r).reduce(|a, b| a.union(b))?;
     // Commas and dots do not tell the height.
     let tall: Vec<Rect> = row
         .iter()
-        .map(|(r, _)| *r)
+        .map(|(r, ..)| *r)
         .filter(|r| r.height() > 0.45 * area.height())
         .collect();
     // Holes of letters such as "o" do not count. One letter alone may be of a turned line.
@@ -365,10 +398,10 @@ fn drawn_line(row: &[(Rect, Color)], turned: bool) -> Option<Line> {
         return None;
     }
     let color = row[row.len() / 2].1;
-    let (start, along) = if turned {
-        (Spot::new(baseline, -area.x0), Vec2::new(0.0, -1.0))
-    } else {
-        (Spot::new(area.x0, baseline), Vec2::new(1.0, 0.0))
+    let (start, along) = match reading {
+        Reading::Across => (Spot::new(area.x0, baseline), Vec2::new(1.0, 0.0)),
+        Reading::Up => (Spot::new(baseline, -area.x0), Vec2::new(0.0, -1.0)),
+        Reading::Down => (Spot::new(-baseline, area.x0), Vec2::new(0.0, 1.0)),
     };
     Some(Line {
         text: String::new(),
@@ -538,7 +571,7 @@ fn texts(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Str
         out["note"] = json!(clean);
         if !drawn.is_empty() {
             out["drawn"] = json!(drawn);
-            out["note"] = json!("the text of these pages is drawn as lines. 'drawn' gives the exact places of its lines (some may be small parts of the drawing). To learn which is which, do not parse the PDF: d = result['drawn']; pdf_edit(path, 'marks.pdf', texts=[{'page': b['page'], 'box': [max(0, b['box'][0] - 0.04), b['box'][1], max(0.01, b['box'][0] - 0.002), b['box'][3]], 'text': str(i), 'color': 'red', 'align': 'right'} for i, b in enumerate(d)]), then pdf_extract_images('marks.pdf', render=True) and ask vision_analyze for the text right of every red number. Then write the new texts: pdf_edit(path, out_path, texts=[{**d[i], 'text': new} for i, new in translated.items()]): keep box, size and angle as they are, the size fits the old letters. Leave out the lines that stay the same, such as numbers and dimensions");
+            out["note"] = json!("the text of these pages is drawn as lines. 'drawn' gives the exact places of its lines (some may be small parts of the drawing). To learn which is which, do not parse the PDF: d = result['drawn']; pdf_edit(path, 'marks.pdf', texts=[{'page': b['page'], 'box': [max(0, b['box'][0] - 0.04), b['box'][1], max(0.01, b['box'][0] - 0.002), b['box'][3]], 'text': str(i), 'color': 'red', 'align': 'right'} for i, b in enumerate(d)]), then pdf_extract_images('marks.pdf', render=True) and ask vision_analyze for the text right of every red number. Then write the new texts: pdf_edit(path, out_path, texts=[{**d[i], 'text': new} for i, new in translated.items()]): keep box, size and angle as they are, the size fits the old letters. angle 90 reads from the bottom to the top, 270 from the top to the bottom; compare one vertical line with the original in a rendered page, and if it is upside down, turn the vertical ones by 180. Leave out the lines that stay the same, such as numbers and dimensions");
         }
     } else if unreadable > 0 {
         out["note"] = json!(format!(
@@ -791,6 +824,37 @@ fn fraction_box(value: &Value, what: &str) -> Result<[f64; 4], String> {
     }
 }
 
+const TEXT_FIELDS: [&str; 10] = [
+    "page",
+    "box",
+    "text",
+    "size",
+    "align",
+    "angle",
+    "color",
+    "background",
+    "bold",
+    "line",
+];
+
+/// The direction of a text: 90 reads upwards, 270 or -90 downwards.
+fn angle_of(item: &Value, what: &str) -> Result<Option<f64>, String> {
+    let help = "'angle' in degrees counterclockwise: 90 reads from the bottom to the top, 270 from the top to the bottom";
+    if let Some(name) = ["rotate", "rotation", "rot", "direction", "orientation"]
+        .into_iter()
+        .find(|name| !item[*name].is_null())
+    {
+        return Err(format!("{what}: there is no '{name}', use {help}"));
+    }
+    match &item["angle"] {
+        Value::Null => Ok(None),
+        value => match value.as_f64().filter(|angle| angle.is_finite()) {
+            Some(angle) => Ok(Some(angle.rem_euclid(360.0))),
+            None => Err(format!("{what}: angle must be a number: {help}")),
+        },
+    }
+}
+
 fn key(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -881,6 +945,7 @@ fn edit(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Stri
     let no_items = Vec::new();
     let texts = args["texts"].as_array().unwrap_or(&no_items);
     let mut drawn: HashMap<usize, Vec<Line>> = HashMap::new();
+    let mut ignored = BTreeSet::new();
     for (at, item) in texts.iter().enumerate() {
         let what = format!("texts[{at}]");
         let number = page_of(item, &what)?;
@@ -888,6 +953,14 @@ fn edit(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Stri
         let text = item["text"]
             .as_str()
             .ok_or(format!("{what}: text is required"))?;
+        let angle = angle_of(item, &what)?;
+        ignored.extend(
+            item.as_object()
+                .into_iter()
+                .flat_map(|item| item.keys())
+                .filter(|name| !TEXT_FIELDS.contains(&name.as_str()))
+                .cloned(),
+        );
         let (width, height) = sizes[number - 1];
         let place = Rect::new(
             area[0] * width,
@@ -902,23 +975,23 @@ fn edit(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Stri
         };
         let color = parse_color(&item["color"]).map_err(|e| format!("{what}: {e}"))?;
         // The box of a line that `pdf_texts` has found, even when only the box was copied.
-        let is_line = item["line"].as_bool() == Some(true)
-            || drawn
-                .entry(number)
-                .or_insert_with(|| read_page(&pdf, number - 1).map_or(Vec::new(), |p| p.drawn))
-                .iter()
-                .any(|line| {
-                    let known = line.bounds();
-                    let sides = [
-                        known.x0 / width,
-                        known.y0 / height,
-                        known.x1 / width,
-                        known.y1 / height,
-                    ];
-                    sides.iter().zip(area).all(|(a, b)| (a - b).abs() < 0.001)
-                });
-        if is_line {
-            let angle = item["angle"].as_f64().unwrap_or(0.0);
+        let known = drawn
+            .entry(number)
+            .or_insert_with(|| read_page(&pdf, number - 1).map_or(Vec::new(), |p| p.drawn))
+            .iter()
+            .find(|line| {
+                let known = line.bounds();
+                let sides = [
+                    known.x0 / width,
+                    known.y0 / height,
+                    known.x1 / width,
+                    known.y1 / height,
+                ];
+                sides.iter().zip(area).all(|(a, b)| (a - b).abs() < 0.001)
+            })
+            .map(Line::angle);
+        if known.is_some() || item["line"].as_bool() == Some(true) {
+            let angle = angle.or(known).unwrap_or(0.0);
             let line = line_of_box(place, angle, color.unwrap_or(BLACK));
             let style = Style::default();
             let wanted = fonts.width(&key(text), style) * line.size;
@@ -938,6 +1011,7 @@ fn edit(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Stri
         let (label, fits) = in_box(
             item,
             text,
+            angle.unwrap_or(0.0),
             place,
             &mut fonts,
             background,
@@ -1026,6 +1100,14 @@ fn edit(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Stri
     if replaced > 0 {
         notes.push("the old texts are painted over, not removed: pdf_read and pdf_texts still find them, a person does not see them. Do not use this to hide secrets".to_owned());
     }
+    if !ignored.is_empty() {
+        let names: Vec<_> = ignored.into_iter().take(LISTED).collect();
+        notes.push(format!(
+            "these fields of texts are unknown and were ignored: {}. Known are: {}",
+            names.join(", "),
+            TEXT_FIELDS.join(", ")
+        ));
+    }
     if !notes.is_empty() {
         result["notes"] = json!(notes);
     }
@@ -1105,12 +1187,12 @@ fn in_place(
 fn in_box(
     item: &Value,
     text: &str,
+    angle: f64,
     place: Rect,
     fonts: &mut Fonts,
     background: Option<Color>,
     color: Color,
 ) -> (Label, bool) {
-    let angle = item["angle"].as_f64().unwrap_or(0.0).rem_euclid(360.0);
     let turned = (45.0..135.0).contains(&(angle % 180.0));
     let (width, height) = if turned {
         (place.height(), place.width())
@@ -1361,13 +1443,14 @@ mod tests {
         let text = "Длинный текст, который не помещается в одну строку";
         let args = json!({"path": "a.pdf", "out_path": "out/b.pdf", "pages": "2,1", "texts": [
             {"page": 1, "box": [0.1, 0.8, 0.3, 0.9], "text": text, "background": "#00ff00"},
-            {"page": 1, "box": [0.9, 0.5, 0.95, 0.8], "text": "СНИЗУ ВВЕРХ", "angle": 90, "size": 12},
+            {"page": 1, "box": [0.9, 0.5, 0.95, 0.8], "text": "СНИЗУ ВВЕРХ", "angle": 90, "size": 12, "note": 1},
+            {"page": 1, "box": [0.9, 0.1, 0.95, 0.4], "text": "СВЕРХУ ВНИЗ", "angle": -90, "size": 12},
         ], "images": [{"page": 2, "box": [0.5, 0.5, 0.7, 0.9], "path": "red.png"}]});
         let done = pdf_edit(dir.path(), None, &args);
         assert_eq!(done["status"], "ok", "{done}");
         assert_eq!(
             (&done["added"], &done["page_count"]),
-            (&json!(3), &json!(2))
+            (&json!(4), &json!(2))
         );
         let found = lines(dir.path(), "out/b.pdf");
         assert_eq!(find(&found, "2. second")["page"], 1);
@@ -1376,6 +1459,25 @@ mod tests {
             (&turned["angle"], &turned["page"]),
             (&json!(90.0), &json!(2))
         );
+        assert_eq!(find(&found, "СВЕРХУ ВНИЗ")["angle"], 270.0);
+        assert!(
+            done["notes"].to_string().contains("ignored: note."),
+            "{done}"
+        );
+        for wrong in [json!({"rotate": 90}), json!({"angle": "up"})] {
+            let mut item = json!({"box": [0.1, 0.1, 0.2, 0.2], "text": "x"});
+            item.as_object_mut()
+                .unwrap()
+                .extend(wrong.as_object().unwrap().clone());
+            let args = json!({"path": "a.pdf", "out_path": "c.pdf", "texts": [item]});
+            let refused = pdf_edit(dir.path(), None, &args);
+            assert!(
+                refused["error"]
+                    .to_string()
+                    .contains("90 reads from the bottom"),
+                "{refused}"
+            );
+        }
         let area: Vec<f64> = (0..4).map(|n| turned["box"][n].as_f64().unwrap()).collect();
         assert!(
             area[0] > 0.9 && area[2] < 0.95 && area[3] < 0.801,
@@ -1429,12 +1531,16 @@ mod tests {
             page += &format!("{} 130 m {} 140 l S ", 40 + n * 8, 45 + n * 8);
             page += &format!("300 {} 10 6 re f ", 50 + n * 8);
         }
+        // The same, drawn from the top to the bottom.
+        for n in 0..6 {
+            page += &format!("340 {} 10 6 re f ", 90 - n * 8);
+        }
         page += "88 150 1.5 1.5 re f";
         let data = crate::pdf_render::tests::vector_pdf(400, 200, &[&page]);
         std::fs::write(dir.path().join("o.pdf"), data).unwrap();
         let read = pdf_texts(dir.path(), None, &json!({"path": "o.pdf"}));
         let drawn = read["drawn"].as_array().unwrap_or_else(|| panic!("{read}"));
-        assert_eq!(drawn.len(), 3, "{read}");
+        assert_eq!(drawn.len(), 4, "{read}");
         assert!(read["note"].as_str().unwrap().contains("marks.pdf"));
         let size = drawn[0]["size"].as_f64().unwrap();
         assert!(
@@ -1446,6 +1552,8 @@ mod tests {
         let turned = drawn.iter().find(|line| line["angle"] == 90.0).unwrap();
 
         let mut texts = vec![drawn[0].clone(), turned.clone()];
+        let down = drawn.iter().find(|line| line["angle"] == 270.0).unwrap();
+        texts.push(json!({"box": down["box"], "text": "ВНИЗ"}));
         texts[0]["text"] = json!("Перевод длиннее");
         texts[1]["text"] = json!("ВВ");
         // A model may copy only what it understands.
@@ -1460,6 +1568,8 @@ mod tests {
         let found = lines(dir.path(), "p.pdf");
         let new = find(&found, "Перевод длиннее");
         assert!((new["size"].as_f64().unwrap() - size).abs() < 0.2, "{new}");
+        // The box alone is enough to keep the direction.
+        assert_eq!(find(&found, "ВНИЗ")["angle"], 270.0);
         let up = &find(&found, "ВВ")["box"];
         assert!(
             up[0].as_f64().unwrap() > 0.72 && up[3].as_f64().unwrap() < 0.76,

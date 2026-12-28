@@ -325,6 +325,7 @@ services:
       - ./ca-bundle.pem:/etc/ssl/corp/ca-bundle.pem:ro
 ```
 
+- `HSR_BROKER_URL` may be any `http` or `https` address, with a port and a path if needed, for example `https://hsr-broker.example.local/test/broker/v1`. It works with and without `/v1` at the end. The proxy may pass the path on or take it off; for nginx use `location /test/broker/ { … }` with the same settings.
 - `HSR_BROKER_SECRET` is the same on both hosts.
 - The clocks of the hosts must be synchronized: a pass to the broker is valid for 60 seconds.
 - The broker host needs access to the model, and the Open WebUI host needs access to the MCP servers.
