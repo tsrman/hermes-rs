@@ -537,12 +537,12 @@ def checks(project: str, port: int) -> None:
     expect("other files stay", "m/keep.txt" in listing and "x.tmpl" in listing, listing)
     expect("a mask without matches", "не подходит" in alice.ask("/delete *.tmp"))
     expect("a mask stays in the workspace", "Удал" not in alice.ask("/delete ../*"))
-    alice.cells(
+    made = alice.cells(
         "import os\nfor p in ('t1/x/y', 't2', 'keep/t3'):\n"
         "    os.makedirs(p, exist_ok=True)\n    open(p + '/f.txt', 'w').write('x')"
     )
     listing = alice.ask("/files t*/")
-    expect("/files with folders", "t1/x/y/f.txt" in listing and "keep" not in listing, listing)
+    expect("/files with folders", "t1/x/y/f.txt" in listing and "keep" not in listing, (made, listing))
     answer = alice.ask("/delete t*/")
     expect("/delete with folders", "папок: 2, файлов в них: 2" in answer, answer)
     answer = alice.ask("/delete m")

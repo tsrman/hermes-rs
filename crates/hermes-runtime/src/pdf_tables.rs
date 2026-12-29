@@ -7,7 +7,9 @@ use hayro::kurbo::{Point, Rect};
 use serde_json::{json, Value};
 
 use crate::excel_tools::with_status;
-use crate::pdf_edit::{load, open, page_numbers, read_page, round, PageText, Rule};
+use crate::pdf_edit::{
+    load, open, page_numbers, read_page_or_scan, round, PageText, Rule, MAX_SCANS,
+};
 
 /// How far lines may miss each other and still meet, in points.
 const NEAR: f64 = 2.5;
@@ -397,12 +399,13 @@ fn tables(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, St
     let pdf = open(&load(root, profile, raw)?, raw)?;
     let count = pdf.pages().len();
     let wanted = page_numbers(&args["pages"], count)?.unwrap_or_else(|| (1..=count).collect());
-    let (mut found, mut empty) = (Vec::new(), Vec::new());
+    let (mut found, mut empty, mut scans) = (Vec::new(), Vec::new(), 0);
     for number in wanted {
-        let Some(page) = read_page(&pdf, number - 1) else {
+        let Some(page) = read_page_or_scan(&pdf, number - 1, scans < MAX_SCANS) else {
             empty.push(number);
             continue;
         };
+        scans += usize::from(page.picture);
         if page.lines.is_empty() && page.shapes.is_empty() {
             empty.push(number);
         }
@@ -482,6 +485,7 @@ mod tests {
             width: 600.0,
             height: 800.0,
             unreadable: 0,
+            picture: false,
         }
     }
 

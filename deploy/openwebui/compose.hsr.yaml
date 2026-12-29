@@ -34,6 +34,12 @@ services:
       STT_API_KEY: ${HSR_STT_API_KEY:-}
       STT_MODEL: ${HSR_STT_MODEL:-}
       STT_CA_FILE: /etc/hsr-broker/stt-ca
+      LANGFUSE_BASE_URL: ${HSR_LANGFUSE_BASE_URL:-}
+      LANGFUSE_PUBLIC_KEY: ${HSR_LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${HSR_LANGFUSE_SECRET_KEY:-}
+      LANGFUSE_PROJECT_ID: ${HSR_LANGFUSE_PROJECT_ID:-}
+      LANGFUSE_CONTENT: ${HSR_LANGFUSE_CONTENT:-off}
+      LANGFUSE_CA_FILE: /etc/hsr-broker/langfuse-ca
       HSR_IMAGE: ${HSR_IMAGE:-ghcr.io/tsrman/hermes-rs:latest-embedded}
       HSR_INSTANCE: ${HSR_INSTANCE:-hsr}
       HSR_RUNTIME: ${HSR_RUNTIME:-}
@@ -64,6 +70,13 @@ services:
       - type: bind
         source: ${HSR_STT_CA_FILE:-/dev/null}
         target: /etc/hsr-broker/stt-ca
+        read_only: true
+        bind:
+          create_host_path: false
+      # The same for Langfuse.
+      - type: bind
+        source: ${HSR_LANGFUSE_CA_FILE:-/dev/null}
+        target: /etc/hsr-broker/langfuse-ca
         read_only: true
         bind:
           create_host_path: false

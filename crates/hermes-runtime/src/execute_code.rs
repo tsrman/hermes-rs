@@ -150,7 +150,7 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
                 ""
             };
             text.push_str(&format!(
-                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets=None, rows=None, sheet_name=None, headers=None): `xlsx_read` returns `{{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {{name: [[...]]}}, 'truncated': bool}}` (no `'content'` key); `xlsx_write` writes .xlsx workbooks (`sheets={{'Sheet1': [[...]]}}` or `[{{'name': 'Sheet1', 'headers': [...], 'rows': [[...]]}}]`, or `rows=[[...]], sheet_name='...'`; formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): `docx_read` returns `{{'status': 'ok', 'path': str, 'paragraphs': [...], 'tables': [...], 'paragraph_count': int, 'table_count': int, 'truncated': bool}}`; `docx_write` creates formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break); pictures (PNG/JPEG/GIF files): `{{'type': 'image', 'path': 'shot.png', 'caption': '...', 'width_cm': 12}}` or `![caption](shot.png)` on its own Markdown line. To change an existing .docx (translate it, fill in a form, correct it) and keep its formatting, never edit its XML: `docx_read(path, segments=True)` returns `'segments': [{{'id', 'text', ...}}]` with all paragraphs, also of tables, headers and footnotes, then `docx_edit(path, out_path, replace={{id: 'new text'}}, find_replace={{'old': 'new'}})` puts the text back. Marks like `<1>word</1>` and `<2/>` in a text stand for formatting and objects: keep them around the matching words. Translate by reading the segments yourself and writing the new texts as a dict, in several cells for a long document (collect them in one variable).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): `pptx_read` returns `{{'status': 'ok', 'path': str, 'slide_count': int, 'slides': [...], 'truncated': bool}}`; `pptx_write` creates formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None): extract text from a workspace .pdf file (optional `pages` list/`range`/`'1-5'` or `first_page`/`last_page`); returns `{{'status': 'ok', 'path': str, 'page_count': int, 'text': str, 'chars': int, 'truncated': bool}}` (plus `needs_ocr=True` and `hint` for PDFs without a text layer, scanned or vector).\n- pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None, render=False, dpi=200, clip=None, figures=False): page images (JPEG/PNG) of any PDF, scanned or vector (a PDF without a text layer is not always a scan: CAD drawings and \"Print to PDF\" files often have their text as outlines), saved into `<profile>/cache/images/` (or workspace `out_dir`); returns `{{'status': 'ok', 'page_count': int, 'images': [{{'page': int, 'path': str, 'width': int, 'height': int, ...}}]}}` — iterate `for img in res['images']: vision_analyze(img['path'], ...)` (do NOT install `pypdf` or run `tesseract`). It takes the pictures inside the PDF and draws pages that have none (text as outlines); `render=True` draws any page as it looks, for drawings and diagrams. `figures=True` gives each chart, photo or diagram of the pages as a separate file, for use in another document; `clip=[left, top, right, bottom]` (fractions 0..1) draws only a part of a page, such as a chart drawn with lines. Never write a PDF rasterizer or image decoder yourself.\n- image_edit(path, out_path, crop=None, rotate=0, max_side=None): crop (`[left, top, right, bottom]` in pixels), turn (90/180/270 clockwise) or shrink a PNG/JPEG picture, saved as PNG.\n- pdf_write(path, content=None, title=None, blocks=None, page_size='A4', landscape=False, page_numbers=False): create a PDF from Markdown or the blocks of docx_write; `{{'type': 'pdf', 'path': 'a.pdf', 'pages': '1-3'}}` blocks join PDF files.\n- pdf_labels(path, pages=None) / pdf_translate(path, out_path, translated, check=True): the way to translate a drawing or a page in place, also when its letters are drawn as outlines (CAD). `pdf_labels` reads and numbers every line, `'labels': [{{'id', 'page', 'text'}}]` (call it again while it returns `'more'`); print them, translate them yourself, then `pdf_translate(path, 'out.pdf', {{id: 'new text'}})` puts the texts in place with the right size and direction, covers the old ones, checks the result and returns `'problems'`, `'too_long'` and `'not_translated'` to correct. For several files keep one dict of terms, so that the same words are translated alike.\n- pdf_tables(path, out_path=None, pages=None): the tables of a PDF as `'tables': [{{'page', 'rows'}}]`; out_path='tables.xlsx' saves them to Excel with numbers as numbers. It reads outlined letters too and joins tables that go on over pages. Look at the rows before you report them.\n- pdf_compare(old, new, out_path='changes.pdf'): everything that differs between two versions of a drawing or document, `'changes': [{{'id', 'page', 'kind', 'was', 'now', 'what'}}]`, and a copy of the new version with numbered frames around the changes. Do not compare pages by eye.\n- pdf_texts(path, pages=None) / pdf_edit(path, out_path, replace=None, texts=None, images=None, pages=None): change an existing PDF, for example translate a drawing or a form in place. `pdf_texts` gives `'texts': [{{'page', 'text', 'box', 'size'}}]`; `replace={{old line: new line}}` writes over them; `texts=[{{'page', 'box': [left, top, right, bottom], 'text', 'angle': 0, 'background': 'auto'}}]` (fractions 0..1; angle 90 reads from the bottom to the top, 270 from the top to the bottom) writes anywhere, also over pages that are only a picture (boxes from vision_analyze). Check the result with pdf_extract_images(render=True). Fonts with Cyrillic are built in. Never write PDF or font code yourself.\n- mail_read(path, save_dir=None): read an Outlook .msg or .eml letter: `{{'subject', 'from', 'to', 'cc', 'date', 'body', 'attachments': [{{'name', 'bytes', 'path'}}]}}`; `save_dir='folder'` saves the attachments.\n- dwg_read(path, layer=None, layout=None, search=None): read an AutoCAD .dwg/.dxf drawing: `{{'layouts', 'layers', 'blocks', 'texts': [{{'text', 'layer', 'layout', 'x', 'y'}}], 'dimensions', 'tables', 'inserts': [{{'name', 'attributes'}}], 'notes'}}`; lines and shapes are only counted.\n- dwg_edit(path, out_path, replace): save a copy of the drawing with other texts, `replace={{old: new}}` with whole texts as dwg_read gives them; for translating a drawing in place. Lines and shapes cannot be changed. All Office/PDF helpers return `{{'status': 'error', 'error': str}}` on failure.{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
+                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets=None, rows=None, sheet_name=None, headers=None): `xlsx_read` returns `{{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {{name: [[...]]}}, 'truncated': bool}}` (no `'content'` key); `xlsx_write` writes .xlsx workbooks (`sheets={{'Sheet1': [[...]]}}` or `[{{'name': 'Sheet1', 'headers': [...], 'rows': [[...]]}}]`, or `rows=[[...]], sheet_name='...'`; formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): `docx_read` returns `{{'status': 'ok', 'path': str, 'paragraphs': [...], 'tables': [...], 'paragraph_count': int, 'table_count': int, 'truncated': bool}}`; `docx_write` creates formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break); pictures (PNG/JPEG/GIF files): `{{'type': 'image', 'path': 'shot.png', 'caption': '...', 'width_cm': 12}}` or `![caption](shot.png)` on its own Markdown line. To change an existing .docx (translate it, fill in a form, correct it) and keep its formatting, never edit its XML: `docx_read(path, segments=True)` returns `'segments': [{{'id', 'text', ...}}]` with all paragraphs, also of tables, headers and footnotes, then `docx_edit(path, out_path, replace={{id: 'new text'}}, find_replace={{'old': 'new'}})` puts the text back. Marks like `<1>word</1>` and `<2/>` in a text stand for formatting and objects: keep them around the matching words. Translate by reading the segments yourself and writing the new texts as a dict, in several cells for a long document (collect them in one variable).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): `pptx_read` returns `{{'status': 'ok', 'path': str, 'slide_count': int, 'slides': [...], 'truncated': bool}}`; `pptx_write` creates formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None): extract text from a workspace .pdf file (optional `pages` list/`range`/`'1-5'` or `first_page`/`last_page`); returns `{{'status': 'ok', 'path': str, 'page_count': int, 'text': str, 'chars': int, 'truncated': bool}}` (plus `needs_ocr=True` and `hint` for PDFs without a text layer, scanned or vector).\n- pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None, render=False, dpi=200, clip=None, figures=False): page images (JPEG/PNG) of any PDF, scanned or vector (a PDF without a text layer is not always a scan: CAD drawings and \"Print to PDF\" files often have their text as outlines), saved into `<profile>/cache/images/` (or workspace `out_dir`); returns `{{'status': 'ok', 'page_count': int, 'images': [{{'page': int, 'path': str, 'width': int, 'height': int, ...}}]}}` — iterate `for img in res['images']: vision_analyze(img['path'], ...)` (do NOT install `pypdf` or run `tesseract`). It takes the pictures inside the PDF and draws pages that have none (text as outlines); `render=True` draws any page as it looks, for drawings and diagrams. `figures=True` gives each chart, photo or diagram of the pages as a separate file, for use in another document; `clip=[left, top, right, bottom]` (fractions 0..1) draws only a part of a page, such as a chart drawn with lines. Never write a PDF rasterizer or image decoder yourself.\n- image_edit(path, out_path, crop=None, rotate=0, max_side=None): crop (`[left, top, right, bottom]` in pixels), turn (90/180/270 clockwise) or shrink a PNG/JPEG picture, saved as PNG.\n- pdf_write(path, content=None, title=None, blocks=None, page_size='A4', landscape=False, page_numbers=False): create a PDF from Markdown or the blocks of docx_write; `{{'type': 'pdf', 'path': 'a.pdf', 'pages': '1-3'}}` blocks join PDF files.\n- pdf_labels(path, pages=None) / pdf_translate(path, out_path, translated, check=True): the way to translate a drawing or a page in place, also when it is a scan or its letters are drawn as outlines (CAD). `pdf_labels` reads and numbers every line, `'labels': [{{'id', 'page', 'text'}}]` (call it again while it returns `'more'`); print them, translate them yourself, then `pdf_translate(path, 'out.pdf', {{id: 'new text'}})` puts the texts in place with the right size and direction, covers the old ones, checks the result and returns `'problems'`, `'too_long'` and `'not_translated'` to correct. For several files keep one dict of terms, so that the same words are translated alike.\n- pdf_tables(path, out_path=None, pages=None): the tables of a PDF as `'tables': [{{'page', 'rows'}}]`; out_path='tables.xlsx' saves them to Excel with numbers as numbers. It reads scans and outlined letters too and joins tables that go on over pages. Look at the rows before you report them.\n- pdf_compare(old, new, out_path='changes.pdf'): everything that differs between two versions of a drawing or document, `'changes': [{{'id', 'page', 'kind', 'was', 'now', 'what'}}]`, and a copy of the new version with numbered frames around the changes. Do not compare pages by eye.\n- pdf_texts(path, pages=None) / pdf_edit(path, out_path, replace=None, texts=None, images=None, pages=None): change an existing PDF, for example translate a drawing or a form in place. `pdf_texts` gives `'texts': [{{'page', 'text', 'box', 'size'}}]`; `replace={{old line: new line}}` writes over them; `texts=[{{'page', 'box': [left, top, right, bottom], 'text', 'angle': 0, 'background': 'auto'}}]` (fractions 0..1; angle 90 reads from the bottom to the top, 270 from the top to the bottom) writes anywhere. To replace text of a scan or a turned drawing do not search for coordinates and angles yourself: pdf_labels and pdf_translate do it. Check the result with pdf_extract_images(render=True). Fonts with Cyrillic are built in. Never write PDF or font code yourself.\n- mail_read(path, save_dir=None): read an Outlook .msg or .eml letter: `{{'subject', 'from', 'to', 'cc', 'date', 'body', 'attachments': [{{'name', 'bytes', 'path'}}]}}`; `save_dir='folder'` saves the attachments.\n- dwg_read(path, layer=None, layout=None, search=None): read an AutoCAD .dwg/.dxf drawing: `{{'layouts', 'layers', 'blocks', 'texts': [{{'text', 'layer', 'layout', 'x', 'y'}}], 'dimensions', 'tables', 'inserts': [{{'name', 'attributes'}}], 'notes'}}`; lines and shapes are only counted.\n- dwg_edit(path, out_path, replace): save a copy of the drawing with other texts, `replace={{old: new}}` with whole texts as dwg_read gives them; for translating a drawing in place. Lines and shapes cannot be changed. All Office/PDF helpers return `{{'status': 'error', 'error': str}}` on failure.{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
             ));
         } else if cfg!(windows) {
             text.push_str(
@@ -522,10 +522,88 @@ def _pdf_ask(sheets, question, seconds):
         yield sheet['ids'], said
 
 
+def _pdf_directions(path, known, wanted):
+    """The pixels of a scan do not say where its lines begin: look at them both ways round."""
+    places, groups, every = known['places'], {}, {}
+    for n in wanted:
+        item = places[n]
+        if item.get('scan') and n not in known['seen']:
+            groups.setdefault((item['page'], item.get('angle', 0)), []).append(n)
+            every[item['page']] = every.get(item['page'], 0) + 1
+    long = lambda n: -max(places[n]['box'][2] - places[n]['box'][0], places[n]['box'][3] - places[n]['box'][1])
+    some, alone = {}, set()
+    for key, ids in groups.items():
+        if key in known['seen']:
+            continue
+        # Most lines of a page stand alike. The few others may be turned either way.
+        if len(ids) * 2 < every[key[0]] and len(ids) <= 40:
+            alone.add(key)
+            some[key] = ids
+        else:
+            some[key] = sorted(ids, key=long)[:7]
+    question = (
+        'Every red number has two pictures of the same line of text, on the left and on the right of the '
+        'vertical red line. One of them stands upright, the other is upside down (turned by 180 degrees). '
+        'For every number write one line "number: left" or "number: right": the side that is upright and '
+        'can be read. Write nothing else.')
+    votes = {n: 0 for ids in some.values() for n in ids}
+    # The model is not always right, above all with short lines: ask again, with the sides exchanged.
+    for turn in range(3):
+        ask = []
+        for key, ids in some.items():
+            if key in alone:
+                ask += [n for n in ids if abs(votes[n]) < 2]
+            elif abs(sum(votes[n] for n in ids)) < 0.7 * len(ids):
+                ask += ids
+        if not ask:
+            break
+        sides = ([], [])
+        for at, n in enumerate(ask):
+            item = {'id': n, 'page': places[n]['page'], 'box': places[n]['box'], 'angle': places[n].get('angle', 0)}
+            over = {**item, 'angle': (item['angle'] + 180) % 360}
+            swap = (at + turn) % 2
+            sides[swap].append(item)
+            sides[1 - swap].append(over)
+        order = {n: at for at, n in enumerate(ask)}
+        for side in sides:
+            side.sort(key=lambda item: order[item['id']])
+        cut = _call('pdf_sheets', {'path': path, 'after': path, 'old_items': sides[0], 'items': sides[1]})
+        for ids, said in _pdf_ask(cut.get('sheets', []), question, 60):
+            if isinstance(said, str):
+                return
+            for n, word in said.items():
+                word = word.strip(' ."').lower()
+                if n in order and word in ('left', 'right'):
+                    # Is the line as it was found the wrong way round?
+                    votes[n] += 1 if (word == 'right') != bool((order[n] + turn) % 2) else -1
+
+    def over(n):
+        places[n]['angle'] = (places[n].get('angle', 0) + 180) % 360
+
+    most = {}
+    for key, ids in some.items():
+        if key in alone:
+            continue
+        known['seen'].update([key, (key[0], (key[1] + 180) % 360)])
+        wrong = sum(votes[n] for n in ids) > 0
+        most[key[0]] = (key[1] + 180 * wrong) % 360
+        if wrong:
+            for n, item in places.items():
+                if item.get('scan') and (item['page'], item.get('angle', 0)) == key and n not in known['text']:
+                    over(n)
+    for key in alone:
+        for n in some[key]:
+            known['seen'].add(n)
+            # On a drawing they usually read upwards, seen from the other lines.
+            usual = key[0] in most and (most[key[0]] + 90) % 360 != key[1]
+            if votes[n] > 0 or votes[n] == 0 and usual:
+                over(n)
+
+
 def pdf_labels(path, pages=None):
     """Read every line of text of a PDF drawing or page and number it, for pdf_translate.
 
-    Also reads letters drawn as outlines (CAD, "Print to PDF"): each line is cut out, turned upright
+    Also reads scans and letters drawn as outlines (CAD, "Print to PDF"): each line is cut out, turned upright
     and read by the vision model. Numbers and dimensions are left out of the list.
     Returns {'status': 'ok', 'labels': [{'id', 'page', 'text'}], 'numbers': int, 'more'?: True,
     'unread'?: [ids], 'note'?}. With 'more' call it again: it goes on where it stopped, and 'labels'
@@ -538,9 +616,10 @@ def pdf_labels(path, pages=None):
     size = {p['page']: (p['width'], p['height']) for p in got['pages']}
     known = _PDF_LABELS.get(path)
     if not known or known['version'] != got['version']:
-        known = {'version': got['version'], 'places': places, 'size': size, 'turned': set(), 'tries': {},
+        known = {'version': got['version'], 'places': places, 'size': size, 'turned': set(), 'seen': set(), 'tries': {},
                  'text': {n: item['text'] for n, item in places.items() if 'text' in item}}
         _PDF_LABELS[path] = known
+    places = known['places']
     if isinstance(pages, int):
         pages = [pages]
     elif isinstance(pages, str):
@@ -548,10 +627,13 @@ def pdf_labels(path, pages=None):
         pages = [n for part in ranges for n in range(int(part[0]), int(part[-1]) + 1)]
     wanted = {n for n, item in places.items() if pages is None or item['page'] in pages}
     out = {'status': 'ok', 'path': path, 'page_count': got['page_count']}
+    if got.get('warning'):
+        out['warning'] = got['warning']
     left = [n for n in sorted(wanted) if n not in known['text'] and known['tries'].get(n, 0) < 2]
     if left and 'vision_analyze' not in globals():
-        out['note'] = 'some text is drawn as outlines and there is no vision model to read it'
+        out['note'] = 'some text is drawn as outlines or is a picture and there is no vision model to read it'
     elif left:
+        _pdf_directions(path, known, left)
         items = [{'id': n, 'page': places[n]['page'], 'box': places[n]['box'],
                   'angle': places[n].get('angle', 0)} for n in left]
         cut = _call('pdf_sheets', {'path': path, 'items': items})
@@ -576,7 +658,9 @@ def pdf_labels(path, pages=None):
                     continue
                 if text.startswith('!'):
                     text = text[1:].strip()
-                    known['turned'].add(n)
+                    # What is said about the direction of a scan has been asked with more care.
+                    if not places[n].get('scan'):
+                        known['turned'].add(n)
                 known['text'][n] = '' if text in ('-', '\u2013', '\u2014') else text
         if done < len(cut['sheets']):
             out['more'] = True
@@ -2246,7 +2330,7 @@ fn pdf_read_tool_inner(workspace_root: &Path, profile: Option<&Path>, args: &Val
             if needs_ocr {
                 result["needs_ocr"] = json!(true);
                 result["hint"] = json!(
-                    "This PDF has no text layer. That does not mean it is a scan: it may be a vector PDF whose text is drawn as outlines (CAD drawings, \"Print to PDF\"). pdf_extract_images works for both: it takes the pictures of scans and draws vector pages. Do NOT import pypdf or run tesseract — call pdf_extract_images(path, first_page=1, last_page=30) (returns {'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}) and vision_analyze(img['path'], question='...') directly inside execute_code, with quick=True to read much text. To translate or replace the texts of a drawing in place, start with pdf_labels(path) and pdf_translate(path, out_path, {id: new text}) instead."
+                    "This PDF has no text layer. That does not mean it is a scan: it may be a vector PDF whose text is drawn as outlines (CAD drawings, \"Print to PDF\"). pdf_extract_images works for both: it takes the pictures of scans and draws vector pages. Do NOT import pypdf or run tesseract — call pdf_extract_images(path, first_page=1, last_page=30) (returns {'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}) and vision_analyze(img['path'], question='...') directly inside execute_code, with quick=True to read much text. To translate or replace the texts of a drawing or a scan in place, start with pdf_labels(path) and pdf_translate(path, out_path, {id: new text}) instead: they find the places and directions of the texts themselves. For tables use pdf_tables(path, out_path='tables.xlsx'), also for scans."
                 );
             }
             result

@@ -367,6 +367,10 @@ impl OpenAiProvider {
         if completion.finish_reason.is_none() {
             return Err(ProviderError::IncompleteStream);
         }
+        if completion.finish_reason.as_deref() == Some("length") {
+            // The output limit may cut a call before its name.
+            calls.retain(|_, call| !call.id.is_empty() && !call.name.is_empty());
+        }
         if calls
             .values()
             .any(|call| call.id.is_empty() || call.name.is_empty())

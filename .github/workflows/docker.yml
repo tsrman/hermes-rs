@@ -138,6 +138,9 @@ jobs:
       - name: Build local image
         run: docker build -t hsr-broker:smoke deploy/openwebui
 
+      - name: Test the traces for Langfuse
+        run: docker run --rm -v "$PWD:/src:ro" -w /src hsr-broker:smoke python -B -m unittest -v compat/test_broker_traces.py
+
       - name: Smoke-test the broker with the limits of compose.hsr.yaml
         run: |
           set -euo pipefail

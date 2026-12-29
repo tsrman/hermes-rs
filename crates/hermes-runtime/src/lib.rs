@@ -45,6 +45,7 @@ mod pdf_draw;
 mod pdf_edit;
 mod pdf_extract;
 mod pdf_render;
+mod pdf_scan;
 mod pdf_sheets;
 mod pdf_tables;
 #[cfg(unix)]

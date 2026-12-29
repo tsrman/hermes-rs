@@ -154,6 +154,20 @@ pub(crate) fn page_pixels(data: &[u8], number: usize, dpi: f64) -> Option<(usize
     .flatten()
 }
 
+/// A whole page as RGBA pixels, and how many pixels a point has become.
+pub(crate) fn whole_pixels(page: &Page<'_>, dpi: f64) -> Option<(usize, usize, Vec<u8>, f64)> {
+    let (width, height) = page.render_dimensions();
+    let area = Area {
+        x0: 0.0,
+        y0: 0.0,
+        x1: f64::from(width),
+        y1: f64::from(height),
+    };
+    let (pixmap, scale) = rasterize(page, area, dpi)?;
+    let (width, height) = (pixmap.width().into(), pixmap.height().into());
+    Some((width, height, pixmap.data_as_u8_slice().to_vec(), scale))
+}
+
 /// The widths and heights of the pages as they are seen, in points.
 pub(crate) fn page_sizes(data: &[u8]) -> Option<Vec<(f64, f64)>> {
     catch_unwind(|| {

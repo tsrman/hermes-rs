@@ -37,8 +37,42 @@ const ITERATION_SUMMARY_REQUEST: &str = "You've reached the maximum number of to
 #[derive(Debug)]
 pub enum TurnError {
     Provider(ProviderError),
-    InvalidCompletion,
+    /// The model ended its answers in a way that cannot be used; the text says how.
+    InvalidCompletion(String),
     InvalidIterationSummary,
+}
+
+/// How many unusable answers in a row are asked for again before the turn fails.
+const MAX_UNUSABLE_ANSWERS: usize = 3;
+
+/// Why an answer cannot be used, for the log and the person.
+fn unusable_answer(result: &crate::providers::Completion) -> String {
+    let reason = result.finish_reason.as_deref().unwrap_or("none");
+    let tools: Vec<&str> = result.tool_calls.iter().map(|c| c.name.as_str()).collect();
+    let what = match (reason, tools.is_empty()) {
+        ("length", true) => {
+            "the model reached its output limit before it wrote an answer".to_owned()
+        }
+        ("length", false) => format!(
+            "the model reached its output limit inside a call of {}",
+            tools.join(", ")
+        ),
+        ("tool_calls", _) => "the model announced a tool call and sent none".to_owned(),
+        _ => "the model stopped without a usable answer".to_owned(),
+    };
+    format!("{what} (finish_reason: {reason})")
+}
+
+/// What the model is told after its answer was cut at the output limit.
+fn cut_answer_nudge(result: &crate::providers::Completion) -> String {
+    match result.tool_calls.last() {
+        Some(call) => format!(
+            "[System: Your last reply reached the output limit and was cut inside the call of {} after {} characters. Nothing of it was run. Do the same work in smaller pieces: several short calls, for example a part of the data in each, instead of one long call.]",
+            call.name,
+            call.arguments.chars().count()
+        ),
+        None => "[System: Your last reply reached the output limit before any answer or tool call. Think briefly and go on with the next small step now.]".to_owned(),
+    }
 }
 
 pub enum TurnOutcome {
@@ -1568,6 +1602,7 @@ where
     let mut memory_turn = MemoryTurn::default();
     let mut stall_tracker = crate::stall_guards::StallGuardTracker::new();
     let mut stall_continuations = 0usize;
+    let mut unusable = 0usize;
     let mut usage = (0u64, 0u64);
     let mut last_context = (0u64, false);
     let mut approve_dyn =
@@ -1968,8 +2003,29 @@ where
                     context_estimated: last_context.1,
                 }));
             }
-            Some("tool_calls") if !result.tool_calls.is_empty() => {}
-            _ => fail!(TurnError::InvalidCompletion),
+            // Some servers end an answer with tool calls with "stop".
+            Some("tool_calls" | "stop") if !result.tool_calls.is_empty() => unusable = 0,
+            reason => {
+                // One bad answer must not cost the work of the whole turn.
+                unusable += 1;
+                if unusable > MAX_UNUSABLE_ANSWERS {
+                    fail!(TurnError::InvalidCompletion(unusable_answer(&result)));
+                }
+                if reason == Some("length") {
+                    let said = if result.content.trim().is_empty() {
+                        "[The reply was cut off.]".to_owned()
+                    } else {
+                        redact_assistant_reply(&result.content, options.keep_phone_numbers)
+                    };
+                    let interim = json!({"role": "assistant", "content": said});
+                    let nudge = json!({"role": "user", "content": cut_answer_nudge(&result)});
+                    for message in [interim, nudge] {
+                        sent.push(message.clone());
+                        messages.push(message);
+                    }
+                }
+                continue;
+            }
         }
         let calls: Vec<Value> = result
             .tool_calls

@@ -48,6 +48,8 @@ import aiohttp
 import jwt
 from aiohttp import web
 
+import traces
+
 log = logging.getLogger("hsr-broker")
 
 SANDBOX_UID = 10001
@@ -148,6 +150,7 @@ class Settings:
         self.instance = os.environ.get("HSR_INSTANCE") or "hsr"
         if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,20}", self.instance):
             raise SystemExit("HSR_INSTANCE must match [a-z0-9][a-z0-9-]{0,20}")
+        self.traces = traces.from_env(os.environ, tls_context, self.instance)
         # Lost containers are looked for in the background; 0 turns it off.
         self.cleanup_seconds = env_int("HSR_CLEANUP_SECONDS", 0)
         # Names this broker had before. Another broker may work next to it, so never guess them.
@@ -278,6 +281,7 @@ class User:
     tool_calls: int = 0
     tool_results: dict[str, asyncio.Future] = field(default_factory=dict)
     send: Callable | None = None  # an event to the Pipe of the current run
+    trace: traces.Run | None = None  # of the current run, if traces are configured
     progress: Callable[[], None] = lambda: None  # called when the current run gets on
     last_used: float = field(default_factory=time.monotonic)
 
@@ -410,6 +414,10 @@ class Broker:
         self.http = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(total=None, connect=10, sock_read=600),
         )
+        if self.settings.traces:
+            self.settings.traces.open()
+            texts = "with texts" if self.settings.traces.content else "without texts"
+            log.info("traces go to %s, %s", self.settings.traces.url, texts)
         version = await self.docker.call("GET", "/version")
         # Docker 28+: without this, a sandbox can still reach services on the host's bridge address.
         self.isolated_gateway = int(version["Version"].split(".")[0]) >= 28
@@ -444,6 +452,8 @@ class Broker:
         await asyncio.gather(
             *(self.destroy(user) for user in self.users.values()), return_exceptions=True
         )
+        if self.settings.traces:
+            await self.settings.traces.close()
         if self.http:
             await self.http.close()
         await self.docker.close()
@@ -1075,6 +1085,9 @@ async def create_run(request: web.Request) -> web.StreamResponse:
     user.tools = tools
     user.asking = {tool["name"] for tool in body.get("tools") or [] if tool.get("ask") is True}
     user.paused, user.waiting = 0.0, False
+    if broker.settings.traces:
+        question = body["input"] if isinstance(body["input"], str) else ""
+        user.trace = traces.Run(broker.settings.traces, user.key, chat, question)
     try:
         async with user.lock:
             sandbox = await broker.ensure(user)
@@ -1086,7 +1099,14 @@ async def create_run(request: web.Request) -> web.StreamResponse:
         await response.prepare(request)
         await stream_run(broker, user, sandbox, turn, before, response, can_ask)
         return response
+    except Refused as refused:
+        if user.trace:
+            user.trace.finish("refused", str(refused))
+        raise
     finally:
+        if user.trace:
+            user.trace.finish("stopped")  # unless its end is known
+        user.trace = None
         user.running, user.last_used = False, time.monotonic()
         user.tools, user.send = [], None
         user.run_id, user.run_task = "", None
@@ -1217,6 +1237,8 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
                         if event["event"] in TERMINAL_EVENTS:
                             final = event
                         elif event["event"].startswith("tool."):
+                            if user.trace:
+                                user.trace.tool(event)
                             await send(
                                 {
                                     k: event[k]
@@ -1297,6 +1319,17 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
                 }
             )
         )
+        if user.trace:
+            user.trace.finish(
+                (final or {}).get("event", "stopped"),
+                str((final or {}).get("error") or problem or ""),
+                str((final or {}).get("output") or ""),
+                {
+                    "model_calls": user.model_calls,
+                    "webui_calls": user.tool_calls,
+                    "iteration_limit": bool((final or {}).get("iteration_limit")),
+                },
+            )
 
     results: list[dict] = []
     try:
@@ -1329,6 +1362,13 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
                     "to go on, write “continue”.",
                     "Достигнут предел обращений к модели на один запрос. Файлы сохранены, "
                     "чтобы продолжить, напишите «продолжай».",
+                )
+            elif "output limit" in str(final.get("error")):
+                problem = say(
+                    "The model's answers were cut off several times: they are longer than the model "
+                    "server allows. Your files are saved. Write “continue in smaller parts”.",
+                    "Ответы модели несколько раз обрывались: они длиннее, чем разрешает сервер "
+                    "модели. Файлы сохранены. Напишите «продолжай небольшими частями».",
                 )
             elif user.model_status == 429:
                 problem = say(
@@ -1408,7 +1448,9 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
     headers = {"Accept-Encoding": "identity"}
     if s.upstream_key:
         headers["Authorization"] = f"Bearer {s.upstream_key}"
-    response = None
+    response, trouble, status = None, "", 0
+    trace, asked = user.trace, time.time_ns()
+    reply = traces.Reply(s.traces.content, body.get("stream") is True) if trace else None
     try:
         async with broker.http.post(
             f"{s.upstream_url}/chat/completions", json=body, headers=headers, ssl=s.upstream_tls
@@ -1418,7 +1460,7 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
                 for k in ("Content-Type", "Retry-After")
                 if k in upstream.headers
             }
-            user.model_status = upstream.status
+            user.model_status = status = upstream.status
             response = web.StreamResponse(status=upstream.status, headers=kept)
             await response.prepare(request)
             if upstream.status >= 400:
@@ -1427,9 +1469,12 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
                 if s.upstream_key:
                     text = text.replace(s.upstream_key, "***")
                 log.warning("model server: HTTP %s: %s", upstream.status, text)
+                trouble = f"HTTP {upstream.status}: {text}"
                 await delivered(response.write(said))
             async for chunk in upstream.content.iter_any():
                 user.progress()
+                if reply:
+                    reply.feed(chunk)
                 if not await delivered(response.write(chunk)):
                     return response
             await delivered(response.write_eof())
@@ -1437,6 +1482,7 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
     except (aiohttp.ClientError, TimeoutError) as error:
         user.model_status = 502
         log.warning("model server: the connection broke: %s: %s", type(error).__name__, error)
+        trouble = f"the connection broke: {type(error).__name__}: {error}"
         if response is None or not response.prepared:
             message = "the model server does not answer"
             return web.json_response({"error": {"message": message}}, status=502)
@@ -1444,6 +1490,10 @@ async def model_completions(request: web.Request) -> web.StreamResponse:
         if request.transport is not None:
             request.transport.close()
         return response
+    finally:
+        # Also when the run was stopped and this handler was cancelled.
+        if trace and not trace.finished:
+            trace.model(asked, body, reply, status, trouble)
 
 
 async def transcriptions(request: web.Request) -> web.Response:
