@@ -1105,6 +1105,7 @@ where
                 TurnError::InvalidIterationSummary => {
                     "Iteration limit reached: the model did not return a text summary.".into()
                 }
+                TurnError::InvalidCompletion(reason) => format!("turn failed: {reason}"),
                 other => format!("turn failed: {other:?}"),
             };
             Ok(GatewayTurnResult {
@@ -1860,6 +1861,7 @@ where
                 TurnError::Provider(ProviderError::Upstream { message, .. }) => {
                         format!("provider error: {message}")
                     }
+                    TurnError::InvalidCompletion(reason) => format!("turn failed: {reason}"),
                     other => format!("turn failed: {other:?}"),
                 })?,
                 _ = refresh.tick(), if request.resume.is_some() => {

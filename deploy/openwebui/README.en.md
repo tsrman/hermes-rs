@@ -159,6 +159,7 @@ A user can have one request running at a time.
 | `HSR_RUNTIME` | — | for example `runsc`, if gVisor is installed on the host |
 | `HSR_UPSTREAM_CA_FILE` | — | file with a private CA for the HTTPS address of the provider, see below |
 | `HSR_STT_BASE_URL`, `HSR_STT_MODEL`, `HSR_STT_API_KEY`, `HSR_STT_CA_FILE` | — | transcription server, see "Audio and video" |
+| `HSR_LANGFUSE_BASE_URL` and the other `HSR_LANGFUSE_…` | — | traces of the agent's work, see "Traces in Langfuse" |
 | `HSR_UPSTREAM_CONTEXT_LENGTH` | — | context size, if `hsr` does not know the model |
 
 Plan the memory of the host with a margin: `HSR_MAX_CONTAINERS × HSR_MEMORY_MB`.
@@ -263,6 +264,27 @@ HSR_UPSTREAM_CA_FILE=./corp-ca.pem
 - After replacing the file, recreate the broker: `docker compose … up -d --force-recreate hsr-broker`. If the file cannot be read or has no certificate in it, the broker does not start and logs the reason. If the path is wrong, Docker may create an empty folder there: delete it.
 - The setting applies only to the broker's requests to the model provider.
 
+### Traces in Langfuse
+
+The broker can send traces to [Langfuse](https://langfuse.com): what the agent did, how long it took and where it broke. This is off by default. Langfuse 3.22.0 or newer is needed.
+
+```bash
+HSR_LANGFUSE_BASE_URL=https://langfuse.example.com
+HSR_LANGFUSE_PUBLIC_KEY=pk-lf-...
+HSR_LANGFUSE_SECRET_KEY=sk-lf-...
+# HSR_LANGFUSE_PROJECT_ID=              # usually not needed; only for Langfuse 4, if you have no public key (pk-lf-...)
+# HSR_LANGFUSE_CA_FILE=./corp-ca.pem    # if Langfuse has a private certificate
+# HSR_LANGFUSE_CONTENT=on               # send the texts as well, see below
+```
+
+One request of a user is one trace, one chat is one session. A trace shows every model request (time, tokens, `finish_reason`, errors), every tool call and the outcome. The user is named by the same anonymous identifier as in the broker log (`user`).
+
+- **Without `HSR_LANGFUSE_CONTENT`** only numbers, the names of tools and models and the texts of errors are sent. There are no questions, answers, file names or tool arguments in the traces.
+- **With `HSR_LANGFUSE_CONTENT=on`** questions, answers, tool arguments and what the tools returned to the model are sent, so pieces of the users' documents too. Long texts are cut. Turn it on only if everybody with access to the Langfuse project may see these documents.
+- Pictures and sound are never sent.
+- If Langfuse is not reachable, the agent works as usual: traces wait in memory, and what cannot be sent is lost with a `langfuse:` warning in the log.
+- The Langfuse keys stay in the broker, like the provider key, and never get into the containers.
+
 ### Broker on a separate host
 
 The broker and the `hsr` containers can run on a different host from Open WebUI: the function talks to the broker over HTTP and needs no shared disks or Docker network. This is safer, because the broker has root rights on its host. The `hsr` containers always run on the host of the broker.
@@ -366,10 +388,12 @@ Look at the log first: `docker compose -f docker-compose.yml -f hsr/compose.hsr.
 | "All places are taken" | raise `HSR_MAX_CONTAINERS` if the host has memory |
 | The model does not transcribe a recording | `HSR_STT_BASE_URL` and `HSR_STT_MODEL` are set and the containers have been recreated; the line `speech-to-text server` in the log is the answer of the server |
 | "The model server is overloaded: request limit exceeded" | the provider has been answering 429 for more than a minute; its answer is in the broker log, in the line `model server: HTTP 429`. Raise the request and token limits at the provider: one task with files takes dozens of calls |
+| "The model's answers were cut off several times" | the answers are longer than the model server allows; the reason is in the broker log, in the line `run failed` with `finish_reason: length`. Raise the output limit at the provider (`max_tokens`, with vLLM also `--max-model-len`) |
 | "The workspace is full" | delete what you do not need: `/files`, `/delete`, `/clear` |
 | "In a temporary chat Open WebUI does not pass the file itself" | open a regular chat and attach the file there |
 | `CERTIFICATE_VERIFY_FAILED` when connecting to the broker over HTTPS | `SSL_CERT_FILE` of the Open WebUI container, see "Broker on a separate host" |
 | "Your previous request is still running" | the user already has an agent running, perhaps in another chat: wait for the answer or press Stop there |
+| There are no traces in Langfuse | the line `traces go to` at the start of the broker shows the address; the lines `langfuse:` in the log are the answer of the server: `401` means wrong keys, `404` a Langfuse older than 3.22.0 or a wrong address |
 | The agent does not see the tools of an MCP server | the function is updated to 0.7.0 or later; the server is turned on in this chat (the **+** button); `mcp_tools` is not empty; the user has access to the server |
 | The agent does not see knowledge bases | the function is updated to 0.6.0 or later; `webui_tools` is not empty; the model has Builtin Tools and Native function calling enabled; the user has access to the knowledge base |
 | Files for hsr are still processed for RAG | `/static/loader.js` opens and is not empty; the ID of the function is in `MODELS` in `loader.js`; Open WebUI has been restarted; the page has been reloaded with Ctrl+F5; only the hsr model is selected |

@@ -16,7 +16,7 @@ const GAP: usize = 14;
 /// For the numbers.
 const LEFT: usize = 110;
 /// How tall a line of text becomes, in pixels.
-const TEXT: f64 = 34.0;
+const TEXT: f64 = 42.0;
 const TALLEST: usize = 90;
 /// Places of a drawing are shown larger than lines of text, when `tall` asks for it.
 const TALLEST_PLACE: u64 = 700;

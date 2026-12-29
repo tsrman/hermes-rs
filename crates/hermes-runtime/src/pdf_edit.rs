@@ -104,6 +104,8 @@ struct Reader {
     /// Small shapes, which may be letters drawn as outlines.
     shapes: Vec<Piece>,
     rules: Vec<Rule>,
+    /// How much of the page pictures cover, in square points.
+    pictures: f64,
 }
 
 /// The gap between words, as a part of the height of the letters next to it.
@@ -161,7 +163,10 @@ impl<'a> Device<'a> for Reader {
         _: bool,
     ) {
     }
-    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {}
+    fn draw_image(&mut self, image: Image<'a, '_>, props: ImageDrawProps<'a>) {
+        let whole = Rect::new(0.0, 0.0, image.width().into(), image.height().into());
+        self.pictures += props.transform.transform_rect_bbox(whole).area();
+    }
     fn pop_clip(&mut self) {}
     fn pop_transparency_group(&mut self) {}
 
@@ -375,29 +380,99 @@ fn rows_of(shapes: &[Piece], gap: f64) -> Vec<Vec<Piece>> {
     rows.into_values().collect()
 }
 
-/// Places that look like lines of text drawn as outlines or strokes.
-fn drawn_lines(shapes: Vec<Piece>) -> Vec<Line> {
+/// The cells of a table are lines of their own: a line across a row parts it.
+fn parted(rows: Vec<Vec<Piece>>, rules: &[(f64, f64, f64)]) -> Vec<Vec<Piece>> {
+    let mut out = Vec::with_capacity(rows.len());
+    for mut row in rows {
+        let Some(area) = row.iter().map(|shape| shape.0).reduce(|a, b| a.union(b)) else {
+            continue;
+        };
+        let mut cuts: Vec<f64> = rules
+            .iter()
+            .filter(|(at, from, to)| {
+                *at > area.x0
+                    && *at < area.x1
+                    && *from <= area.y0
+                    && *to >= area.y1
+                    && to - from > 1.25 * area.height()
+            })
+            .map(|rule| rule.0)
+            .collect();
+        cuts.sort_by(|a, b| b.total_cmp(a));
+        for cut in cuts {
+            let (before, after): (Vec<Piece>, Vec<Piece>) =
+                row.iter().partition(|shape| shape.0.center().x < cut);
+            let crossed = row
+                .iter()
+                .any(|(r, ..)| r.x0 < cut - 1.0 && r.x1 > cut + 1.0);
+            if !crossed && !before.is_empty() && !after.is_empty() {
+                out.push(after);
+                row = before;
+            }
+        }
+        out.push(row);
+    }
+    out
+}
+
+/// In points. Smaller rows on a picture are the remains of its lines, not letters.
+const SMALLEST_SEEN: f64 = 4.0;
+
+/// Do most lines of a picture run up or down? Letters stand closer together along their line.
+fn is_upright_text(shapes: &[Piece], turned: &[Piece]) -> bool {
+    let sure = |shapes: &[Piece]| -> f64 {
+        rows_of(shapes, 0.45)
+            .iter()
+            .filter_map(|row| drawn_line(row, Reading::Across, false))
+            .filter(|line| line.size >= SMALLEST_SEEN)
+            // One long row of something else must not decide for the whole page.
+            .map(|line| (line.length / line.size).min(12.0).powi(2))
+            .sum()
+    };
+    sure(turned) > sure(shapes)
+}
+
+/// Places that look like lines of text drawn as outlines or strokes. In a `picture` the shapes have
+/// no order of drawing.
+fn drawn_lines(shapes: Vec<Piece>, rules: &[Rule], picture: bool) -> Vec<Line> {
+    let walls = |vertical: bool, sign: f64| -> Vec<(f64, f64, f64)> {
+        let across = rules.iter().filter(|rule| rule.vertical == vertical);
+        across.map(|r| (sign * r.at, r.from, r.to)).collect()
+    };
+    let (walls_across, walls_turned) = (walls(true, 1.0), walls(false, -1.0));
     let turn = |r: Rect| Rect::new(-r.y1, r.x0, -r.y0, r.x1);
     let over = |r: Rect| Rect::new(-r.x1, -r.y1, -r.x0, -r.y0);
     // With their shapes as they stand on the page, and whether they are hieroglyphs.
     let mut found_lines: Vec<(Line, Vec<Piece>, bool)> = Vec::new();
     let mut left = shapes;
+    let upright = picture.then(|| {
+        let turned: Vec<_> = left.iter().map(|&(r, c, n)| (turn(r), c, n)).collect();
+        is_upright_text(&left, &turned)
+    });
+    let is_seen = |line: &Line| !picture || line.size >= SMALLEST_SEEN;
+    let worth = |line: &Line, row: &[Piece], vertical: bool| match upright {
+        Some(upright) => line.length / line.size * if upright == vertical { 1.0 } else { 0.4 },
+        None => worth(line, row, vertical),
+    };
     // The parts of one hieroglyph of a vertical line stand side by side like a short line, and the
     // letters of a paragraph one under another. So every shape goes to the best line it can be in.
     for _ in 0..8 {
-        let across = rows_of(&left, WORDS).into_iter().filter_map(|row| {
-            let line = drawn_line(&row, Reading::Across, false)?;
+        let rows = parted(rows_of(&left, WORDS), &walls_across);
+        let across = rows.into_iter().filter_map(|row| {
+            let line = drawn_line(&row, Reading::Across, false).filter(is_seen)?;
             Some((worth(&line, &row, false), line, row))
         });
         let turned: Vec<_> = left.iter().map(|&(r, c, n)| (turn(r), c, n)).collect();
-        let vertical = rows_of(&turned, WORDS).into_iter().filter_map(|mut row| {
-            let reading = if is_backwards(&row) {
+        let rows = parted(rows_of(&turned, WORDS), &walls_turned);
+        let vertical = rows.into_iter().filter_map(|mut row| {
+            // Pixels have no order of drawing.
+            let reading = if !picture && is_backwards(&row) {
                 row = row.iter().rev().map(|&(r, c, n)| (over(r), c, n)).collect();
                 Reading::Down
             } else {
                 Reading::Up
             };
-            let line = drawn_line(&row, reading, false)?;
+            let line = drawn_line(&row, reading, false).filter(is_seen)?;
             Some((worth(&line, &row, true), line, row))
         });
         let mut found: Vec<_> = across.chain(vertical).collect();
@@ -419,7 +494,7 @@ fn drawn_lines(shapes: Vec<Piece>) -> Vec<Line> {
             break;
         }
     }
-    let mut lines = one_size(found_lines, &left);
+    let mut lines = one_size(found_lines, &left, upright);
     lines.sort_by(|a, b| a.bounds().center().y.total_cmp(&b.bounds().center().y));
     // From the left to the right within a row.
     for row in lines.chunk_by_mut(|a, b| {
@@ -433,7 +508,12 @@ fn drawn_lines(shapes: Vec<Piece>) -> Vec<Line> {
 
 /// Few hieroglyphs in a line, or one alone, look like letters or like a turned line. They are known
 /// by the size of the other hieroglyphs of the page.
-fn one_size(found: Vec<(Line, Vec<Piece>, bool)>, left: &[Piece]) -> Vec<Line> {
+/// On a `picture` it is turned like most lines: upright text or not.
+fn one_size(
+    found: Vec<(Line, Vec<Piece>, bool)>,
+    left: &[Piece],
+    picture: Option<bool>,
+) -> Vec<Line> {
     let bounds = |row: &[Piece]| row.iter().map(|shape| shape.0).reduce(|a, b| a.union(b));
     let sizes: Vec<f64> = found
         .iter()
@@ -482,16 +562,18 @@ fn one_size(found: Vec<(Line, Vec<Piece>, bool)>, left: &[Piece]) -> Vec<Line> {
         }
     }
     // The strokes of a sign lie closer together than signs do.
-    signs.extend(
-        rows_of(left, 0.12)
-            .into_iter()
-            .filter(|row| row.len() > 1 && bounds(row).is_some_and(is_sign)),
-    );
-    lines.extend(
-        signs
-            .iter()
-            .filter_map(|row| drawn_line(row, Reading::Across, true)),
-    );
+    signs.extend(rows_of(left, 0.12).into_iter().filter(|row| {
+        // On a picture the strokes of a sign may touch each other.
+        (row.len() > 1 || picture.is_some()) && bounds(row).is_some_and(is_sign)
+    }));
+    lines.extend(signs.iter().filter_map(|row| {
+        if picture != Some(true) {
+            return drawn_line(row, Reading::Across, true);
+        }
+        let turn = |r: Rect| Rect::new(-r.y1, r.x0, -r.y0, r.x1);
+        let row: Vec<Piece> = row.iter().map(|&(r, c, n)| (turn(r), c, n)).collect();
+        drawn_line(&row, Reading::Up, true)
+    }));
     // What is left of a sign may look like a short line of its own.
     let areas: Vec<Rect> = lines.iter().map(Line::bounds).collect();
     let mut at = 0;
@@ -641,9 +723,22 @@ pub(crate) struct PageText {
     pub width: f64,
     pub height: f64,
     pub unreadable: usize,
+    /// The page is a picture; its drawn lines were found by their pixels.
+    pub picture: bool,
 }
 
+/// A stamp or a page number may be real text on a scan.
+const FEW_LINES: usize = 5;
+
+/// Looking through the pixels of a page takes about a quarter of a second.
+pub(crate) const MAX_SCANS: usize = 100;
+
 pub(crate) fn read_page(pdf: &Pdf, index: usize) -> Option<PageText> {
+    read_page_or_scan(pdf, index, true)
+}
+
+/// Without `look` a page that is only a picture has no lines.
+pub(crate) fn read_page_or_scan(pdf: &Pdf, index: usize, look: bool) -> Option<PageText> {
     catch_unwind(AssertUnwindSafe(|| {
         let page = pdf.pages().get(index)?;
         let (width, height) = page.render_dimensions();
@@ -658,14 +753,28 @@ pub(crate) fn read_page(pdf: &Pdf, index: usize) -> Option<PageText> {
         );
         let mut reader = Reader::default();
         interpret_page(page, &mut context, &mut reader);
-        let (unreadable, shapes) = (reader.unreadable, std::mem::take(&mut reader.shapes));
-        let rules = reader.rules.clone();
+        let (unreadable, mut shapes) = (reader.unreadable, std::mem::take(&mut reader.shapes));
+        let mut rules = reader.rules.clone();
+        let covered = reader.pictures > 0.3 * width * height;
         let lines = reader.lines();
+        let mut picture = false;
+        if look && covered && lines.len() <= FEW_LINES {
+            if let Some((marks, seen)) = crate::pdf_scan::scan(page) {
+                picture = true;
+                rules = seen;
+                shapes = marks
+                    .into_iter()
+                    .enumerate()
+                    .map(|(n, (area, color))| (area, color, n))
+                    .collect();
+            }
+        }
         Some(PageText {
             unreadable,
-            rules,
+            picture,
             shapes: shapes.iter().map(|shape| shape.0).collect(),
-            drawn: outlined(drawn_lines(shapes), &lines),
+            drawn: outlined(drawn_lines(shapes, &rules, picture), &lines),
+            rules,
             lines,
             width,
             height,
@@ -718,13 +827,14 @@ fn texts(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Str
     let (mut pages, mut found, mut empty) = (Vec::new(), Vec::new(), Vec::new());
     let mut drawn = Vec::new();
     let mut truncated = false;
-    let mut unreadable = 0;
+    let (mut unreadable, mut scans) = (0, 0);
     for number in wanted {
-        let Some(page) = read_page(&pdf, number - 1) else {
+        let Some(page) = read_page_or_scan(&pdf, number - 1, scans < MAX_SCANS) else {
             empty.push(number);
             continue;
         };
         unreadable += page.unreadable;
+        scans += usize::from(page.picture);
         if page.lines.is_empty() {
             empty.push(number);
         }
@@ -751,6 +861,9 @@ fn texts(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Str
             }
             let mut item = place(line);
             item["line"] = json!(true);
+            if page.picture {
+                item["scan"] = json!(true);
+            }
             if line.color != BLACK {
                 let [r, g, b] = line.color;
                 item["color"] = json!(format!("#{r:02x}{g:02x}{b:02x}"));
@@ -774,6 +887,9 @@ fn texts(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Str
         "path": raw, "page_count": count, "pages": pages, "texts": &found, "truncated": truncated,
         "version": &crate::sha256_hex(&data)[..16],
     });
+    if scans >= MAX_SCANS {
+        out["warning"] = json!(format!("only the first {MAX_SCANS} scanned pages were searched for text: split the file with pdf_edit(path, out_path, pages='101-200') and work on the parts"));
+    }
     if !empty.is_empty() {
         out["pages_without_text"] = json!(empty);
         let clean = "the text of these pages is a picture: read it with pdf_extract_images(render=True) and vision_analyze, then pass texts=[{'page', 'box', 'text', 'background': 'auto'}] to pdf_edit";
@@ -786,7 +902,7 @@ fn texts(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value, Str
         } else {
             "some text of these pages is not in 'texts', because it is"
         };
-        let how = " drawn as lines. To translate or replace it, use pdf_labels(path), which reads and numbers it, and then pdf_translate(path, out_path, {id: new text}); do not parse the PDF or draw marks yourself. 'drawn' gives the exact places of these lines (some may be small parts of the drawing): in texts of pdf_edit keep their box, size and angle as they are. angle 90 reads from the bottom to the top, 270 from the top to the bottom";
+        let how = " drawn as lines or is a picture. To translate or replace it, use pdf_labels(path), which reads and numbers it, and then pdf_translate(path, out_path, {id: new text}); do not parse the PDF or draw marks yourself. 'drawn' gives the exact places of these lines (some may be small parts of the drawing): in texts of pdf_edit keep their box, size and angle as they are. angle 90 reads from the bottom to the top, 270 from the top to the bottom";
         out["note"] = json!(format!("{whose}{how}"));
     } else if empty.is_empty() && unreadable > 0 {
         out["note"] = json!(format!(
@@ -1147,7 +1263,8 @@ fn fraction_box(value: &Value, what: &str) -> Result<[f64; 4], String> {
     }
 }
 
-const TEXT_FIELDS: [&str; 10] = [
+const TEXT_FIELDS: [&str; 11] = [
+    "scan",
     "page",
     "box",
     "text",
@@ -2043,7 +2160,7 @@ mod tests {
             .enumerate()
             .map(|(n, area)| (area, BLACK, n))
             .collect();
-        let lines = drawn_lines(shapes);
+        let lines = drawn_lines(shapes, &[], false);
         let count = |angle: f64| lines.iter().filter(|line| line.angle() == angle).count();
         assert_eq!(
             (count(0.0), count(90.0), count(270.0)),
@@ -2069,7 +2186,7 @@ mod tests {
             .enumerate()
             .map(|(n, area)| (area, BLACK, n))
             .collect();
-        let lines = drawn_lines(shapes);
+        let lines = drawn_lines(shapes, &[], false);
         assert_eq!(lines.len(), 2, "{lines:?}");
         assert!(lines.iter().all(|line| line.angle() == 0.0), "{lines:?}");
         assert!((lines[0].size - lines[1].size).abs() < 0.01, "{lines:?}");

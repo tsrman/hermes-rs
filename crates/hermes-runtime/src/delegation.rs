@@ -943,8 +943,8 @@ async fn run_child_inner(spec: ChildRunSpec<'_>, family: &Family<'_>) -> ChildRu
                         format!("provider error: {message}")
                     }
                     TurnError::Provider(error) => format!("{error:?}"),
-                    TurnError::InvalidCompletion => {
-                        "The provider returned an invalid completion.".to_owned()
+                    TurnError::InvalidCompletion(reason) => {
+                        format!("The provider returned an invalid completion: {reason}.")
                     }
                     TurnError::InvalidIterationSummary => {
                         "The subagent could not summarize after reaching its budget.".to_owned()
