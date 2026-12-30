@@ -76,6 +76,7 @@ impl ResumeState {
         let history = TurnHistory {
             system_prompt: revision.prompt.clone().filter(|prompt| !prompt.is_empty()),
             messages,
+            density: crate::compaction::TokenDensity::of_session(&id),
             ..TurnHistory::default()
         };
         transaction.commit()?;

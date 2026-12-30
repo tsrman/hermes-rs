@@ -697,7 +697,7 @@ impl Drop for LeaseKeeper {
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_gateway_turn<E, A, F>(
     home: Option<&Path>,
-    request: ChatRequest,
+    mut request: ChatRequest,
     session_history: &mut hermes_runtime::turn::TurnHistory,
     db_session_id: &mut Option<String>,
     caller_compaction: &mut Option<hermes_runtime::turn::CallerCompaction>,
@@ -793,6 +793,8 @@ where
         .or_else(|| request.primary.model.clone())
         .filter(|value| !value.is_empty())
         .ok_or("model name is required")?;
+    // Only now is the model known: a resumed session may have another one than the config.
+    request.compression.infer_context_length(&model);
 
     let cache_scope = writer
         .as_ref()
@@ -1513,7 +1515,7 @@ where
 
 pub async fn execute_with_cancel<A, F>(
     home: Option<&Path>,
-    request: ChatRequest,
+    mut request: ChatRequest,
     guard: Option<&std::sync::Mutex<CompactionGuard>>,
     mcp_pool: Option<&McpPool>,
     cancel_flag: Option<&std::sync::atomic::AtomicBool>,
@@ -1554,6 +1556,8 @@ where
         .or_else(|| request.primary.model.clone())
         .filter(|value| !value.is_empty())
         .ok_or("model name is required")?;
+    // Only now is the model known: a resumed session may have another one than the config.
+    request.compression.infer_context_length(&model);
     let mut history = writer
         .as_mut()
         .map_or_else(Default::default, SessionWriter::take_history);
@@ -2395,6 +2399,8 @@ pub async fn compress_session(
         .or_else(|| request.primary.model.clone())
         .filter(|value| !value.is_empty())
         .ok_or("model name is required")?;
+    let mut compression = request.compression.clone();
+    compression.infer_context_length(&model);
     let mut history = writer.take_history();
     let cache_scope = writer.session_id().or(request.state_scope.as_deref());
     let primary =
@@ -2438,7 +2444,7 @@ pub async fn compress_session(
         approval_timeout_secs: request.approval_timeout_secs,
         terminal_approval_timeout_secs: request.terminal_approval_timeout_secs,
         terminal_local: request.terminal_local,
-        compression: Some(&request.compression),
+        compression: Some(&compression),
         keep_phone_numbers: request.keep_phone_numbers,
         stall_guards: request.stall_guards,
         intent_ack_continuation: &request.intent_ack_continuation,
@@ -2453,7 +2459,7 @@ pub async fn compress_session(
             Some(home),
             root,
             &request.prompt,
-            &request.compression,
+            &compression,
             &primary,
             summarizer.as_ref(),
             CompactionTrigger::Manual { focus },
