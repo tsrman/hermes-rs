@@ -1,5 +1,6 @@
 //! Preflight, mid-turn and manual (`/compress`) compaction of conversation history.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::time::{Duration, Instant};
 
@@ -90,6 +91,57 @@ pub enum CompactionBlockReason {
     Cooldown,
     /// Repeated compactions did not shrink or clear the threshold (`>= 2` strikes).
     Ineffective,
+}
+
+/// How many tokens four bytes of a conversation really are, as the provider counted them. Drawings,
+/// tables of numbers and encoded data need about twice as many as prose, and an estimate by size
+/// alone would let such a conversation outgrow its window unnoticed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TokenDensity(f64);
+
+impl Default for TokenDensity {
+    fn default() -> Self {
+        Self(1.0)
+    }
+}
+
+/// The densities of the sessions this process has seen: their histories are read anew every turn.
+static SESSION_DENSITIES: std::sync::Mutex<BTreeMap<String, TokenDensity>> =
+    std::sync::Mutex::new(BTreeMap::new());
+const MAX_SESSION_DENSITIES: usize = 10_000;
+
+impl TokenDensity {
+    /// From a request of `bytes` that the provider counted as `tokens`. It never goes below the
+    /// plain estimate, since some providers leave cached tokens out, and never above a token a byte.
+    pub fn measured(bytes: usize, tokens: u64) -> Self {
+        if bytes == 0 {
+            return Self::default();
+        }
+        Self((tokens as f64 * 4.0 / bytes as f64).clamp(1.0, 4.0))
+    }
+
+    /// `bytes` as the number of plain bytes with the same number of tokens.
+    pub fn scale(self, bytes: usize) -> usize {
+        (bytes as f64 * self.0) as usize
+    }
+
+    pub(crate) fn of_session(id: &str) -> Self {
+        let known = SESSION_DENSITIES
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        known.get(id).copied().unwrap_or_default()
+    }
+
+    pub(crate) fn remember(self, id: &str) {
+        let mut known = SESSION_DENSITIES
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if known.len() >= MAX_SESSION_DENSITIES && !known.contains_key(id) {
+            // Session ids start with their date, so this is the oldest one.
+            known.pop_first();
+        }
+        known.insert(id.to_owned(), self);
+    }
 }
 
 /// Per-session / per-turn anti-thrash and failure-cooldown guard mirroring `ContextCompressor`:
@@ -436,6 +488,17 @@ impl CompactionSettings {
         self.recompute();
     }
 
+    /// Use the known window of `model` when neither the config nor a provider entry gave one, so that
+    /// the threshold is held to the same window the status bar shows.
+    pub fn infer_context_length(&mut self, model: &str) {
+        if self.disabled {
+            return;
+        }
+        if let Some(window) = crate::model_metadata::infer_model_context_length(model) {
+            self.set_context_length_if_unset(usize::try_from(window).unwrap_or(usize::MAX));
+        }
+    }
+
     /// Whether a request of `bytes` has outgrown the compression threshold (about four bytes a token).
     pub fn over_threshold(&self, bytes: usize) -> bool {
         self.threshold
@@ -492,7 +555,8 @@ impl CompactionSettings {
         })
     }
 
-    /// Settings usable for an explicit `/compress`: returns `None` only when compression was
+    /// Settings usable for an explicit `/compress` and after the provider refused a request as too
+    /// long, when a compression is due whatever the threshold: returns `None` only when compression was
     /// explicitly disabled in config (`enabled: false`, `in_place: false`, or `checkpoint_required`).
     /// When no `context_length` or `threshold_tokens` was configured, derives the tail budget from
     /// the fallback window so `/compress` works on default profiles.
@@ -1350,6 +1414,35 @@ mod tests {
 #[cfg(test)]
 mod in_turn_tests {
     use super::*;
+
+    #[test]
+    fn the_known_window_of_the_model_sets_the_trigger_unless_the_config_says_otherwise() {
+        let trigger = |config: &str, model: &str| {
+            let config: Yaml = serde_yaml::from_str(config).unwrap();
+            let mut settings = CompactionSettings::from_config(&config);
+            settings.infer_context_length(model);
+            settings.threshold
+        };
+        assert_eq!(trigger("{}", "deepseek-flash-1214"), Some(500_000));
+        let configured = "model: {context_length: 600000}";
+        assert_eq!(trigger(configured, "deepseek-flash-1214"), Some(300_000));
+        assert_eq!(trigger("{}", "some-local-model"), None);
+        let disabled = "compression: {enabled: false}";
+        assert_eq!(trigger(disabled, "deepseek-flash-1214"), None);
+    }
+
+    #[test]
+    fn the_density_corrects_the_estimate_upwards_only_and_is_kept_for_the_session() {
+        assert_eq!(TokenDensity::measured(4000, 2000).scale(4000), 8000);
+        assert_eq!(TokenDensity::measured(4000, 10).scale(4000), 4000);
+        assert_eq!(TokenDensity::measured(4000, 90_000).scale(4000), 16_000);
+        assert_eq!(TokenDensity::measured(0, 5), TokenDensity::default());
+        TokenDensity::measured(4000, 2000).remember("20260101_000000_density");
+        let known = TokenDensity::of_session("20260101_000000_density");
+        assert_eq!(known.scale(400), 800);
+        let other = TokenDensity::of_session("20260101_000000_other");
+        assert_eq!(other, TokenDensity::default());
+    }
 
     #[test]
     fn a_request_at_the_threshold_is_over_it_like_the_reference() {

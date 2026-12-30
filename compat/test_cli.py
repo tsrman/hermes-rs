@@ -38,6 +38,13 @@ class CliTest(unittest.TestCase):
             "test_default_settings_do_not_compress_a_three_exchange_turn_over_the_threshold": "pressure_midturn",
             "test_a_turn_over_the_threshold_compresses_its_earlier_steps_before_the_next_request": "pressure_midturn",
             "test_a_turn_under_the_threshold_is_not_compressed": "pressure_midturn",
+            "test_the_size_estimate_alone_leaves_the_turn_under_the_threshold": "pressure_midturn",
+            "test_the_tokens_the_provider_counted_decide_about_the_threshold": "pressure_dense",
+            "test_a_known_model_compresses_at_half_its_window_without_any_setting": "compact",
+            "test_a_known_model_with_room_left_is_not_compressed": "compact",
+            "test_a_resumed_session_is_held_to_the_window_of_its_own_model": "compact",
+            "test_an_overflow_compresses_the_history_of_a_model_with_an_unknown_window": "overflow",
+            "test_an_overflow_with_compression_disabled_is_an_error": "overflow",
             "test_a_summary_that_swallows_the_running_request_restates_it": "pressure_midturn",
             "test_model_thresholds_override_the_trigger_for_the_model": "pressure_midturn",
             "test_model_thresholds_for_another_model_are_not_used": "pressure_midturn",
@@ -581,6 +588,69 @@ class CliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertNotIn("replacing earlier steps", result.stderr)
         self.assertNotIn("[CONTEXT SUMMARY]", json.dumps(recorded))
+
+    def dense_turn(self):
+        """Three reads of about 20k tokens each by the size estimate, against a trigger at 100k."""
+        (self.workdir / "fixture.txt").write_text(
+            "".join(f"line {n:04d} " + "7 " * 90 + "\n" for n in range(420)), encoding="utf-8")
+        config = ("agent:\n  stall_guards: false\n"
+                  "compression:\n  threshold_tokens: '100000'\n  protect_first_n: 1\n")
+        result, _ = self.chat_with_profile(extra_config=config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return "replacing earlier steps of this turn" in result.stderr
+
+    def test_the_size_estimate_alone_leaves_the_turn_under_the_threshold(self):
+        self.assertFalse(self.dense_turn())
+
+    def test_the_tokens_the_provider_counted_decide_about_the_threshold(self):
+        self.assertTrue(self.dense_turn())
+
+    def resumed_with(self, kilobytes, *args, saved_model=None, query="New task", extra_config=None):
+        """Resume a session with one long exchange in the middle and no window in the config."""
+        session, database, original, _ = self.seed_compression_history()
+        with sqlite3.connect(database) as db:
+            db.execute("UPDATE messages SET content = ? WHERE session_id = ? AND content LIKE 'Archiveword%'",
+                       ("Archiveword " + "details " * (kilobytes * 128), session))
+            if saved_model:
+                db.execute("UPDATE sessions SET model = ? WHERE id = ?", (saved_model, session))
+        config = extra_config or "compression:\n  protect_first_n: 2\n  protect_last_n: 2\n"
+        result, recorded = self.chat_with_profile(
+            extra_config=config, args=("--resume", session, *args), query=query)
+        return result, recorded[len(original):]
+
+    def test_a_known_model_compresses_at_half_its_window_without_any_setting(self):
+        # 2.1 MB are about 540k tokens, over half of the 1M window the status bar shows.
+        result, sent = self.resumed_with(2100, "--model", "deepseek-flash-1214")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(sent), 2)
+        self.assertIn("[CONTEXT SUMMARY]", json.dumps(sent[-1]["messages"]))
+
+    def test_a_known_model_with_room_left_is_not_compressed(self):
+        result, sent = self.resumed_with(1500, "--model", "deepseek-flash-1214")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(sent), 1)
+
+    def test_a_resumed_session_is_held_to_the_window_of_its_own_model(self):
+        # Its model has a window of 1M tokens; the 200k tokens would be too many for the `glm-4.7` of the config.
+        config = "compression:\n  protect_first_n: 2\n  protect_last_n: 2\n"
+        original = self.chat_with_profile
+        def with_small_default(*args, **kwargs):
+            return original(*args, model_extra="  model: glm-4.7\n", **kwargs)
+        self.chat_with_profile = with_small_default
+        result, sent = self.resumed_with(800, saved_model="deepseek-flash-1214", extra_config=config)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([request["model"] for request in sent], ["deepseek-flash-1214"])
+
+    def test_an_overflow_compresses_the_history_of_a_model_with_an_unknown_window(self):
+        result, sent = self.resumed_with(18)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Context window exceeded", result.stderr)
+        self.assertIn("[CONTEXT SUMMARY]", json.dumps(sent[-1]["messages"]))
+
+    def test_an_overflow_with_compression_disabled_is_an_error(self):
+        result, sent = self.resumed_with(18, extra_config="compression:\n  enabled: false\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(len(sent), 1)
 
     def squeezed_with(self, thresholds):
         """Whether a turn of three large reads on a 1M-token window compresses, given `model_thresholds`."""

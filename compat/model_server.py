@@ -79,7 +79,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             length = int(self.headers.get("Content-Length", "0"))
-            if length < 0 or length > 1_048_576:
+            if length < 0 or length > 8_388_608:
                 raise ValueError("invalid request length")
             body = json.loads(self.rfile.read(length))
             if not isinstance(body, dict):
@@ -406,7 +406,7 @@ class Handler(BaseHTTPRequestHandler):
                 for message in messages
             )
             call_id = "fixture-call"
-            if scenario in ("overflow_midturn", "pressure_midturn"):
+            if scenario in ("overflow_midturn", "pressure_midturn", "pressure_dense"):
                 wants_tool = not summarizing and raw_tools < 3 and "[CONTEXT SUMMARY]" not in json.dumps(messages)
                 call_id = f"midturn-call-{len(self.server.requests)}"
             if scenario in ("pressure_long", "pressure_summary_fail", "pressure_summary_grow", "pressure_summary_answer"):
@@ -427,7 +427,7 @@ class Handler(BaseHTTPRequestHandler):
                 "[CRON_FAILURE]\nchild task failed" if scenario == "cron_failure" else (
                     REPLY_SECRETS if scenario == "reply_secrets" else (final_text or "Ответ модели")))}
             finish_reason = "stop"
-        if scenario in ("compact", "compact_failure", "overflow", "overflow_tools", "overflow_midturn", "pressure_midturn", "pressure_long", "pressure_summary_fail", "pressure_summary_grow", "pressure_summary_answer") and messages[0]["content"].startswith("Summarize completed conversation history"):
+        if scenario in ("compact", "compact_failure", "overflow", "overflow_tools", "overflow_midturn", "pressure_midturn", "pressure_dense", "pressure_long", "pressure_summary_fail", "pressure_summary_grow", "pressure_summary_answer") and messages[0]["content"].startswith("Summarize completed conversation history"):
             message["content"] = SUMMARY
             if scenario in ("compact_failure", "pressure_summary_fail"):
                 finish_reason = "length"
@@ -462,6 +462,11 @@ class Handler(BaseHTTPRequestHandler):
                 "choices": [{"index": 0, "delta": {}, "finish_reason": finish_reason}],
             },
         ]
+        if scenario == "pressure_dense":
+            # A conversation of numbers: two bytes a token, twice as many as the usual estimate.
+            tokens = len(json.dumps(body, ensure_ascii=False).encode()) // 2
+            chunks.append({**common, "object": "chat.completion.chunk", "choices": [],
+                           "usage": {"prompt_tokens": tokens, "completion_tokens": 1, "total_tokens": tokens + 1}})
         if scenario == "burst":
             chunks = [{**chunks[0], "choices": [{"index": 0, "delta": {"content": "x"}, "finish_reason": None}]}] * 256 + chunks[1:]
         data = "".join(f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n" for chunk in chunks)
@@ -488,7 +493,7 @@ def main():
         "text", "tool", "partial_tool", "stall", "tool_retry", "tool_rate_limit",
         "fallback_after_tool", "fallback_auth", "partial_text", "disconnect_once",
         "iteration_limit", "iteration_summary_tool", "partial_after_tool", "stall_on_resume", "burst", "skill",
-        "compact", "compact_failure", "local_tools", "overflow", "overflow_tools", "overflow_midturn", "pressure_midturn", "mcp", "mcp_resources", "mcp_media_and_spillover", "mcp_sse_prompts", "mcp_old_name", "mcp_slow", "web", "web_extract", "memory", "cron_failure", "todo", "delegate", "code", "embedded_python_smoke", "reply_secrets", "pressure_long", "pressure_summary_fail", "pressure_summary_grow", "pressure_summary_answer", "stall_identical_calls", "stall_continue_intent", "stall_degenerate_final",
+        "compact", "compact_failure", "local_tools", "overflow", "overflow_tools", "overflow_midturn", "pressure_midturn", "pressure_dense", "mcp", "mcp_resources", "mcp_media_and_spillover", "mcp_sse_prompts", "mcp_old_name", "mcp_slow", "web", "web_extract", "memory", "cron_failure", "todo", "delegate", "code", "embedded_python_smoke", "reply_secrets", "pressure_long", "pressure_summary_fail", "pressure_summary_grow", "pressure_summary_answer", "stall_identical_calls", "stall_continue_intent", "stall_degenerate_final",
     ), default="text")
     args = parser.parse_args()
     if bool(args.tls_cert) != bool(args.tls_key):

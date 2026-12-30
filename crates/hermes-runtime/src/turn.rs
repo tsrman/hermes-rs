@@ -14,7 +14,7 @@ use crate::compaction::{
     PersistedSummaryPlacement,
 };
 pub use crate::compaction::{
-    CallerCompaction, CallerHistorySeed, CompactionBlockReason, CompactionGuard,
+    CallerCompaction, CallerHistorySeed, CompactionBlockReason, CompactionGuard, TokenDensity,
 };
 use crate::file_tools::FileWorkspace;
 use crate::mcp::McpClients;
@@ -151,6 +151,8 @@ pub struct TurnHistory {
     pub(crate) terminal_enabled: bool,
     /// A `-q` run: the skills guidance is the shorter one.
     pub(crate) single_query: bool,
+    /// Tokens per four bytes, as the provider counted the last request of this conversation.
+    pub(crate) density: TokenDensity,
 }
 
 /// Why a compaction pass runs.
@@ -309,13 +311,15 @@ impl TurnHistory {
                 settings
             }
             CompactionTrigger::Overflow { .. } => {
-                if !settings.enabled() {
+                // The window may be unknown, but the provider has just said that it is full.
+                let Some(s) = settings.for_manual() else {
                     return CompactionOutcome::Unchanged;
-                }
+                };
                 if guard.is_some_and(|g| lock_unpoisoned(g).check_blocked(true).is_some()) {
                     return CompactionOutcome::Unchanged;
                 }
-                settings
+                manual_settings = s;
+                &manual_settings
             }
         };
         let system = route.system_prompt(self.system_prompt.as_deref());
@@ -324,7 +328,9 @@ impl TurnHistory {
         let old_prefix = prefix_bytes(&system, &self.env);
         let (query, focus, range) = match trigger {
             CompactionTrigger::Estimate { query } => {
-                let input_bytes = old_prefix + messages_bytes(&self.messages) + query.len();
+                let input_bytes = self
+                    .density
+                    .scale(old_prefix + messages_bytes(&self.messages) + query.len());
                 let Some(range) = effective.select(&self.messages, query, input_bytes, false)
                 else {
                     return CompactionOutcome::Unchanged;
@@ -490,7 +496,8 @@ impl TurnHistory {
         }
         if let Some(guard) = guard {
             let still_over = query.is_some_and(|q| {
-                effective.over_threshold(new_prefix + new_history_bytes + q.len())
+                let bytes = new_prefix + new_history_bytes + q.len();
+                effective.over_threshold(self.density.scale(bytes))
             });
             lock_unpoisoned(guard).record_success(still_over);
         }
@@ -1605,6 +1612,7 @@ where
     let mut unusable = 0usize;
     let mut usage = (0u64, 0u64);
     let mut last_context = (0u64, false);
+    let mut density = history.density;
     let mut approve_dyn =
         |request: ApprovalRequest| -> tools::BoxFuture<'static, ApprovalDecision> {
             Box::pin(approve(request))
@@ -1678,7 +1686,8 @@ where
             // replace the early ones with a summary instead of waiting for the provider to refuse.
             if squeezes < max_squeezes && lock_unpoisoned(guard).check_blocked(false).is_none() {
                 if let Some(settings) = options.compression.filter(|s| {
-                    s.enabled() && s.over_threshold(messages_bytes(&sent) + messages_bytes(&tools))
+                    let bytes = messages_bytes(&sent) + messages_bytes(&tools);
+                    s.enabled() && s.over_threshold(density.scale(bytes))
                 }) {
                     let summarizer = options.summarizer;
                     let squeezed = until_cancelled(
@@ -1691,6 +1700,7 @@ where
                             &tools,
                             first_new_message,
                             squeezes > 0 || original.is_some(),
+                            density,
                             guard,
                             options.profile,
                         ),
@@ -1765,6 +1775,11 @@ where
                         usage.1 += reported.output_tokens;
                         if reported.input_tokens > 0 {
                             last_context = (reported.input_tokens, false);
+                            let bytes = messages_bytes(&sent) + messages_bytes(&tools);
+                            density = TokenDensity::measured(bytes, reported.input_tokens);
+                            if let Some(id) = options.session_id {
+                                density.remember(id);
+                            }
                         } else {
                             let est = ((messages_bytes(&sent) + messages_bytes(&tools)) / 4) as u64;
                             last_context = (est, true);
@@ -1819,18 +1834,21 @@ where
                         && squeezes < max_squeezes
                         && lock_unpoisoned(guard).check_blocked(true).is_none()
                     {
-                        if let Some(settings) = options.compression.filter(|s| s.enabled()) {
+                        if let Some(settings) =
+                            options.compression.and_then(CompactionSettings::for_manual)
+                        {
                             let summarizer = options.summarizer;
                             let squeezed = until_cancelled(
                                 cancel,
                                 squeeze_turn(
-                                    settings,
+                                    &settings,
                                     summarizer.unwrap_or(route),
                                     summarizer.is_some(),
                                     &mut sent,
                                     &tools,
                                     first_new_message,
                                     squeezes > 0 || original.is_some(),
+                                    density,
                                     guard,
                                     options.profile,
                                 ),
@@ -2493,6 +2511,7 @@ async fn squeeze_turn(
     tools: &[Value],
     query_index: usize,
     after_pass: bool,
+    density: TokenDensity,
     guard: &Mutex<CompactionGuard>,
     profile: Option<&Path>,
 ) -> bool {
@@ -2599,7 +2618,7 @@ async fn squeeze_turn(
         return false;
     }
     *sent = candidate;
-    let still_over = settings.over_threshold(new_bytes + messages_bytes(tools));
+    let still_over = settings.over_threshold(density.scale(new_bytes + messages_bytes(tools)));
     lock_unpoisoned(guard).record_success(still_over);
     true
 }

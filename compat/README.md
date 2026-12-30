@@ -111,7 +111,7 @@ CLI использует аренду SQLite на время хода. Она о
 
 ## Сжатие перед возобновлением
 
-Порог вычисляется по `model.context_length` и `compression.threshold`. `compression.threshold_tokens` задаёт верхнюю границу порога или включает проверку, когда размер окна неизвестен. Для тестового профиля с длинной сохранённой историей подойдёт такая настройка.
+Порог вычисляется по размеру окна и `compression.threshold` (по умолчанию половина окна; для окон меньше 512K — три четверти). Размер окна берётся из `model.context_length`, затем из `model_overrides` и `providers`, а если там его нет — из встроенной таблицы известных моделей, той же, что у полосы состояния. `compression.threshold_tokens` задаёт верхнюю границу порога или включает проверку, когда размер окна неизвестен. Если провайдер отказал из-за переполнения, история сжимается при любом пороге. Для тестового профиля с длинной сохранённой историей подойдёт такая настройка.
 
 ```yaml
 compression:
@@ -120,7 +120,7 @@ compression:
   protect_last_n: 2
 ```
 
-CLI оценивает размер запроса по байтам и отправляет завершённые ходы из середины истории на суммаризацию выбранной модели. Границы выбираются как у эталона (`compat/create_compression_window_corpus.py` записывает его выбор): голова из системного prompt и `protect_first_n` строк, хвост по бюджету токенов (`compression.tail_mode`, `target_ratio`, `min_tail_user_messages`), вызов и его результаты не разделяются. Пока вся история помещается в бюджет хвоста, остаётся от трёх до восьми последних строк (`protect_last_n`, но не меньше трёх и не больше восьми). Если сводка сокращает контекст, CLI перечитывает файлы prompt и памяти. SQLite сохраняет сводку, архив и новый завершённый ход одной транзакцией под прежним ID сессии. При сбое суммаризации ответ запрашивается с исходной историей. Настройки `compression.enabled: false`, `compression.in_place: false` и `compression.checkpoint_required: true` отключают этот режим.
+CLI оценивает размер запроса по байтам (четыре байта на токен) с поправкой на то, сколько токенов провайдер насчитал в предыдущем запросе этой сессии: числа и таблицы занимают примерно вдвое больше токенов, чем обычный текст. После перезапуска поправка появляется с первым ответом. Затем CLI отправляет завершённые ходы из середины истории на суммаризацию выбранной модели. Границы выбираются как у эталона (`compat/create_compression_window_corpus.py` записывает его выбор): голова из системного prompt и `protect_first_n` строк, хвост по бюджету токенов (`compression.tail_mode`, `target_ratio`, `min_tail_user_messages`), вызов и его результаты не разделяются. Пока вся история помещается в бюджет хвоста, остаётся от трёх до восьми последних строк (`protect_last_n`, но не меньше трёх и не больше восьми). Если сводка сокращает контекст, CLI перечитывает файлы prompt и памяти. SQLite сохраняет сводку, архив и новый завершённый ход одной транзакцией под прежним ID сессии. При сбое суммаризации ответ запрашивается с исходной историей. Настройки `compression.enabled: false`, `compression.in_place: false` и `compression.checkpoint_required: true` отключают этот режим.
 
 ## Локальный владелец сессий
 
@@ -176,7 +176,7 @@ fallback_providers:
 
 ## Установка CLI из GitHub Releases
 
-Выберите цель из артефактов опубликованного тега и скачайте архив вместе с файлом SHA-256. Все релизы от `v0.2.0` до актуального `v0.7.79` включают все цели из таблицы (`v0.1.0` доступен для Linux x86_64 GNU и musl). Начиная с `v0.5.1` бинарник в архиве называется `hsr` (`hsr.exe`), а начиная с `v0.5.2` сами архивы называются `hsr-*` (в более ранних версиях — `hermes-*`). Начиная с `v0.7.30` релизные бинарники Linux и macOS собираются без встроенного RustPython (используют системный `python3`), а Windows-сборка продолжает включать встроенный RustPython как fallback.
+Выберите цель из артефактов опубликованного тега и скачайте архив вместе с файлом SHA-256. Все релизы от `v0.2.0` до актуального `v0.7.80` включают все цели из таблицы (`v0.1.0` доступен для Linux x86_64 GNU и musl). Начиная с `v0.5.1` бинарник в архиве называется `hsr` (`hsr.exe`), а начиная с `v0.5.2` сами архивы называются `hsr-*` (в более ранних версиях — `hermes-*`). Начиная с `v0.7.30` релизные бинарники Linux и macOS собираются без встроенного RustPython (используют системный `python3`), а Windows-сборка продолжает включать встроенный RustPython как fallback.
 
 | Система | Цель |
 | --- | --- |
@@ -189,7 +189,7 @@ fallback_providers:
 Для Linux и macOS используйте архив `.tar.gz`.
 
 ```bash
-tag=v0.7.79
+tag=v0.7.80
 target=x86_64-unknown-linux-gnu
 archive="hsr-${tag#v}-$target.tar.gz"
 url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
@@ -213,7 +213,7 @@ url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
 Для Windows используйте `.zip` и распакуйте его в PowerShell.
 
 ```powershell
-$Tag = 'v0.7.79'
+$Tag = 'v0.7.80'
 $Archive = "hsr-$($Tag.Substring(1))-x86_64-pc-windows-msvc.zip"
 $Url = "https://github.com/tsrman/hermes-rs/releases/download/$Tag"
 Invoke-WebRequest "$Url/$Archive" -OutFile $Archive
@@ -245,9 +245,9 @@ output="$(mktemp -d)"
 bash compat/package_cli_release.sh x86_64-unknown-linux-gnu "$output"
 bash compat/package_cli_release.sh x86_64-unknown-linux-musl "$output"
 bash compat/package_cli_release.sh x86_64-unknown-linux-musl "$output" --embedded-python
-python3 -m compat.smoke_cli_release "$output/hsr-0.7.79-x86_64-unknown-linux-gnu.tar.gz" debian:trixie-slim
-python3 -m compat.smoke_cli_release "$output/hsr-0.7.79-x86_64-unknown-linux-musl.tar.gz" alpine:3.24.2
-python3 -m compat.smoke_cli_release "$output/hsr-0.7.79-x86_64-unknown-linux-musl-embedded.tar.gz" alpine:3.24.2
+python3 -m compat.smoke_cli_release "$output/hsr-0.7.80-x86_64-unknown-linux-gnu.tar.gz" debian:trixie-slim
+python3 -m compat.smoke_cli_release "$output/hsr-0.7.80-x86_64-unknown-linux-musl.tar.gz" alpine:3.24.2
+python3 -m compat.smoke_cli_release "$output/hsr-0.7.80-x86_64-unknown-linux-musl-embedded.tar.gz" alpine:3.24.2
 ```
 
 Проверка запускает распакованный бинарник в контейнере без Python. Она проверяет отклонение недоверенного сертификата и успешный запрос к локальному HTTPS-имитатору после подключения тестового корня как системного хранилища. Затем проверяет сохранение сессии, `--resume` и поиск по истории.
