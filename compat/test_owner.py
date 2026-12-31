@@ -143,7 +143,9 @@ class OwnerTest(unittest.TestCase):
                     time.sleep(0.02)
                 else:
                     self.fail("owner did not release the interrupted turn")
-                self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone(), (4,))
+                # The second turn has brought back the first one, which was stopped.
+                kept = 4 + 2 * (count - 3)
+                self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone(), (kept,))
         self.assertIsNone(owner.poll())
         retry = self.chat("Continue", "--resume", session)
         self.addCleanup(self.stop_process, retry)
