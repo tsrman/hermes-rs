@@ -1266,6 +1266,8 @@ pub async fn run(
                                     }
                                     output_open
                                 }
+                                // Nothing can be written here while a turn runs.
+                                ParsedStderr::UserMessage(_) => output_open,
                                 ParsedStderr::Other(msg) => {
                                     sp_for_events.pause_and_clear();
                                     output_open = chat::display(Event::Stderr(msg)).is_ok();
@@ -1328,10 +1330,11 @@ pub async fn run(
                     None,
                 );
                 hermes_runtime::mcp::flush_cancellations().await;
+                let notice = crate::ui::keep_stopped_turn(home, state);
                 if styled {
-                    eprintln!("\n{FG_YELLOW}interrupted{RESET} {DIM}(the turn is not saved; /retry sends it again){RESET}");
+                    eprintln!("\n{FG_YELLOW}{notice}{RESET}");
                 } else {
-                    eprintln!("\ninterrupted (the turn is not saved; /retry sends it again)");
+                    eprintln!("\n{notice}");
                 }
                 state.unsaved = Some(line.to_owned());
             }

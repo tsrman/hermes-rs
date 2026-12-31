@@ -103,6 +103,24 @@ python3 compat/rehearse_profile_rollback.py target/x86_64-unknown-linux-gnu/rele
 
 Для существующей базы запись поддерживается при `schema_version=33` и готовом FTS-индексе версии 3. Новый `state.db` создаётся по DDL эталона. Чтобы повторить выгрузку, передайте `--schema-out /tmp/hermes-schema-v33.sql` в `create_reference_fixture.py` при создании нового профиля и сравните её с `crates/hermes-runtime/src/storage/schema_v33.sql`.
 
+## Сообщения во время хода
+
+В полноэкранном интерфейсе (`--ui tui`) строка ввода открыта и во время хода. Сообщение по Enter ждёт следующего шага: модель получает его вместе с результатами инструментов, до своего следующего ответа. Если ход к этому времени закончился, сообщение начинает новый. После Ctrl-C или ошибки непереданный текст возвращается в строку ввода. Команды `/…`, `!…` и картинки можно отправить, когда ход закончен. Если во время набора открылся запрос разрешения, клавиши начнут отвечать на него только после секундной паузы.
+
+## Незавершённые ходы и копии базы
+
+`state.db` получает ход целиком, когда он закончен. Пока ход идёт, вопрос, каждый ответ модели и каждый результат инструмента сразу записываются на диск в `<профиль>/unfinished/`. Если процесс убит или компьютер завис, теряется только текущий шаг: следующий запуск `hsr` добавит ход в сессию с пометкой, что он прерван. После сохранения файл удаляется. Так же сохраняется ход, остановленный в терминале по Ctrl-C: диалог продолжается в той же сессии. Ход, который закончился ошибкой, тоже сохраняется, кроме запросов, которые сервер модели отверг как неверные или слишком длинные.
+
+Раз в сутки перед ходом `hsr` делает проверенную копию базы в `<профиль>/backups/state-<дата>-<время>.db` и хранит семь последних. Настройка в `config.yaml`:
+
+```yaml
+sessions:
+  backup_hours: 24  # 0 отключает копии
+  backup_keep: 7
+```
+
+Копию в любой момент делает `hsr sessions backup [--output <файл>]`. Чтобы вернуться к копии, закройте все `hsr`, переименуйте `state.db`, `state.db-wal` и `state.db-shm` и положите копию на место `state.db`.
+
 ## Возобновление сессии
 
 `hermes chat --resume <id> --oneshot -q 'Следующий вопрос'` принимает точный ID в выбранном профиле схемы 33 с FTS 3. Для цепочек сжатия команда выбирает последний сегмент. При обычном возобновлении модель получает сохранённый системный prompt и активную историю. Явный `--model` или `HERMES_MODEL` имеет приоритет перед сохранённой моделью. Адрес и ключ берутся из текущих настроек профиля, инструменты используют текущий рабочий каталог.
@@ -176,7 +194,7 @@ fallback_providers:
 
 ## Установка CLI из GitHub Releases
 
-Выберите цель из артефактов опубликованного тега и скачайте архив вместе с файлом SHA-256. Все релизы от `v0.2.0` до актуального `v0.7.80` включают все цели из таблицы (`v0.1.0` доступен для Linux x86_64 GNU и musl). Начиная с `v0.5.1` бинарник в архиве называется `hsr` (`hsr.exe`), а начиная с `v0.5.2` сами архивы называются `hsr-*` (в более ранних версиях — `hermes-*`). Начиная с `v0.7.30` релизные бинарники Linux и macOS собираются без встроенного RustPython (используют системный `python3`), а Windows-сборка продолжает включать встроенный RustPython как fallback.
+Выберите цель из артефактов опубликованного тега и скачайте архив вместе с файлом SHA-256. Все релизы от `v0.2.0` до актуального `v0.7.81` включают все цели из таблицы (`v0.1.0` доступен для Linux x86_64 GNU и musl). Начиная с `v0.5.1` бинарник в архиве называется `hsr` (`hsr.exe`), а начиная с `v0.5.2` сами архивы называются `hsr-*` (в более ранних версиях — `hermes-*`). Начиная с `v0.7.30` релизные бинарники Linux и macOS собираются без встроенного RustPython (используют системный `python3`), а Windows-сборка продолжает включать встроенный RustPython как fallback.
 
 | Система | Цель |
 | --- | --- |
@@ -189,7 +207,7 @@ fallback_providers:
 Для Linux и macOS используйте архив `.tar.gz`.
 
 ```bash
-tag=v0.7.80
+tag=v0.7.81
 target=x86_64-unknown-linux-gnu
 archive="hsr-${tag#v}-$target.tar.gz"
 url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
@@ -213,7 +231,7 @@ url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
 Для Windows используйте `.zip` и распакуйте его в PowerShell.
 
 ```powershell
-$Tag = 'v0.7.80'
+$Tag = 'v0.7.81'
 $Archive = "hsr-$($Tag.Substring(1))-x86_64-pc-windows-msvc.zip"
 $Url = "https://github.com/tsrman/hermes-rs/releases/download/$Tag"
 Invoke-WebRequest "$Url/$Archive" -OutFile $Archive
@@ -245,9 +263,9 @@ output="$(mktemp -d)"
 bash compat/package_cli_release.sh x86_64-unknown-linux-gnu "$output"
 bash compat/package_cli_release.sh x86_64-unknown-linux-musl "$output"
 bash compat/package_cli_release.sh x86_64-unknown-linux-musl "$output" --embedded-python
-python3 -m compat.smoke_cli_release "$output/hsr-0.7.80-x86_64-unknown-linux-gnu.tar.gz" debian:trixie-slim
-python3 -m compat.smoke_cli_release "$output/hsr-0.7.80-x86_64-unknown-linux-musl.tar.gz" alpine:3.24.2
-python3 -m compat.smoke_cli_release "$output/hsr-0.7.80-x86_64-unknown-linux-musl-embedded.tar.gz" alpine:3.24.2
+python3 -m compat.smoke_cli_release "$output/hsr-0.7.81-x86_64-unknown-linux-gnu.tar.gz" debian:trixie-slim
+python3 -m compat.smoke_cli_release "$output/hsr-0.7.81-x86_64-unknown-linux-musl.tar.gz" alpine:3.24.2
+python3 -m compat.smoke_cli_release "$output/hsr-0.7.81-x86_64-unknown-linux-musl-embedded.tar.gz" alpine:3.24.2
 ```
 
 Проверка запускает распакованный бинарник в контейнере без Python. Она проверяет отклонение недоверенного сертификата и успешный запрос к локальному HTTPS-имитатору после подключения тестового корня как системного хранилища. Затем проверяет сохранение сессии, `--resume` и поиск по истории.

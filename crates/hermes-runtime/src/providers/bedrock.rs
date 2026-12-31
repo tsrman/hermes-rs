@@ -867,7 +867,7 @@ impl BedrockProvider {
                             message: super::extract_error_message(text.as_bytes()),
                         });
                     }
-                    last_error = ProviderError::HttpStatus(code);
+                    last_error = super::status_error(code, text.as_bytes());
                     if !matches!(code, 429 | 500..=599) || attempt + 1 >= self.max_attempts {
                         return Err(last_error);
                     }

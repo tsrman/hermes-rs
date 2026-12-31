@@ -8,11 +8,11 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use super::{
     is_writable_schema_version, read_schema_version, resume::ResumeState, StorageError,
-    CONTENT_JSON_PREFIX, MIN_MIGRATABLE_SCHEMA_VERSION, SCHEMA_VERSION,
+    UnfinishedTurn, CONTENT_JSON_PREFIX, MIN_MIGRATABLE_SCHEMA_VERSION, SCHEMA_VERSION,
 };
 use crate::turn::{CompletedTurn, TurnHistory};
 
@@ -28,9 +28,10 @@ pub struct SessionWriter<'a> {
     resume: Option<ResumeState>,
     caller_history: bool,
     carry_history: bool,
+    unfinished: Option<UnfinishedTurn>,
 }
 
-fn generate_session_id(started_at: f64) -> String {
+pub(super) fn generate_session_id(started_at: f64) -> String {
     use ring::rand::{SecureRandom, SystemRandom};
     use std::fmt::Write as _;
 
@@ -49,6 +50,7 @@ fn generate_session_id(started_at: f64) -> String {
 
 impl<'a> SessionWriter<'a> {
     pub fn prepare(profile: &'a Path) -> Result<Self, StorageError> {
+        super::recover_unfinished_turns(profile);
         let path = profile.join("state.db");
         if database_exists(&path)? {
             retry_busy(|| {
@@ -65,7 +67,50 @@ impl<'a> SessionWriter<'a> {
             resume: None,
             caller_history: false,
             carry_history: false,
+            unfinished: None,
         })
+    }
+
+    /// A writer for the first turn of session `id`, whose own process did not live to save it.
+    pub(super) fn recovered(profile: &'a Path, id: &str, started_at: f64, source: &str) -> Self {
+        Self {
+            profile,
+            started_at,
+            source: source.to_owned(),
+            planned_id: Some(id.to_owned()),
+            resume: None,
+            caller_history: false,
+            carry_history: true,
+            unfinished: None,
+        }
+    }
+
+    /// Keep the coming turn on disk while it runs; `history` is what it continues.
+    pub fn track_turn(&mut self, history: &TurnHistory, cwd: &Path) {
+        let mut header = json!({
+            "id": self.session_id(),
+            "source": self.source,
+            "started_at": self.started_at,
+            "cwd": cwd.to_string_lossy(),
+        });
+        if let Some(resume) = &self.resume {
+            header["base"] = resume.base();
+            header["lease"] = json!(resume.lease());
+        } else if self.carry_history {
+            header["carried"] = json!(history.messages());
+        }
+        self.unfinished = Some(UnfinishedTurn::new(self.profile, header));
+    }
+
+    pub fn unfinished(&self) -> Option<&UnfinishedTurn> {
+        self.unfinished.as_ref()
+    }
+
+    /// The turn is not to be kept: sent again, it would be refused again.
+    pub fn forget_turn(&mut self) {
+        if let Some(turn) = self.unfinished.take() {
+            turn.remove();
+        }
     }
 
     /// Tag a newly created session with its origin (e.g. `"api_server"`, `"telegram"`,
@@ -273,7 +318,9 @@ impl<'a> SessionWriter<'a> {
 
     /// Save the turn. Each attempt is one transaction, so a busy database is safe to retry.
     pub fn save(&mut self, turn: &CompletedTurn, cwd: &Path) -> Result<String, StorageError> {
-        retry_busy(|| self.save_once(turn, cwd))
+        let id = retry_busy(|| self.save_once(turn, cwd))?;
+        self.forget_turn();
+        Ok(id)
     }
 
     fn save_once(&mut self, turn: &CompletedTurn, cwd: &Path) -> Result<String, StorageError> {
@@ -474,6 +521,14 @@ fn open_database(path: &Path, flags: OpenFlags) -> Result<Connection, StorageErr
     let connection = Connection::open_with_flags(path, flags | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     connection.busy_timeout(super::BUSY_TIMEOUT)?;
     Ok(connection)
+}
+
+pub(super) fn session_exists(path: &Path, id: &str) -> Result<bool, StorageError> {
+    retry_busy(|| {
+        let connection = open_database(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let sql = "SELECT EXISTS(SELECT 1 FROM sessions WHERE id = ?1)";
+        Ok(connection.query_row(sql, [id], |row| row.get(0))?)
+    })
 }
 
 pub(super) fn open_write(path: &Path) -> Result<Connection, StorageError> {

@@ -1002,7 +1002,12 @@ pub(super) fn render_composer<'a>(
         let glyph = SPINNER_FRAMES[app.spinner_tick % SPINNER_FRAMES.len()];
         let secs = started.elapsed().as_secs_f64();
         Span::styled(
-            format!(" {glyph} Running ({secs:.1}s) · Ctrl-C to stop "),
+            match app.user_queue.lock().map_or(0, |queue| queue.len()) {
+                0 => format!(" {glyph} Running ({secs:.1}s) · Ctrl-C to stop "),
+                waiting => format!(
+                    " {glyph} Running ({secs:.1}s) · Ctrl-C to stop · {waiting} waiting for the next step "
+                ),
+            },
             Style::default().fg(Color::Yellow),
         )
     } else if !app.pending_images.is_empty() {
@@ -1041,8 +1046,10 @@ pub(super) fn render_composer<'a>(
         0
     };
 
-    let composer = if app.input.is_empty() && !app.is_busy() {
-        let hint = if app.pending_images.is_empty() {
+    let composer = if app.input.is_empty() && app.takes_input() {
+        let hint = if app.is_busy() {
+            "Write to the model while it works…"
+        } else if app.pending_images.is_empty() {
             "Type a request or /help…"
         } else {
             "Add a message for attached image(s), or Enter to send…"
@@ -1068,8 +1075,8 @@ pub(super) fn render_composer<'a>(
     );
     frame.render_widget(composer, area);
 
-    // Position visible terminal cursor inside the composer when idle and no modal is active.
-    if !app.is_busy() && app.modal.is_none() {
+    // Position visible terminal cursor inside the composer when it takes input and no modal is active.
+    if app.takes_input() && app.modal.is_none() {
         let max_col = area.width.saturating_sub(3);
         let max_row = area.height.saturating_sub(3);
         let cx = area.x + 1 + (layout.cursor_col as u16).min(max_col);
@@ -1105,7 +1112,7 @@ pub(super) fn render_footer(frame: &mut Frame<'_>, area: Rect, app: &TuiApp) {
         None if !app.mouse_capture => {
             " Native terminal mouse active · PgUp/PgDn scroll · Alt+M restore wheel · /copy"
         }
-        None if app.is_busy() => " Ctrl-C stop turn · Drag select & copy · PgUp/PgDn scroll",
+        None if app.is_busy() => " Enter send to the running turn · Ctrl-C stop turn · Drag select & copy · PgUp/PgDn scroll",
         None => {
             " Enter send · Shift+Enter newline · Drag copy · /copy · Wheel/PgUp scroll · Alt+M mouse · Ctrl-D quit"
         }

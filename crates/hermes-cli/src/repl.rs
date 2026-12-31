@@ -23,6 +23,10 @@ pub async fn run(home: Option<&Path>, request: ChatRequest) -> Result<u8, String
         no_color,
         term.as_deref(),
     );
+    // A turn that died with its process is back before its session is shown.
+    if let Some(home) = home {
+        hermes_runtime::storage::recover_unfinished_turns(home);
+    }
     let mut state = ReplState::new(home, request, !no_color);
     let mut startup_recap = if let Some(initial_id) = state.session.clone() {
         match ui::load_resumed_session(home, &mut state, &initial_id) {

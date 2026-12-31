@@ -2,7 +2,10 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use clap::Subcommand;
-use hermes_runtime::storage::{migrate_session_copy, SessionStore, TranscriptOptions};
+use hermes_runtime::storage::{
+    backup_sessions, migrate_session_copy, recover_unfinished_turns, SessionStore,
+    TranscriptOptions,
+};
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -39,9 +42,18 @@ pub enum Command {
         #[arg(long, value_name = "PATH")]
         output: PathBuf,
     },
+    /// Copy the session database, also while it is in use.
+    Backup {
+        /// New database file (default: a dated file in the profile's `backups` folder).
+        #[arg(long, value_name = "PATH")]
+        output: Option<PathBuf>,
+    },
 }
 
 pub fn run(home: &Path, command: Command) -> Result<(), String> {
+    if !matches!(command, Command::Migrate { .. }) {
+        recover_unfinished_turns(home);
+    }
     let mut output = io::stdout().lock();
     match command {
         Command::Show {
@@ -121,6 +133,14 @@ pub fn run(home: &Path, command: Command) -> Result<(), String> {
                 .search(&query, limit)
                 .map_err(|error| error.to_string())?;
             serde_json::to_writer(&mut output, &hits)
+        }
+        Command::Backup {
+            output: destination,
+        } => {
+            let made =
+                backup_sessions(home, destination.as_deref()).map_err(|error| error.to_string())?;
+            return writeln!(output, "Session database copied to {}", made.display())
+                .map_err(|error| error.to_string());
         }
         Command::Migrate {
             output: destination,

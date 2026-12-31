@@ -9,14 +9,18 @@ use rusqlite::{params, types::ValueRef, Connection, OpenFlags, OptionalExtension
 use serde::Serialize;
 use serde_json::Value;
 
+mod backup;
 mod compression;
 mod migration;
 pub mod recall;
 mod resume;
+mod unfinished;
 mod write;
+pub use backup::{backup_sessions, backup_sessions_if_due};
 pub use migration::migrate_session_copy;
 #[cfg(target_os = "linux")]
 pub(crate) use migration::{write_verified_snapshot, SnapshotReport};
+pub use unfinished::{recover_unfinished_turns, UnfinishedTurn};
 pub use write::{SessionLease, SessionWriter};
 
 /// Ensure `<profile>/state.db` exists with schema v33 and FTS layout 3 without clobbering.
@@ -66,6 +70,7 @@ pub enum StorageError {
     InvalidMigrationDestination,
     MigrationIntegrity(String),
     InvalidDatabaseFile,
+    DamagedDatabase(String),
     InvalidTurn,
     SessionNotFound(String),
     InvalidCompressionChain,
@@ -101,6 +106,7 @@ impl fmt::Display for StorageError {
             }
             Self::MigrationIntegrity(detail) => write!(f, "migration integrity check failed: {detail}"),
             Self::InvalidDatabaseFile => write!(f, "state.db must be a regular file for writing"),
+            Self::DamagedDatabase(detail) => write!(f, "state.db is damaged: {detail}"),
             Self::InvalidTurn => write!(f, "the completed turn includes an invalid message"),
             Self::SessionNotFound(id) => write!(f, "session {id:?} was not found"),
             Self::InvalidCompressionChain => {

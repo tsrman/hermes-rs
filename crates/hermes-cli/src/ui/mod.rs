@@ -523,6 +523,7 @@ pub enum ParsedStderr {
     ContextCompressed(String),
     IterationLimit(String),
     OutputTruncated(String),
+    UserMessage(String),
     Other(String),
 }
 
@@ -614,9 +615,27 @@ fn split_name_and_extra(raw: &str) -> (String, Option<String>) {
     }
 }
 
+/// Put the steps of the turn that Ctrl-C has just stopped into its session, which the conversation
+/// goes on in. The turn itself must be gone by now. Gives what to tell the person.
+pub fn keep_stopped_turn(home: Option<&Path>, state: &mut ReplState) -> &'static str {
+    let kept = home.map(hermes_runtime::storage::recover_unfinished_turns);
+    // More than one means that another process has died just now: which one is ours is unknown.
+    if let Some([id]) = kept.as_deref() {
+        state.session = Some(id.clone());
+        return "interrupted (the finished steps are saved; /retry asks again)";
+    }
+    "interrupted (the turn is not saved; /retry sends it again)"
+}
+
 pub fn parse_stderr_event(text: &str) -> ParsedStderr {
     if let Some(id) = text.strip_prefix("Session: ") {
         return ParsedStderr::Session(id.to_owned());
+    }
+    if let Some(text) = text
+        .strip_prefix("User message: ")
+        .and_then(|raw| serde_json::from_str(raw).ok())
+    {
+        return ParsedStderr::UserMessage(text);
     }
     if let Some(counts) = text.strip_prefix("Usage: ") {
         if let Some((input, output)) = counts

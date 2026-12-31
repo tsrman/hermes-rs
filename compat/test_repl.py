@@ -5,6 +5,7 @@ import os
 import pty
 import select
 import sqlite3
+import struct
 import subprocess
 import sys
 import termios
@@ -342,6 +343,39 @@ class ReplToolTest(ReplBase):
         result, _ = self.last_tool_result()
         self.assertEqual(result["output"].strip(), str(self.root / "sub"))
 
+    def test_a_message_written_during_a_turn_reaches_the_model_at_its_next_step(self):
+        process, master = self.start("--yolo", "--ui", "tui")
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+        self.wait_for(master, b"Type a request")
+        ask = lambda command: json.dumps(
+            {"path": "x", "content": "", "tool": "terminal", "arguments": {"command": command}}).encode()
+        os.write(master, ask("sleep 3") + b"\r")
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not self.requests():
+            time.sleep(0.05)
+        os.write(master, ask("echo second") + b"\r")
+        self.wait_for(master, b"waiting for the next step")
+        while time.monotonic() < deadline + 10 and len(self.requests()) < 3:
+            self.wait_for(master, b"")
+            time.sleep(0.05)
+        requests = self.requests()
+        self.assertEqual(len(requests), 3, "the message did not join the running turn")
+        self.assertEqual([m["role"] for m in requests[1]["messages"][-3:]], ["assistant", "tool", "user"])
+        self.assertIn("echo second", requests[1]["messages"][-1]["content"])
+        # Ctrl-D does nothing until the turn has ended.
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and process.poll() is None:
+            os.write(master, b"\x04")
+            self.wait_for(master, b"")
+            select.select([master], [], [], 0.3)
+            try:
+                self.transcript.extend(os.read(master, 65536))
+            except OSError:
+                break
+        self.assertEqual(self.finish(process, master), 0)
+        # user, call, result, user, call, result, answer: one turn of one session
+        self.assertEqual([count for _, count in self.sessions()], [7])
+
     def test_exported_env_persists_between_turns_and_resets_on_new(self):
         process, _ = self.start("--yolo", tty=False)
         cmd = lambda c: json.dumps({"path": "x", "content": "", "tool": "terminal", "arguments": {"command": c}})
@@ -391,7 +425,7 @@ class ReplInterruptTest(ReplBase):
             time.sleep(0.05)
         self.assertTrue(self.requests(), "the model never saw the request")
         os.write(master, b"\x03")
-        self.wait_for(master, b"interrupted")
+        self.wait_for(master, b"the finished steps are saved")
         self.wait_for(master, PROMPT, count=2)
         self.assertIsNone(process.poll())
         os.write(master, b"/retry\n")
@@ -400,10 +434,13 @@ class ReplInterruptTest(ReplBase):
             time.sleep(0.05)
         self.assertEqual(len(self.requests()), 2, "/retry did not send the turn again")
         self.assertEqual(self.requests()[1]["messages"][-1]["content"], "this will hang")
+        self.assertIn("was interrupted", self.requests()[1]["messages"][-2]["content"])
         os.write(master, b"\x03")
         self.wait_for(master, PROMPT, count=3)
         os.write(master, b"/exit\n")
         self.assertEqual(self.finish(process, master), 0)
+        # Both stopped turns are in the one session of this conversation.
+        self.assertEqual([count for _, count in self.sessions()], [4])
 
 
 class PinnedSkillsTest(ReplBase):
