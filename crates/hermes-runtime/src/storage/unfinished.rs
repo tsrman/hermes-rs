@@ -274,6 +274,18 @@ mod tests {
         history.messages().iter().map(text).collect()
     }
 
+    impl UnfinishedTurn {
+        /// Through its own handle: on Windows nobody else can read a locked file.
+        fn contents(&self) -> Vec<u8> {
+            let mut slot = self.file.lock().unwrap();
+            let (file, _) = slot.as_mut().unwrap();
+            let mut data = Vec::new();
+            file.rewind().unwrap();
+            file.read_to_end(&mut data).unwrap();
+            data
+        }
+    }
+
     fn files(profile: &Path) -> usize {
         fs::read_dir(profile.join(FOLDER)).map_or(0, Iterator::count)
     }
@@ -322,7 +334,7 @@ mod tests {
         writer.unfinished().unwrap().record(&[question("two")]);
         let file = fs::read_dir(dir.path().join(FOLDER)).unwrap().next();
         let file = file.unwrap().unwrap().path();
-        let copy = fs::read(&file).unwrap();
+        let copy = writer.unfinished().unwrap().contents();
         std::mem::forget(writer); // a killed process does not give its claim back
         fs::remove_file(&file).unwrap();
         // The cut line of a crash in the middle of a write is left out.

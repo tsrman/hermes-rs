@@ -160,6 +160,7 @@ mod tests {
             .query_row("SELECT count(*) FROM sessions", [], |row| row.get(0))
             .unwrap();
         assert_eq!(sessions, 0);
+        drop(copy);
         backup_sessions_if_due(home);
         assert_eq!(copies(home), first, "the copy is fresh");
 
@@ -174,7 +175,8 @@ mod tests {
         let long_ago = std::time::SystemTime::now() - Duration::from_secs(25 * 3600);
         let file = File::options().write(true).open(&first[0]).unwrap();
         file.set_modified(long_ago).unwrap();
-        // The same second would give the same name.
+        drop(file); // Windows renames only a closed file
+                    // The same second would give the same name.
         fs::rename(
             &first[0],
             home.join(FOLDER).join("state-20200110-000000.db"),
