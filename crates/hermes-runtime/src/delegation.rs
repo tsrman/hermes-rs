@@ -818,6 +818,7 @@ async fn run_child_inner(spec: ChildRunSpec<'_>, family: &Family<'_>) -> ChildRu
         // Memory and clarify are off for children; the rest follows the parent.
         memory: None,
         compaction_guard: None,
+        unfinished: None,
         ..**parent
     };
     let auto = delegation.settings.subagent_auto_approve;

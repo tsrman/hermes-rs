@@ -16,12 +16,12 @@ use hermes_runtime::providers::profiles;
 use hermes_runtime::providers::{
     AnthropicProvider, BedrockProvider, OpenAiProvider, Provider, ProviderError, ResponsesProvider,
 };
-use hermes_runtime::storage::SessionWriter;
+use hermes_runtime::storage::{backup_sessions_if_due, SessionWriter};
 use hermes_runtime::tool_policy::ToolPolicy;
 use hermes_runtime::turn::{
-    run_turn, run_turn_keeping_failure, until_cancelled, ApprovalDecision, ApprovalRequest,
-    CompactionGuard, CompactionOutcome, CompactionTrigger, ModelRoute, TurnError, TurnEvent,
-    TurnOptions, TurnOutcome,
+    run_turn_keeping_failure, until_cancelled, ApprovalDecision, ApprovalRequest, CompactionGuard,
+    CompactionOutcome, CompactionTrigger, ModelRoute, TurnError, TurnEvent, TurnOptions,
+    TurnOutcome,
 };
 use hermes_runtime::web_tools::WebSettings;
 use hermes_runtime::BrowserSettings;
@@ -781,6 +781,13 @@ where
         }
         None
     };
+    if let Some(writer) = writer.as_mut() {
+        if let Some(warning) = home.and_then(|home| block_in_place(|| backup_sessions_if_due(home)))
+        {
+            eprintln!("{warning}");
+        }
+        writer.track_turn(&history, root);
+    }
 
     let model = request
         .model_override
@@ -875,6 +882,7 @@ where
         intent_ack_continuation: &request.intent_ack_continuation,
         summarizer: summarizer.as_ref(),
         compaction_guard: None,
+        unfinished: writer.as_ref().and_then(SessionWriter::unfinished),
         terminal_env: Some(&request.terminal_env),
         clarify_timeout_secs: request.clarify_timeout_secs,
     };
@@ -1093,6 +1101,8 @@ where
                     }
                 }
                 *session_history = turn.into_history();
+            } else if let Some(mut w) = writer.take() {
+                w.forget_turn();
             }
             let msg = match err {
                 TurnError::Provider(ProviderError::HttpStatus(code)) => {
@@ -1141,6 +1151,8 @@ pub fn prepare(home: Option<&Path>, mut args: ChatArgs) -> Result<ChatRequest, S
     let mut startup_warnings = Vec::new();
     if args.continue_last {
         let home = home.ok_or("profile root is unavailable")?;
+        // The last session may be one whose turn did not live to be saved.
+        hermes_runtime::storage::recover_unfinished_turns(home);
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
         let store = hermes_runtime::storage::SessionStore::open_read_only(home)
             .map_err(|_| "no saved session to continue".to_owned())?;
@@ -1561,6 +1573,17 @@ where
     let mut history = writer
         .as_mut()
         .map_or_else(Default::default, SessionWriter::take_history);
+    if let Some(writer) = writer.as_mut() {
+        if let Some(warning) = home.and_then(|home| block_in_place(|| backup_sessions_if_due(home)))
+        {
+            if request.events_json {
+                emit(Event::Stdout(json_warning(&warning)));
+            } else {
+                emit(Event::Stderr(format!("Warning: {warning}")));
+            }
+        }
+        writer.track_turn(&history, root);
+    }
     let cache_scope = writer
         .as_ref()
         .and_then(SessionWriter::session_id)
@@ -1675,6 +1698,7 @@ where
         intent_ack_continuation: &request.intent_ack_continuation,
         summarizer: summarizer.as_ref(),
         compaction_guard: guard,
+        unfinished: writer.as_ref().and_then(SessionWriter::unfinished),
         terminal_env: Some(&request.terminal_env),
         clarify_timeout_secs: request.clarify_timeout_secs,
     };
@@ -1747,6 +1771,7 @@ where
     };
 
     let mut receiving = true;
+    let mut failed = None;
     let outcome = {
         let turn = async {
             let mut approve = approve;
@@ -1783,7 +1808,8 @@ where
                 // Output or tool effects from a failed attempt cannot be replayed safely.
                 let mut started = false;
                 let detailed = request.state_scope.is_some() || request.detailed_events;
-                let result = run_turn(
+                failed = None;
+                let result = run_turn_keeping_failure(
                     &primary,
                     &fallbacks,
                     &effective_query,
@@ -1812,6 +1838,7 @@ where
                         }
                     },
                     &mut approve,
+                    &mut failed,
                 )
                 .await;
                 let overflow = matches!(
@@ -1855,7 +1882,40 @@ where
         tokio::pin!(turn);
         loop {
             tokio::select! {
-                result = &mut turn => break result.map_err(|error| match error {
+                result = &mut turn => break result,
+                _ = refresh.tick(), if request.resume.is_some() => {
+                    if let Some(writer) = &writer {
+                        block_in_place(|| writer.refresh()).map_err(|error| error.to_string())?;
+                    }
+                }
+            }
+        }
+    };
+    let outcome = match outcome {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            // The steps before the error have been paid for and may have changed files.
+            if let Some(mut writer) = writer {
+                match failed.filter(|_| error.keeps_turn()) {
+                    Some(turn) => match block_in_place(|| writer.save(&turn, root)) {
+                        Ok(id) if json_mode => {
+                            let mut fields = serde_json::Map::new();
+                            fields.insert("id".into(), serde_json::json!(id));
+                            emit(Event::Stdout(json_event("session", fields)));
+                        }
+                        Ok(id) => {
+                            emit(Event::Stderr(format!("Session: {id}")));
+                        }
+                        Err(error) => {
+                            emit(Event::Stderr(format!(
+                                "Could not save the session: {error}"
+                            )));
+                        }
+                    },
+                    None => writer.forget_turn(),
+                }
+            }
+            return Err(match error {
                     hermes_runtime::turn::TurnError::InvalidIterationSummary => {
                         "Iteration limit reached: the model did not return a text summary (it tried to call another tool or returned empty output). Send a follow-up message or raise agent.max_turns.".into()
                     }
@@ -1867,13 +1927,7 @@ where
                     }
                     TurnError::InvalidCompletion(reason) => format!("turn failed: {reason}"),
                     other => format!("turn failed: {other:?}"),
-                })?,
-                _ = refresh.tick(), if request.resume.is_some() => {
-                    if let Some(writer) = &writer {
-                        block_in_place(|| writer.refresh()).map_err(|error| error.to_string())?;
-                    }
-                }
-            }
+            });
         }
     };
     if !receiving || (!json_mode && !emit(Event::Stdout("\n".into()))) {
@@ -2450,6 +2504,7 @@ pub async fn compress_session(
         intent_ack_continuation: &request.intent_ack_continuation,
         summarizer: summarizer.as_ref(),
         compaction_guard: Some(guard),
+        unfinished: None,
         terminal_env: Some(&request.terminal_env),
         clarify_timeout_secs: request.clarify_timeout_secs,
     };

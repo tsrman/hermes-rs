@@ -52,6 +52,7 @@ pub async fn connect(home: &Path) -> Result<Option<OwnerStream>, String> {
 
 pub async fn serve(home: &Path) -> Result<(), String> {
     let listener = OwnerListener::bind(home).await?;
+    hermes_runtime::storage::recover_unfinished_turns(home);
     eprintln!(
         "Local session owner listening on {}",
         listener.display_address()

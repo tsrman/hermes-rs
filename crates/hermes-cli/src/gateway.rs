@@ -776,6 +776,9 @@ fn validate_api_key(raw: Option<&str>) -> Result<String, String> {
 }
 
 pub async fn serve(home: Option<&Path>, args: RunArgs) -> Result<(), String> {
+    if let Some(home) = home {
+        hermes_runtime::storage::recover_unfinished_turns(home);
+    }
     let settings = load_chat_settings(home)?;
     let api: ApiServerSettings = settings.api_server.clone();
     let tg = settings.telegram.clone();

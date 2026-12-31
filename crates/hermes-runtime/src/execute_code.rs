@@ -3888,6 +3888,7 @@ mod tests {
             compression: None,
             summarizer: None,
             compaction_guard: None,
+            unfinished: None,
             keep_phone_numbers: false,
             stall_guards: true,
             intent_ack_continuation: intent_ack,

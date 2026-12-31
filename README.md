@@ -2,7 +2,7 @@
 
 A fast, standalone Rust implementation of [Hermes Agent](https://github.com/NousResearch/hermes-agent) — a single native CLI binary (`hsr`) with no Python runtime dependency, designed to live cleanly side-by-side with Python `hermes` using `~/.hsr` by default (override with `HSR_HOME` or `HERMES_HOME`) while staying drop-in compatible with existing `~/.hermes` profiles, `config.yaml`, `.env`, `auth.json`, skills, cron jobs, and SQLite `state.db` history.
 
-> Current releases: CLI **`v0.7.80`** (Linux x86_64/arm64 GNU & musl, macOS Apple Silicon & Intel, Windows x64) · Desktop GUI **`gui-v0.7.80`** (standalone `hsr-gui` for Linux GNU/musl & Windows x64; GUI versioning was synchronized with CLI starting at `0.7.14`, up from `gui-v0.4.11`)
+> Current releases: CLI **`v0.7.81`** (Linux x86_64/arm64 GNU & musl, macOS Apple Silicon & Intel, Windows x64) · Desktop GUI **`gui-v0.7.81`** (standalone `hsr-gui` for Linux GNU/musl & Windows x64; GUI versioning was synchronized with CLI starting at `0.7.14`, up from `gui-v0.4.11`)
 
 ## Highlights
 
@@ -41,7 +41,7 @@ Download the archive and `.sha256` checksum for your platform from [Releases](ht
 **Linux / macOS:**
 
 ```bash
-tag=v0.7.80
+tag=v0.7.81
 target=x86_64-unknown-linux-gnu
 archive="hsr-${tag#v}-$target.tar.gz"
 url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
@@ -65,7 +65,7 @@ url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
 **Windows (PowerShell):**
 
 ```powershell
-$Tag = 'v0.7.80'
+$Tag = 'v0.7.81'
 $Archive = "hsr-$($Tag.Substring(1))-x86_64-pc-windows-msvc.zip"
 $Url = "https://github.com/tsrman/hermes-rs/releases/download/$Tag"
 Invoke-WebRequest "$Url/$Archive" -OutFile $Archive
@@ -152,6 +152,18 @@ providers:
 
 An entry applies only when its `base_url` equals the active base URL (a trailing `/` is ignored), so overriding the URL with `--base-url`, `HERMES_BASE_URL` or a different `model.base_url` (for example a logging proxy) disables it. If the entry has a `model`, it must match the active model. Reasoning effort is set with `agent.reasoning_effort`. `hsr` warns at startup, and `hsr doctor` reports, when an `extra_body` is misplaced or not applied; `hsr --version` prints the build.
 
+### Crash Safety and Backups of Sessions
+
+While a turn runs, the question, every model reply and every tool result go to `<profile>/unfinished/` at once. After a crash or a power cut the next start of `hsr` adds that turn to its session, marked as interrupted. Once a day, before a turn, `hsr` also puts a checked copy of `state.db` into `<profile>/backups/` and keeps the last seven; `hsr sessions backup` makes one at any time.
+
+```yaml
+sessions:
+  backup_hours: 24  # 0 turns the copies off
+  backup_keep: 7
+```
+
+To go back to a copy, close every `hsr`, rename `state.db`, `state.db-wal` and `state.db-shm`, and put the copy in place of `state.db`.
+
 ### Python Engine Selection (`execute_code` & `browser_exec`)
 
 By default (`auto`), `execute_code` and `browser_exec` prefer a runnable system Python (`VIRTUAL_ENV`, `CONDA_PREFIX`, or `PATH`; Microsoft Store `WindowsApps` stubs are skipped) and fall back to the built-in RustPython engine only on Windows or Unix builds compiled with `--features embedded-python`.
@@ -194,7 +206,7 @@ Neither setting applies to system Python or `terminal`, which can read whatever 
 | `hsr auth <subcommand>` | Authenticate with OAuth providers (`login`, `status`, `refresh`, `logout`) via PKCE / device code and inspect stored credentials. |
 | `hsr browser <subcommand>` | Connect to, inspect, or disconnect a live local CDP browser session (`connect`, `status`, `disconnect`). |
 | `hsr chat [OPTIONS]` | Interactive REPL/TUI or single-turn `-q` chat (`--ui`, `--model`, `--provider`, `--base-url`, `--save-session`, `--resume`, `--continue`, `--yolo`, `--oneshot`, `--events-json`, `--max-turns`). |
-| `hsr sessions <subcommand>` | Inspect, full-text search, or migrate SQLite `state.db` sessions (`list [--all\|--cwd]`, `show`, `search`, `migrate`; `v1..v32 → v33`). |
+| `hsr sessions <subcommand>` | Inspect, full-text search, back up, or migrate SQLite `state.db` sessions (`list [--all\|--cwd]`, `show`, `search`, `backup`, `migrate`; `v1..v32 → v33`). |
 | `hsr profile <check\|migrate>` | Inspect a profile directory and prepare a verified migration copy (Linux). |
 | `hsr cron <subcommand>` | Manage and execute local scheduled jobs (`list`, `add`, `edit`, `pause`, `resume`, `run`, `cancel`, `remove`, `status`, `runs`, `incidents`, `notepad`, `doctor`, `tick`, `preview`) in the shared `cron/jobs.json` / `executions.db` / `notepad.db` format. |
 | `hsr config set <key> <value>` | Update nested keys in the selected profile's `config.yaml`. |

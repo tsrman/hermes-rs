@@ -77,8 +77,8 @@ class CliTest(unittest.TestCase):
             "test_skill_index_uses_profile_and_opted_in_project_roots": "skill",
             "test_skill_view_resolves_exact_paths_and_refuses_ambiguous_names": "skill",
             "test_cancel_interrupts_pending_provider_request": "stall",
-            "test_a_killed_first_turn_leaves_no_database_and_a_rerun_saves_it": "stall_on_resume",
-            "test_a_killed_resume_leaves_the_session_intact_and_recoverable_after_the_lease_expires": "stall_on_resume",
+            "test_a_killed_first_turn_is_kept_and_a_rerun_saves_its_own": "stall_on_resume",
+            "test_a_killed_resume_keeps_its_question_and_can_be_continued_at_once": "stall_on_resume",
             "test_incomplete_tool_stream_stops_before_dispatch": "partial_tool",
             "test_retries_after_tool_result_without_repeating_tool_call": "tool_retry",
             "test_retries_rate_limit_after_tool_result": "tool_rate_limit",
@@ -88,7 +88,7 @@ class CliTest(unittest.TestCase):
             "test_retries_disconnected_request_before_streaming": "disconnect_once",
             "test_iteration_budget_requests_summary_without_dispatching_more_tools": "iteration_limit",
             "test_rejects_tool_call_in_iteration_summary": "iteration_summary_tool",
-            "test_interrupted_saved_turn_does_not_create_database": "partial_after_tool",
+            "test_a_failed_saved_turn_keeps_its_steps": "partial_after_tool",
             "test_resume_blocks_an_overlapping_turn_and_rejects_a_changed_transcript": "stall_on_resume",
             "test_cancelled_resume_releases_the_lease": "stall_on_resume",
             "test_stall_guards_stub_large_repeat_and_warn_on_third_identical_call": "stall_identical_calls",
@@ -1671,7 +1671,7 @@ class CliTest(unittest.TestCase):
         self.assertEqual(retry.returncode, 0, retry.stderr)
 
     @unittest.skipUnless(os.name == "posix", "requires SIGKILL")
-    def test_a_killed_resume_leaves_the_session_intact_and_recoverable_after_the_lease_expires(self):
+    def test_a_killed_resume_keeps_its_question_and_can_be_continued_at_once(self):
         session, database, process = self.begin_stalled_resume()
         process.kill()
         process.communicate(timeout=5)
@@ -1679,25 +1679,28 @@ class CliTest(unittest.TestCase):
         with sqlite3.connect(database) as db:
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
             self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone(), (4,))
-            # A crash cannot release the lease, so it stays until it expires.
+            # A crash cannot release the lease; the next process does.
             self.assertEqual(db.execute("SELECT count(*) FROM session_turn_leases").fetchone(), (1,))
         with urlopen(self.base + "/release", timeout=5):
             pass
-        blocked, _ = self.chat_with_profile(args=("--resume", session))
-        self.assertEqual(blocked.returncode, 1)
-        self.assertIn("already has an active turn", blocked.stderr)
-        with sqlite3.connect(database) as db:
-            db.execute("UPDATE session_turn_leases SET expires_at = 0")
-        retry, _ = self.chat_with_profile(args=("--resume", session))
+        self.assertEqual(len(list((database.parent / "unfinished").iterdir())), 1)
+        retry, requests = self.chat_with_profile(args=("--resume", session))
         self.assertEqual(retry.returncode, 0, retry.stderr)
         self.assertEqual(retry.stdout, "Ответ модели\n")
+        # The model sees the question of the killed turn, and that it was not answered.
+        sent = [message["content"] for message in requests[-1]["messages"][-3:]]
+        self.assertEqual(sent[0], "hold resume")
+        self.assertIn("was interrupted", sent[1])
+        self.assertEqual(list((database.parent / "unfinished").iterdir()), [])
         with sqlite3.connect(database) as db:
             self.assertEqual(db.execute("PRAGMA integrity_check").fetchone(), ("ok",))
-            self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone(), (6,))
+            self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone(), (8,))
             self.assertEqual(db.execute("SELECT count(*) FROM session_turn_leases").fetchone(), (0,))
+        # The first turn of the day copies the database.
+        self.assertEqual(len(list((database.parent / "backups").glob("state-*.db"))), 1)
 
     @unittest.skipUnless(os.name == "posix", "requires SIGKILL")
-    def test_a_killed_first_turn_leaves_no_database_and_a_rerun_saves_it(self):
+    def test_a_killed_first_turn_is_kept_and_a_rerun_saves_its_own(self):
         home = self.workdir / "hermes"
         env = {"PATH": os.environ.get("PATH", ""), "HERMES_HOME": str(home), "HERMES_API_KEY": "fixture"}
         process = subprocess.Popen(
@@ -1716,6 +1719,10 @@ class CliTest(unittest.TestCase):
         process.kill()
         process.communicate(timeout=5)
         self.assertFalse((home / "state.db").exists())
+        listed = subprocess.run([str(BINARY), "sessions", "list"], cwd=self.workdir, env=env,
+                                capture_output=True, text=True, timeout=45)
+        self.assertIn("hold resume", listed.stdout, listed.stderr)
+        self.assertEqual(len(listed.stdout.splitlines()), 1)
         with urlopen(self.base + "/release", timeout=5):
             pass
         rerun = subprocess.run(
@@ -1756,11 +1763,22 @@ class CliTest(unittest.TestCase):
                               capture_output=True, text=True, timeout=45)
         self.assertIn("Isolatedword", mine.stdout)
 
-    def test_interrupted_saved_turn_does_not_create_database(self):
+    def test_a_failed_saved_turn_keeps_its_steps(self):
         result, requests = self.chat_with_profile(args=("--save-session",))
         self.assertEqual(result.returncode, 1)
         self.assertEqual(requests[1]["messages"][-1]["role"], "tool")
-        self.assertFalse((self.workdir / "hermes" / "state.db").exists())
+        home = self.workdir / "hermes"
+        self.assertIn("Session: ", result.stderr)
+        with sqlite3.connect(home / "state.db") as db:
+            roles = [row[0] for row in db.execute("SELECT role FROM messages ORDER BY id")]
+        self.assertEqual(roles, ["user", "assistant", "tool", "assistant"])
+        self.assertEqual(list((home / "unfinished").iterdir()), [])
+        copied = subprocess.run([str(BINARY), "sessions", "backup", "--output", str(self.workdir / "copy.db")],
+                                cwd=self.workdir, env={"HERMES_HOME": str(home)},
+                                capture_output=True, text=True, timeout=45)
+        self.assertEqual(copied.returncode, 0, copied.stderr)
+        with sqlite3.connect(self.workdir / "copy.db") as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM messages").fetchone(), (4,))
 
     def test_save_session_refuses_unknown_schema_before_request(self):
         home = self.workdir / "hermes"

@@ -1796,6 +1796,8 @@ async fn handle_key_event(
     if ctrl_letter == Some('c') {
         if let Some(handle) = active_handle.take() {
             handle.abort();
+            // Its session is free only when the turn is really gone.
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
             *turn_rx = None;
             app.modal = None;
             if let Some(bg_label) = app.background_status.take() {
@@ -1835,11 +1837,8 @@ async fn handle_key_event(
                     "Turn was already saved to session history; cancelled post-turn cleanup.",
                 );
             } else {
-                TuiApp::push_notice(
-                    state,
-                    NoticeKind::Warn,
-                    "interrupted (the turn is not saved; /retry sends it again)",
-                );
+                let notice = crate::ui::keep_stopped_turn(home, state);
+                TuiApp::push_notice(state, NoticeKind::Warn, notice);
             }
             return None;
         }

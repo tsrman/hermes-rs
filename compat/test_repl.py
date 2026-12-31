@@ -391,7 +391,7 @@ class ReplInterruptTest(ReplBase):
             time.sleep(0.05)
         self.assertTrue(self.requests(), "the model never saw the request")
         os.write(master, b"\x03")
-        self.wait_for(master, b"interrupted")
+        self.wait_for(master, b"the finished steps are saved")
         self.wait_for(master, PROMPT, count=2)
         self.assertIsNone(process.poll())
         os.write(master, b"/retry\n")
@@ -400,10 +400,13 @@ class ReplInterruptTest(ReplBase):
             time.sleep(0.05)
         self.assertEqual(len(self.requests()), 2, "/retry did not send the turn again")
         self.assertEqual(self.requests()[1]["messages"][-1]["content"], "this will hang")
+        self.assertIn("was interrupted", self.requests()[1]["messages"][-2]["content"])
         os.write(master, b"\x03")
         self.wait_for(master, PROMPT, count=3)
         os.write(master, b"/exit\n")
         self.assertEqual(self.finish(process, master), 0)
+        # Both stopped turns are in the one session of this conversation.
+        self.assertEqual([count for _, count in self.sessions()], [4])
 
 
 class PinnedSkillsTest(ReplBase):

@@ -98,6 +98,12 @@ impl ResumeState {
         &self.id
     }
 
+    /// Where the session stood when it was opened, to tell later whether it has moved on.
+    pub(super) fn base(&self) -> Value {
+        let at = &self.revision;
+        json!([at.transcript_revision, at.active_count, at.last_id])
+    }
+
     pub(super) fn model(&self) -> Option<&str> {
         self.revision.model.as_deref()
     }

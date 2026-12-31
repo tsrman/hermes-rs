@@ -23,6 +23,7 @@ use crate::prompt::{load_cli_context, PromptSettings};
 use crate::providers::{Provider, ProviderError};
 use crate::redact::redact_assistant_reply;
 use crate::skills::SkillCatalog;
+use crate::storage::UnfinishedTurn;
 use crate::terminal::{self, TERMINAL};
 use crate::todo_tool::TodoStore;
 use crate::tool_policy::ToolPolicy;
@@ -1343,6 +1344,8 @@ pub struct TurnOptions<'a> {
     /// Shared per-session cooldown and anti-thrash guard across turns (REPL); when `None`, a
     /// turn-local guard still protects mid-turn loops from hammering a failing summarizer.
     pub compaction_guard: Option<&'a Mutex<CompactionGuard>>,
+    /// Where the messages of this turn are kept until it is saved, in case the process dies.
+    pub unfinished: Option<&'a UnfinishedTurn>,
     /// `security.redact_phone_numbers: false`: the stored assistant reply keeps its phone numbers.
     pub keep_phone_numbers: bool,
     /// `agent.stall_guards` (default `true`): identical-call loop notices/stubbing and
@@ -1519,10 +1522,11 @@ impl TurnError {
 }
 
 /// What a stopped turn says where the reply never came.
-const INTERRUPTED_REPLY: &str = "[The previous response was interrupted before it completed.]";
+pub(crate) const INTERRUPTED_REPLY: &str =
+    "[The previous response was interrupted before it completed.]";
 
 /// The result of a tool call that a stopped turn abandoned, or never made.
-fn interrupted_tool_result(name: &str, started: bool) -> String {
+pub(crate) fn interrupted_tool_result(name: &str, started: bool) -> String {
     let what = if started { "abandoned" } else { "skipped" };
     format!("[Tool execution cancelled — {name} was {what}. Turn interrupted]")
 }
@@ -1584,6 +1588,14 @@ where
         with_image_note(query, options.user_images.len())
     };
     messages.push(json!({"role": "user", "content": question}));
+    if let Some(unfinished) = options.unfinished {
+        unfinished.begin(&primary.model, &system_prompt);
+    }
+    let keep = |messages: &[Value]| {
+        if let Some(unfinished) = options.unfinished {
+            unfinished.record(&messages[first_new_message..]);
+        }
+    };
     // What each request carries. It starts as the conversation and differs from it only after a
     // mid-turn compression, which shortens this copy and never the conversation that is saved.
     let mut sent = messages.clone();
@@ -1672,6 +1684,7 @@ where
         }};
     }
     for _ in 0..options.max_turns {
+        keep(&messages);
         if stopped() {
             interrupt!(String::new());
         }
@@ -1963,6 +1976,7 @@ where
                     }
                 }
                 messages.push(json!({"role": "assistant", "content": stored}));
+                keep(&messages);
                 let appended = messages.split_off(first_new_message);
                 messages.remove(0);
                 return Ok(TurnOutcome::Completed(CompletedTurn {
@@ -2006,6 +2020,7 @@ where
                 }
                 on_event(TurnEvent::OutputTruncated);
                 messages.push(json!({"role": "assistant", "content": stored}));
+                keep(&messages);
                 let appended = messages.split_off(first_new_message);
                 messages.remove(0);
                 return Ok(TurnOutcome::Completed(CompletedTurn {
@@ -2061,6 +2076,7 @@ where
         let assistant = json!({"role": "assistant", "content": content, "tool_calls": calls});
         sent.push(assistant.clone());
         messages.push(assistant);
+        keep(&messages);
         let mut attached_images: Vec<Value> = Vec::new();
         for call in result.tool_calls {
             // Every call needs a result, or the stored conversation could not be sent again.
@@ -2358,6 +2374,7 @@ where
             let tool_message = json!({"role": "tool", "tool_call_id": call.id, "content": content});
             sent.push(tool_message.clone());
             messages.push(tool_message);
+            keep(&messages);
             for media_path in &tool_media_paths {
                 let path_str = media_path.to_string_lossy();
                 if !path_str.is_empty() {
@@ -2440,6 +2457,7 @@ where
     on_event(TurnEvent::IterationLimit(options.max_turns));
     // H4: send the synthetic summary prompt to the provider without persisting it as a fake user
     // turn in `messages` / `state.db`.
+    keep(&messages);
     sent.push(json!({"role": "user", "content": ITERATION_SUMMARY_REQUEST}));
     let summary_stripped =
         if model_rejects_images(options.state_scope, route) && messages_have_image_url(&sent) {

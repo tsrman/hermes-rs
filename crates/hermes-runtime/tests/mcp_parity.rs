@@ -613,6 +613,7 @@ async fn deferred_mcp_tools_work_through_tool_search_and_per_server_approval() {
         compression: None,
         summarizer: None,
         compaction_guard: None,
+        unfinished: None,
         keep_phone_numbers: false,
         stall_guards: true,
         intent_ack_continuation: &ack,
