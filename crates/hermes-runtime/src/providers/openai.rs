@@ -141,15 +141,15 @@ impl OpenAiProvider {
                         });
                     }
                     if status != 400 {
-                        return Err(ProviderError::HttpStatus(status));
+                        return Err(super::status_error(status, &body_bytes));
                     }
                     let Some(current) = get_request_reasoning_effort(request) else {
-                        return Err(ProviderError::HttpStatus(400));
+                        return Err(super::status_error(400, &body_bytes));
                     };
                     let Some(supported) =
                         crate::reasoning::parse_reasoning_rejection_supported_levels(&body_bytes)
                     else {
-                        return Err(ProviderError::HttpStatus(400));
+                        return Err(super::status_error(400, &body_bytes));
                     };
                     if !retried_clamp {
                         if let Some(clamped) =
@@ -179,7 +179,7 @@ impl OpenAiProvider {
                         retried_drop = true;
                         continue;
                     }
-                    return Err(ProviderError::HttpStatus(400));
+                    return Err(super::status_error(400, &body_bytes));
                 }
             }
         }
@@ -539,34 +539,35 @@ async fn open_stream_bytes_or_400_body(
                 if response.status().is_success() {
                     return Ok(response);
                 }
-                let retryable = match status {
-                    429 if !last_attempt => is_transient_rate_limit(response)
+                match status {
+                    429 if !last_attempt => wait_out_rate_limit(response)
                         .await
                         .map_err(StreamOpenFailure::Provider)?,
                     400 | 422 => {
                         let Some(bytes) = read_error_body(response).await else {
-                            return Err(StreamOpenFailure::Provider(ProviderError::HttpStatus(
-                                status,
+                            return Err(StreamOpenFailure::Provider(super::status_error(
+                                status, b"",
                             )));
                         };
                         return Err(StreamOpenFailure::BadRequestBody(status, bytes));
                     }
                     413 => {
+                        let bytes = read_error_body(response).await.unwrap_or_default();
                         return Err(StreamOpenFailure::Provider(
-                            if is_context_overflow(response).await {
+                            if context_overflow_body(&bytes) {
                                 ProviderError::ContextOverflow
                             } else {
-                                ProviderError::HttpStatus(413)
+                                super::status_error(413, &bytes)
                             },
                         ));
                     }
-                    500 | 502 | 503 | 504 | 529 => !last_attempt,
-                    _ => false,
-                };
-                if !retryable {
-                    return Err(StreamOpenFailure::Provider(ProviderError::HttpStatus(
-                        status,
-                    )));
+                    500 | 502 | 503 | 504 | 529 if !last_attempt => {}
+                    _ => {
+                        let bytes = read_error_body(response).await.unwrap_or_default();
+                        return Err(StreamOpenFailure::Provider(super::status_error(
+                            status, &bytes,
+                        )));
+                    }
                 }
                 delay
             }
@@ -634,8 +635,8 @@ pub(super) async fn open_stream_bytes(
                 if response.status().is_success() {
                     return Ok(response);
                 }
-                let retryable = match status {
-                    429 if !last_attempt => is_transient_rate_limit(response).await?,
+                match status {
+                    429 if !last_attempt => wait_out_rate_limit(response).await?,
                     400 | 413 | 422 => {
                         let bytes = read_error_body(response).await.unwrap_or_default();
                         if matches!(status, 400 | 413) && context_overflow_body(&bytes) {
@@ -648,13 +649,13 @@ pub(super) async fn open_stream_bytes(
                                 message: super::extract_error_message(&bytes),
                             });
                         }
-                        return Err(ProviderError::HttpStatus(status));
+                        return Err(super::status_error(status, &bytes));
                     }
-                    500 | 502 | 503 | 504 | 529 => !last_attempt,
-                    _ => false,
-                };
-                if !retryable {
-                    return Err(ProviderError::HttpStatus(status));
+                    500 | 502 | 503 | 504 | 529 if !last_attempt => {}
+                    _ => {
+                        let bytes = read_error_body(response).await.unwrap_or_default();
+                        return Err(super::status_error(status, &bytes));
+                    }
                 }
                 delay
             }
@@ -733,19 +734,6 @@ pub(super) fn endpoint_url(base_url: &str, suffix: &str) -> Result<String, Provi
     Ok(endpoint.to_string())
 }
 
-/// Whether a 400 or 413 error body reports a prompt larger than the context window.
-async fn is_context_overflow(mut response: reqwest::Response) -> bool {
-    const MAX_ERROR_BYTES: usize = 65_536;
-    let mut body = Vec::new();
-    while let Ok(Some(chunk)) = response.chunk().await {
-        if body.len().saturating_add(chunk.len()) > MAX_ERROR_BYTES {
-            return false;
-        }
-        body.extend_from_slice(&chunk);
-    }
-    context_overflow_body(&body)
-}
-
 pub(super) fn context_overflow_body(body: &[u8]) -> bool {
     let Ok(error) = serde_json::from_slice::<Value>(body) else {
         return false;
@@ -774,27 +762,25 @@ pub(super) fn context_overflow_body(body: &[u8]) -> bool {
         || error.pointer("/error/type").and_then(Value::as_str) == Some("request_too_large")
 }
 
-/// Whether a 429 may pass by itself. Gateways word it in many ways, so only an answer that says
-/// the money or a long quota has run out is final.
-pub(super) async fn is_transient_rate_limit(
-    mut response: reqwest::Response,
-) -> Result<bool, ProviderError> {
-    const MAX_ERROR_BYTES: usize = 65_536;
+/// `Ok` when a 429 may pass by itself, otherwise the error to end with.
+async fn wait_out_rate_limit(response: reqwest::Response) -> Result<(), ProviderError> {
     let has_reset_header = ["retry-after", "x-ratelimit-reset"].iter().any(|name| {
         response
             .headers()
             .get(*name)
             .is_some_and(|value| !value.is_empty())
     });
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(ProviderError::Http)? {
-        if body.len().saturating_add(chunk.len()) > MAX_ERROR_BYTES {
-            return Ok(false);
-        }
-        body.extend_from_slice(&chunk);
+    match read_error_body(response).await {
+        Some(body) if is_transient_rate_limit(&body, has_reset_header) => Ok(()),
+        body => Err(super::status_error(429, &body.unwrap_or_default())),
     }
-    let error = serde_json::from_slice::<Value>(&body)
-        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&body).into_owned()));
+}
+
+/// Whether a 429 may pass by itself. Gateways word it in many ways, so only an answer that says
+/// the money or a long quota has run out is final.
+fn is_transient_rate_limit(body: &[u8], has_reset_header: bool) -> bool {
+    let error = serde_json::from_slice::<Value>(body)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(body).into_owned()));
     let code = error
         .pointer("/error/code")
         .or_else(|| error.get("code"))
@@ -819,7 +805,7 @@ pub(super) async fn is_transient_rate_limit(
         "insufficient_credits_for_paid_model",
     ];
     if billing_codes.contains(&code.as_str()) {
-        return Ok(false);
+        return false;
     }
     let message = error
         .pointer("/error/message")
@@ -871,10 +857,10 @@ pub(super) async fn is_transient_rate_limit(
     let has_reset = has_reset_header
         || has_reset_field
         || reset_words.iter().any(|word| message.contains(word));
-    Ok(has_reset
+    has_reset
         || !billing_signals
             .iter()
-            .any(|signal| message.contains(signal)))
+            .any(|signal| message.contains(signal))
 }
 
 #[cfg(test)]

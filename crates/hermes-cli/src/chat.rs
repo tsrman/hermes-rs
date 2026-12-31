@@ -1112,8 +1112,11 @@ where
                 w.forget_turn();
             }
             let msg = match err {
-                TurnError::Provider(ProviderError::HttpStatus(code)) => {
+                TurnError::Provider(ProviderError::HttpStatus(code, text)) if text.is_empty() => {
                     format!("provider error: upstream_error {code}")
+                }
+                TurnError::Provider(ProviderError::HttpStatus(code, text)) => {
+                    format!("provider error: upstream_error {code}: {text}")
                 }
                 TurnError::Provider(ProviderError::ImageInputUnsupported { message }) => {
                     format!("provider error: {message}")
@@ -1903,6 +1906,11 @@ where
     let outcome = match outcome {
         Ok(outcome) => outcome,
         Err(error) => {
+            // A resumed session keeps its own model, which may not be the configured one.
+            let asked = failed
+                .as_ref()
+                .map(|turn| format!(" for model {:?}", turn.model()))
+                .unwrap_or_default();
             // The steps before the error have been paid for and may have changed files.
             if let Some(mut writer) = writer {
                 match failed.filter(|_| error.keeps_turn()) {
@@ -1935,6 +1943,12 @@ where
                         format!("provider error: {message}")
                     }
                     TurnError::InvalidCompletion(reason) => format!("turn failed: {reason}"),
+                    TurnError::Provider(ProviderError::HttpStatus(code, text)) if text.is_empty() => {
+                        format!("turn failed: the model server answered HTTP {code}{asked}")
+                    }
+                    TurnError::Provider(ProviderError::HttpStatus(code, text)) => {
+                        format!("turn failed: the model server answered HTTP {code}{asked}: {text}")
+                    }
                     other => format!("turn failed: {other:?}"),
             });
         }

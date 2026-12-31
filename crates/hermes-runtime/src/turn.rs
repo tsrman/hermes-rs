@@ -97,6 +97,11 @@ pub struct CompletedTurn {
 }
 
 impl CompletedTurn {
+    /// The model that answered, or that was asked last.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     /// Provider requests the turn made: one per assistant message.
     pub(crate) fn assistant_messages(&self) -> usize {
         self.messages
@@ -178,7 +183,7 @@ const MAX_INTERRUPTIONS: u64 = 2;
 
 fn is_timeout_provider_error(error: &ProviderError) -> bool {
     matches!(error, ProviderError::Http(err) if err.is_timeout())
-        || matches!(error, ProviderError::HttpStatus(408 | 429 | 502 | 504))
+        || matches!(error, ProviderError::HttpStatus(408 | 429 | 502 | 504, _))
 }
 
 impl TurnHistory {
@@ -817,7 +822,7 @@ fn is_possible_image_rejection(error: &ProviderError) -> bool {
     matches!(
         error,
         ProviderError::ImageInputUnsupported { .. }
-            | ProviderError::HttpStatus(400 | 422)
+            | ProviderError::HttpStatus(400 | 422, _)
             | ProviderError::Upstream { rejected: true, .. }
     )
 }
@@ -1518,7 +1523,7 @@ impl TurnError {
                 ProviderError::InvalidRequest
                     | ProviderError::ContextOverflow
                     | ProviderError::ImageInputUnsupported { .. }
-                    | ProviderError::HttpStatus(400 | 413 | 422)
+                    | ProviderError::HttpStatus(400 | 413 | 422, _)
                     | ProviderError::Upstream { rejected: true, .. }
             )
         )

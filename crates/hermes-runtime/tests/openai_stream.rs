@@ -142,7 +142,7 @@ async fn stops_after_three_server_errors() {
     let result = provider
         .complete(&json!({"model":"test", "messages":[]}), |_| {})
         .await;
-    assert!(matches!(result, Err(ProviderError::HttpStatus(503))));
+    assert!(matches!(result, Err(ProviderError::HttpStatus(503, _))));
     handle.join().unwrap();
 }
 
@@ -199,7 +199,7 @@ async fn reports_rate_limit_status() {
     let result = provider
         .complete(&json!({"model":"test", "messages":[]}), |_| {})
         .await;
-    assert!(matches!(result, Err(ProviderError::HttpStatus(429))));
+    assert!(matches!(result, Err(ProviderError::HttpStatus(429, _))));
     handle.join().unwrap();
 }
 
@@ -283,7 +283,7 @@ async fn does_not_retry_exhausted_quota_even_with_retry_after() {
     let result = provider
         .complete(&json!({"model":"test", "messages":[]}), |_| {})
         .await;
-    assert!(matches!(result, Err(ProviderError::HttpStatus(429))));
+    assert!(matches!(result, Err(ProviderError::HttpStatus(429, _))));
     handle.join().unwrap();
 }
 
@@ -299,7 +299,7 @@ async fn does_not_retry_daily_quota_wall() {
     let result = provider
         .complete(&json!({"model":"test", "messages":[]}), |_| {})
         .await;
-    assert!(matches!(result, Err(ProviderError::HttpStatus(429))));
+    assert!(matches!(result, Err(ProviderError::HttpStatus(429, _))));
     handle.join().unwrap();
 }
 
@@ -312,7 +312,7 @@ async fn does_not_retry_invalid_request() {
     let result = provider
         .complete(&json!({"model":"test", "messages":[]}), |_| {})
         .await;
-    assert!(matches!(result, Err(ProviderError::HttpStatus(400))));
+    assert!(matches!(result, Err(ProviderError::HttpStatus(400, _))));
     handle.join().unwrap();
 }
 

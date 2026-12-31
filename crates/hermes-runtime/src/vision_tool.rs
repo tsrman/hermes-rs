@@ -604,7 +604,7 @@ pub(crate) async fn execute(
             request["reasoning_effort"] = json!("none");
         }
         let mut answer = route.provider.complete(&request, |_| {}).await;
-        if let (true, Err(crate::providers::ProviderError::HttpStatus(400 | 422))) =
+        if let (true, Err(crate::providers::ProviderError::HttpStatus(400 | 422, _))) =
             (quick, &answer)
         {
             request

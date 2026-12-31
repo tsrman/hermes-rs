@@ -1763,6 +1763,41 @@ class CliTest(unittest.TestCase):
                               capture_output=True, text=True, timeout=45)
         self.assertIn("Isolatedword", mine.stdout)
 
+    def test_a_refused_request_shows_what_the_server_said_and_the_model(self):
+        answers = [(404, b'{"error":{"message":"No endpoints found that support tool use, key sk-proj-abcdefghijklmnopqrstuvwxyz123456"}}'),
+                   (403, b"<html><body>Forbidden by proxy</body></html>")]
+
+        class Refusing(BaseHTTPRequestHandler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["content-length"]))
+                status, body = answers[0]
+                self.send_response(status)
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Refusing)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        run = lambda: subprocess.run(
+            [str(BINARY), "chat", "--oneshot", "-q", "hi", "--model", "vendor/some-model",
+             "--base-url", f"http://127.0.0.1:{server.server_port}/v1"],
+            cwd=self.workdir, capture_output=True, text=True, timeout=45,
+            env={"HERMES_HOME": str(self.workdir / "hermes"), "HERMES_API_KEY": "fixture"})
+        refused = run()
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn('answered HTTP 404 for model "vendor/some-model": No endpoints found that support tool use',
+                      refused.stderr)
+        self.assertNotIn("sk-proj-abcdefghijklmnopqrstuvwxyz123456", refused.stderr)
+        answers.pop(0)
+        page = run()
+        self.assertIn('answered HTTP 403 for model "vendor/some-model"', page.stderr)
+        self.assertNotIn("html", page.stderr)
+
     def test_a_failed_saved_turn_keeps_its_steps(self):
         result, requests = self.chat_with_profile(args=("--save-session",))
         self.assertEqual(result.returncode, 1)

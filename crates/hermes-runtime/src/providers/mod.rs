@@ -14,7 +14,8 @@ use hermes_core::sse::SseError;
 pub enum ProviderError {
     InvalidRequest,
     Http(reqwest::Error),
-    HttpStatus(u16),
+    /// The status and what the server said about it, masked and bounded; empty when nothing useful.
+    HttpStatus(u16, String),
     InvalidEvent,
     InvalidSse(SseError),
     IncompleteStream,
@@ -36,6 +37,22 @@ pub enum ProviderError {
 }
 
 const MAX_UPSTREAM_MESSAGE: usize = 500;
+
+fn shorten_first_line(message: &str) -> String {
+    let first_line = message.lines().next().unwrap_or(message).trim();
+    let mut shortened: String = first_line.chars().take(120).collect();
+    if first_line.chars().count() > 120 {
+        shortened.push('…');
+    }
+    shortened
+}
+
+/// The error of a refused request, with the server's own words. A web page says nothing useful.
+pub(super) fn status_error(status: u16, body: &[u8]) -> ProviderError {
+    let message = extract_error_message(body);
+    let page = message.starts_with('<');
+    ProviderError::HttpStatus(status, if page { String::new() } else { message })
+}
 
 /// Extract a bounded, redacted error message string from an HTTP error body (JSON or plain text).
 pub(super) fn extract_error_message(body: &[u8]) -> String {
@@ -243,7 +260,7 @@ impl ProviderError {
             Self::Http(error) => {
                 error.is_connect() || error.is_timeout() || error.is_request() || error.is_body()
             }
-            Self::HttpStatus(status) => matches!(status, 401..=404 | 429 | 500..=599),
+            Self::HttpStatus(status, _) => matches!(status, 401..=404 | 429 | 500..=599),
             Self::Upstream { fallback, .. } => *fallback,
             _ => false,
         }
@@ -265,17 +282,16 @@ impl ProviderError {
             Self::Http(error) if error.is_timeout() => "request timed out".to_owned(),
             Self::Http(error) if error.is_connect() => "connection failed".to_owned(),
             Self::Http(_) => "network error".to_owned(),
-            Self::HttpStatus(status) => format!("HTTP {status}"),
+            Self::HttpStatus(status, message) if message.is_empty() => format!("HTTP {status}"),
+            Self::HttpStatus(status, message) => {
+                format!("HTTP {status}: {}", shorten_first_line(message))
+            }
             Self::InvalidSse(SseError::EventTooLarge) => "SSE event exceeded size limit".to_owned(),
             Self::IncompleteStream | Self::InvalidSse(_) => "stream interrupted".to_owned(),
             Self::ContextOverflow => "context window exceeded".to_owned(),
             Self::ImageInputUnsupported { .. } => "model does not support image inputs".to_owned(),
             Self::Upstream { message, .. } => {
-                let first_line = message.lines().next().unwrap_or(message).trim();
-                let mut shortened: String = first_line.chars().take(120).collect();
-                if first_line.chars().count() > 120 {
-                    shortened.push('…');
-                }
+                let shortened = shorten_first_line(message);
                 if shortened.is_empty() {
                     "upstream error".to_owned()
                 } else {
