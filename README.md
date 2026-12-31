@@ -8,7 +8,7 @@ A fast, standalone Rust implementation of [Hermes Agent](https://github.com/Nous
 
 - **Zero-dependency native binary**: Fast startup, low memory footprint, and static musl builds for Linux containers without Python.
 - **Interactive terminal UX**:
-  - **Full-screen TUI mode** (default on TTY, or `--ui tui` / `/ui tui`): header status bar (profile, model, context usage), scrollable Markdown feed, tool cards, command palette, multiline composer with persisted Up/Down history, and interactive approval, clarify, and `/sessions` picker modals.
+  - **Full-screen TUI mode** (default on TTY, or `--ui tui` / `/ui tui`): header status bar (profile, model, context usage), scrollable Markdown feed, tool cards, command palette, multiline composer that also takes messages for the model while a turn runs, with persisted Up/Down history, and interactive approval, clarify, and `/sessions` picker modals.
   - **Inline mode** (`--ui inline` or `/ui inline`): streaming Markdown with syntax highlighting, live tool badges and spinners, `/` slash-command autocompletion, and native terminal scrollback.
   - **Plain & JSON modes**: automatic plain fallback for pipes/`NO_COLOR`, plus versioned NDJSON streaming via `--events-json` for programmatic integrations.
 - **Drop-in profile & database compatibility**:

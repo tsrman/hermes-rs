@@ -273,6 +273,9 @@ pub fn write_stdout_line(line: &str) {
     let _ = output.flush();
 }
 
+/// Messages for the running turn, taken before its next request to the model.
+pub type UserQueue = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
 #[derive(Clone, Deserialize, Serialize)]
 pub struct ChatRequest {
     /// Images of the question, as canonical `image_url` parts (HTTP API).
@@ -290,6 +293,9 @@ pub struct ChatRequest {
     startup_warnings: Vec<String>,
     #[serde(default)]
     state_scope: Option<String>,
+    /// What the person writes while the turn runs.
+    #[serde(skip)]
+    user_queue: Option<UserQueue>,
     /// Origin tag recorded in `state.db` (`"api_server"`, `"telegram"`, `"discord"`,
     /// `"slack"`, `"acp"`, or `None` for `"cli"`).
     #[serde(default)]
@@ -853,6 +859,7 @@ where
         delegate_depth: 0,
         cancel_flag: Some(cancel_flag),
         steer_queue: None,
+        user_queue: None,
         prefill: (!request.prefill.is_empty()).then_some(request.prefill.as_slice()),
         state_scope: request.state_scope.as_deref(),
         approval_policy: Some(&approval_policy),
@@ -1384,6 +1391,7 @@ pub fn prepare(home: Option<&Path>, mut args: ChatArgs) -> Result<ChatRequest, S
         terminal_osc: settings.terminal_osc,
         startup_warnings,
         state_scope: None,
+        user_queue: None,
         session_source: None,
         detailed_events: false,
         prefill,
@@ -1669,6 +1677,7 @@ where
         delegate_depth: 0,
         cancel_flag,
         steer_queue: None,
+        user_queue: request.user_queue.as_deref(),
         prefill: (!request.prefill.is_empty()).then_some(request.prefill.as_slice()),
         state_scope: request.state_scope.as_deref(),
         approval_policy: request.approval_policy.as_deref(),
@@ -2111,6 +2120,10 @@ fn format_json_event(event: TurnEvent<'_>) -> Event {
             fields.insert("limit".into(), serde_json::json!(limit));
             json_event("iteration_limit", fields)
         }
+        TurnEvent::UserMessage(text) => {
+            fields.insert("text".into(), serde_json::json!(text));
+            json_event("user_message", fields)
+        }
         TurnEvent::OutputTruncated => {
             fields.insert("reason".into(), serde_json::json!("length"));
             json_event("output_truncated", fields)
@@ -2183,6 +2196,9 @@ fn format_event(event: TurnEvent<'_>, detailed: bool) -> Event {
         TurnEvent::IterationLimit(limit) => Event::Stderr(format!(
             "Iteration limit reached ({limit}). Requesting summary."
         )),
+        TurnEvent::UserMessage(text) => {
+            Event::Stderr(format!("User message: {}", serde_json::json!(text)))
+        }
         TurnEvent::OutputTruncated => Event::Stderr(
             "Response truncated: model reached its max_tokens output limit. Send \"continue\" or raise max_tokens."
                 .into(),
@@ -2295,6 +2311,11 @@ impl ChatRequest {
         self.state_scope = Some(scope.to_owned());
         self.resume = session.map(str::to_owned);
         self.save_session = session.is_none();
+        self
+    }
+
+    pub fn with_user_queue(mut self, queue: UserQueue) -> Self {
+        self.user_queue = Some(queue);
         self
     }
 
@@ -2475,6 +2496,7 @@ pub async fn compress_session(
         delegate_depth: 0,
         cancel_flag: None,
         steer_queue: None,
+        user_queue: None,
         prefill: None,
         state_scope: request.state_scope.as_deref(),
         approval_policy: request.approval_policy.as_deref(),

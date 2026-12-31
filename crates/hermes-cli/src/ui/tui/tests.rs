@@ -2038,3 +2038,59 @@ fn tui_renders_cyrillic_markdown_table_with_aligned_box_borders() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_message_written_during_a_turn_waits_for_the_model_or_comes_back() {
+    let mut state = sample_state();
+    let mut app = TuiApp::new();
+    app.turn_started = Some(Instant::now());
+    let mut handle = Some(tokio::spawn(std::future::pending::<()>()));
+    let (_tx, rx) = mpsc::unbounded_channel();
+    let mut turn_rx = Some(rx);
+    let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    macro_rules! press {
+        ($key:expr) => {
+            handle_key_event(&mut app, &mut state, None, $key, &mut handle, &mut turn_rx).await
+        };
+    }
+    for letter in "/new".chars() {
+        press!(plain(KeyCode::Char(letter)));
+    }
+    assert!(press!(plain(KeyCode::Enter)).is_none());
+    assert_eq!(app.input, "/new", "a command stays until the turn ends");
+    for _ in 0..4 {
+        press!(plain(KeyCode::Backspace));
+    }
+    for letter in "in Russian".chars() {
+        press!(plain(KeyCode::Char(letter)));
+    }
+    assert!(press!(plain(KeyCode::Enter)).is_none());
+    assert_eq!(app.input, "");
+    assert_eq!(*app.user_queue.lock().unwrap(), ["in Russian"]);
+    let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+    terminal.draw(|f| render_frame(f, &app, &state)).unwrap();
+    let screen = buffer_text(&terminal);
+    assert!(screen.contains("1 waiting for the next step"), "{screen}");
+
+    // An approval that opens while the person types does not take the letter for its answer.
+    let (reply, mut answer) = oneshot::channel();
+    press!(plain(KeyCode::Char('d')));
+    let request = ApprovalRequest {
+        action: ApprovalAction::RunCommand,
+        target: "/tmp/work".into(),
+        content: "rm -rf build".into(),
+        timeout_secs: 60,
+        argv: None,
+    };
+    open_modal(&mut app, request, reply);
+    press!(plain(KeyCode::Char('y')));
+    press!(plain(KeyCode::Enter));
+    assert!(app.modal.is_some() && answer.try_recv().is_err());
+    app.last_typed_at = Instant::now().checked_sub(TYPING_PAUSE);
+    press!(plain(KeyCode::Char('y')));
+    assert!(app.modal.is_none() && answer.try_recv().is_ok());
+
+    press!(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+    assert_eq!(app.input, "in Russian\n\nd", "nothing written is lost");
+    assert!(app.user_queue.lock().unwrap().is_empty() && !app.is_busy());
+}

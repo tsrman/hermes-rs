@@ -523,6 +523,7 @@ pub enum ParsedStderr {
     ContextCompressed(String),
     IterationLimit(String),
     OutputTruncated(String),
+    UserMessage(String),
     Other(String),
 }
 
@@ -629,6 +630,12 @@ pub fn keep_stopped_turn(home: Option<&Path>, state: &mut ReplState) -> &'static
 pub fn parse_stderr_event(text: &str) -> ParsedStderr {
     if let Some(id) = text.strip_prefix("Session: ") {
         return ParsedStderr::Session(id.to_owned());
+    }
+    if let Some(text) = text
+        .strip_prefix("User message: ")
+        .and_then(|raw| serde_json::from_str(raw).ok())
+    {
+        return ParsedStderr::UserMessage(text);
     }
     if let Some(counts) = text.strip_prefix("Usage: ") {
         if let Some((input, output)) = counts

@@ -628,6 +628,7 @@ async fn deferred_mcp_tools_work_through_tool_search_and_per_server_approval() {
         delegate_depth: 0,
         cancel_flag: None,
         steer_queue: None,
+        user_queue: None,
         prefill: None,
         state_scope: None,
         approval_policy: Some(&approval_policy),

@@ -1266,6 +1266,8 @@ pub async fn run(
                                     }
                                     output_open
                                 }
+                                // Nothing can be written here while a turn runs.
+                                ParsedStderr::UserMessage(_) => output_open,
                                 ParsedStderr::Other(msg) => {
                                     sp_for_events.pause_and_clear();
                                     output_open = chat::display(Event::Stderr(msg)).is_ok();

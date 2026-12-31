@@ -1292,6 +1292,8 @@ pub enum TurnEvent<'a> {
     /// The model stopped with `finish_reason == "length"` (reached its `max_tokens` output limit)
     /// and the partial text response was saved as-is.
     OutputTruncated,
+    /// The model gets this message, which the person wrote while the turn was running.
+    UserMessage(&'a str),
     /// The provider rejected the request as too large and the earlier steps of this turn were
     /// replaced by a summary; the request is sent again.
     ContextSqueezed,
@@ -1377,6 +1379,8 @@ pub struct TurnOptions<'a> {
     pub cancel_flag: Option<&'a std::sync::atomic::AtomicBool>,
     /// Live steering messages appended to the next tool result (used by `delegate_task` `steer`).
     pub steer_queue: Option<&'a Mutex<Vec<String>>>,
+    /// What the person writes during the turn; the next request takes it as their message.
+    pub user_queue: Option<&'a Mutex<Vec<String>>>,
     /// Messages sent after the system prompt on every request (`prefill_messages_file`).
     pub prefill: Option<&'a [Value]>,
     /// Keeps the working directory, background processes and Python kernel of an interactive
@@ -1687,6 +1691,18 @@ where
         keep(&messages);
         if stopped() {
             interrupt!(String::new());
+        }
+        // Not before the first step: a turn that starts over would lose it.
+        let begun = messages.len() > first_new_message + 1;
+        if let Some(queue) = options.user_queue.filter(|_| begun) {
+            let written = std::mem::take(&mut *queue.lock().unwrap_or_else(|p| p.into_inner()));
+            for text in written {
+                on_event(TurnEvent::UserMessage(&text));
+                let message = json!({"role": "user", "content": text});
+                sent.push(message.clone());
+                messages.push(message);
+            }
+            keep(&messages);
         }
         let mut interruptions = 0;
         let mut stripped_images_this_step = false;

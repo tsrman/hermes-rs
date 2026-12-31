@@ -3903,6 +3903,7 @@ mod tests {
             delegate_depth: 0,
             cancel_flag: None,
             steer_queue: None,
+            user_queue: None,
             prefill: None,
             state_scope: None,
             approval_policy: None,

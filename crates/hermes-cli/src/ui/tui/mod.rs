@@ -260,6 +260,8 @@ pub(super) struct PaletteEntry {
 }
 
 const MAX_EVENTS_PER_FRAME: usize = 64;
+/// How long the keyboard must rest before keys answer a question that opened during typing.
+const TYPING_PAUSE: Duration = Duration::from_secs(1);
 const MAX_TURN_EVENTS_PER_FRAME: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd)]
@@ -386,6 +388,10 @@ pub struct TuiApp {
     pub(super) turn_saved_session: Option<String>,
     pub(super) turn_usage: Option<(u64, u64)>,
     pub(super) turn_query: Option<String>,
+    /// Messages written during the turn that the model has not got yet.
+    pub(super) user_queue: chat::UserQueue,
+    /// When the last key went into the composer during a turn.
+    pub(super) last_typed_at: Option<Instant>,
     pub(super) last_listed_sessions: Vec<String>,
     pub(super) modal: Option<ActiveModal>,
     pub(super) should_exit: Option<UiOutcome>,
@@ -424,6 +430,8 @@ impl TuiApp {
             turn_saved_session: None,
             turn_usage: None,
             turn_query: None,
+            user_queue: Default::default(),
+            last_typed_at: None,
             last_listed_sessions: Vec::new(),
             modal: None,
             should_exit: None,
@@ -440,6 +448,54 @@ impl TuiApp {
 
     pub fn is_busy(&self) -> bool {
         self.turn_started.is_some() || self.background_status.is_some()
+    }
+
+    /// The composer is closed only while a command such as `/compress` works: during a turn it
+    /// takes messages for the model.
+    pub(super) fn takes_input(&self) -> bool {
+        self.background_status.is_none()
+    }
+
+    pub(super) fn take_queued(&self) -> Vec<String> {
+        std::mem::take(&mut *self.user_queue.lock().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// Put what the model did not get back into the composer, before what is being written there.
+    pub(super) fn return_queued(&mut self) {
+        let mut texts = self.take_queued();
+        if texts.is_empty() {
+            return;
+        }
+        if !self.input.trim().is_empty() {
+            texts.push(std::mem::take(&mut self.input));
+        }
+        self.input = texts.join("\n\n");
+        self.cursor = self.input.len();
+        self.clear_input_selection();
+    }
+
+    /// Enter during a turn: the message waits for the model's next step.
+    fn queue_message(&mut self, state: &mut ReplState, home: Option<&Path>) {
+        let text = self.input.trim().to_owned();
+        if !self.pending_images.is_empty() || text.contains("data:image/") {
+            self.set_copy_status(true, "Images can be sent when the turn has ended");
+            return;
+        }
+        if text.is_empty() {
+            return;
+        }
+        if text.starts_with(['/', '!']) && !text.contains('\n') {
+            self.set_copy_status(true, "Commands can be used when the turn has ended");
+            return;
+        }
+        record_prompt_history_for_project(home, Some(&state.cwd), &mut state.prompt_history, &text);
+        self.input.clear();
+        self.cursor = 0;
+        self.clear_input_selection();
+        self.history_pos = None;
+        self.draft_before_history.clear();
+        let mut queue = self.user_queue.lock().unwrap_or_else(|p| p.into_inner());
+        queue.push(text);
     }
 
     pub(super) fn scroll_feed_up(&mut self, lines: usize) {
@@ -1040,7 +1096,23 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
                             Some(TurnMsg::Finished(res)) => {
                                 active_handle = None;
                                 turn_rx = None;
+                                let ended = res.is_ok();
                                 finish_turn(&mut app, state, res);
+                                if !ended {
+                                    app.return_queued();
+                                }
+                                // Written too late for this turn: it is the next question.
+                                let late = app.take_queued();
+                                if !late.is_empty() {
+                                    start_turn(
+                                        home,
+                                        &mut app,
+                                        state,
+                                        late.join("\n\n"),
+                                        &mut active_handle,
+                                        &mut turn_rx,
+                                    );
+                                }
                                 break;
                             }
                             Some(TurnMsg::BackgroundDone(outcome)) => {
@@ -1050,6 +1122,7 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
                                 break;
                             }
                             None => {
+                                app.return_queued();
                                 active_handle = None;
                                 turn_rx = None;
                                 app.background_status = None;
@@ -1129,7 +1202,7 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
                 TermEvent::Mouse(mouse) if handle_mouse_event(&mut app, mouse) => {
                     dirty = true;
                 }
-                TermEvent::Paste(pasted) if !app.is_busy() && app.modal.is_none() => {
+                TermEvent::Paste(pasted) if app.takes_input() && app.modal.is_none() => {
                     app.handle_pasted_text(&pasted, state, home);
                     dirty = true;
                 }
@@ -1340,6 +1413,14 @@ pub(super) fn handle_turn_event(app: &mut TuiApp, state: &mut ReplState, ev: Cha
                 state.compressions = state.compressions.saturating_add(1);
                 TuiApp::push_notice(state, NoticeKind::Info, msg);
             }
+            ParsedStderr::UserMessage(text) => {
+                let said = std::mem::take(&mut app.streaming_assistant);
+                if !said.trim().is_empty() {
+                    let said = said.trim().to_owned();
+                    state.feed_entries.push(FeedEntry::Assistant(said));
+                }
+                state.feed_entries.push(FeedEntry::User(text));
+            }
             ParsedStderr::IterationLimit(msg) | ParsedStderr::OutputTruncated(msg) => {
                 TuiApp::push_notice(state, NoticeKind::Warn, msg);
             }
@@ -1523,11 +1604,11 @@ fn start_turn(
     app.turn_usage = None;
     app.turn_query = Some(query.clone());
 
-    let turn_request =
-        state
-            .request
-            .clone()
-            .for_turn(&query, &state.scope, state.session.as_deref());
+    let turn_request = state
+        .request
+        .clone()
+        .for_turn(&query, &state.scope, state.session.as_deref())
+        .with_user_queue(Arc::clone(&app.user_queue));
     let home_owned = home.map(Path::to_path_buf);
     let guard = Arc::clone(&state.guard);
     let mcp_pool = Arc::clone(&state.mcp_pool);
@@ -1764,7 +1845,7 @@ async fn handle_key_event(
 
     // 0b. If composer text is selected (e.g. after Ctrl+A or Shift+Arrows), Ctrl+C / Ctrl+Insert
     // copies it to clipboard (with OSC 52 fallback over SSH/PuTTY) instead of wiping the input.
-    if app.modal.is_none() && !app.is_busy() && app.input_selection().is_some() {
+    if app.modal.is_none() && app.takes_input() && app.input_selection().is_some() {
         if is_copy_selection_key(key) {
             if let Some(selected) = app.selected_input_text().map(str::to_owned) {
                 match clipboard::write_text(&selected) {
@@ -1809,6 +1890,7 @@ async fn handle_key_event(
                 return None;
             }
             app.turn_started = None;
+            app.return_queued();
             app.active_tools.clear();
             app.active_tool_output.clear();
             finalize_running_tools(state, "cancelled");
@@ -1857,6 +1939,14 @@ async fn handle_key_event(
     }
 
     if app.modal.is_some() {
+        // A question that opens in the middle of a word must not take its letters for an answer.
+        if app
+            .last_typed_at
+            .is_some_and(|at| at.elapsed() < TYPING_PAUSE)
+        {
+            app.last_typed_at = Some(Instant::now());
+            return None;
+        }
         handle_modal_key(app, state, home, key);
         return None;
     }
@@ -1900,8 +1990,11 @@ async fn handle_key_event(
         _ => {}
     }
 
-    if app.is_busy() {
+    if !app.takes_input() {
         return None;
+    }
+    if app.is_busy() {
+        app.last_typed_at = Some(Instant::now());
     }
 
     // Slash & `@` context palette navigation — only query `completion_palette()` on keys that
@@ -1999,7 +2092,7 @@ async fn handle_key_event(
         app.last_esc_at = None;
     }
     match (key.code, key.modifiers) {
-        (KeyCode::Esc, _) if app.input.is_empty() => {
+        (KeyCode::Esc, _) if app.input.is_empty() && !app.is_busy() => {
             let now = Instant::now();
             if app
                 .last_esc_at
@@ -2037,6 +2130,10 @@ async fn handle_key_event(
             {
                 app.backspace();
                 app.insert_char('\n');
+                return None;
+            }
+            if app.is_busy() {
+                app.queue_message(state, home);
                 return None;
             }
             let text = app.input.trim().to_owned();
