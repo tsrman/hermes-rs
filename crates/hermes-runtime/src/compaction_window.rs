@@ -70,6 +70,9 @@ pub(crate) struct WindowRules {
     pub(crate) min_tail_users: usize,
     /// A pass already ran: `compression_count >= 1`, so the head is only the system prompt.
     pub(crate) after_pass: bool,
+    /// How many messages may stay after the summarized span, whatever they weigh. Set when the
+    /// provider limits the number of messages and the conversation is over it.
+    pub(crate) max_tail_rows: Option<usize>,
 }
 
 /// The reference's `estimate_tokens_rough`: CJK and Hangul count one token a character, the rest one
@@ -635,6 +638,16 @@ impl Planner<'_> {
                     if candidate >= self.progress_floor(start, candidate) {
                         end = candidate;
                     }
+                }
+            }
+        }
+        if let Some(most) = self.rules.max_tail_rows {
+            let cut = self.len().saturating_sub(most.max(1));
+            if end < cut {
+                end = self.align_forward(cut);
+                if end == self.len() {
+                    // The last step alone is that long: the model still has to see its results.
+                    end = self.align_backward(cut);
                 }
             }
         }

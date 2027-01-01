@@ -296,6 +296,9 @@ impl TurnHistory {
             return CompactionOutcome::Unchanged;
         }
         let manual_settings;
+        // The system prompt and the new message are sent with the history.
+        let limit = route.message_limit();
+        let too_many = settings.for_message_limit(self.messages.len() + 2, limit);
         let effective = match trigger {
             CompactionTrigger::Manual { .. } => {
                 if let Some(guard) = guard {
@@ -308,17 +311,17 @@ impl TurnHistory {
                 &manual_settings
             }
             CompactionTrigger::Estimate { .. } => {
-                if !settings.enabled() {
+                if !settings.enabled() && too_many.is_none() {
                     return CompactionOutcome::Unchanged;
                 }
                 if guard.is_some_and(|g| lock_unpoisoned(g).check_blocked(false).is_some()) {
                     return CompactionOutcome::Unchanged;
                 }
-                settings
+                too_many.as_ref().unwrap_or(settings)
             }
             CompactionTrigger::Overflow { .. } => {
                 // The window may be unknown, but the provider has just said that it is full.
-                let Some(s) = settings.for_manual() else {
+                let Some(s) = too_many.or_else(|| settings.for_manual()) else {
                     return CompactionOutcome::Unchanged;
                 };
                 if guard.is_some_and(|g| lock_unpoisoned(g).check_blocked(true).is_some()) {
@@ -334,9 +337,12 @@ impl TurnHistory {
         let old_prefix = prefix_bytes(&system, &self.env);
         let (query, focus, range) = match trigger {
             CompactionTrigger::Estimate { query } => {
-                let input_bytes = self
-                    .density
-                    .scale(old_prefix + messages_bytes(&self.messages) + query.len());
+                let input_bytes = if effective.limits_messages() {
+                    usize::MAX
+                } else {
+                    let bytes = old_prefix + messages_bytes(&self.messages) + query.len();
+                    self.density.scale(bytes)
+                };
                 let Some(range) = effective.select(&self.messages, query, input_bytes, false)
                 else {
                     return CompactionOutcome::Unchanged;
@@ -446,7 +452,7 @@ impl TurnHistory {
                 (base_compaction, bytes)
             }
         };
-        if new_history_bytes >= old_history_bytes {
+        if new_history_bytes >= old_history_bytes && !effective.limits_messages() {
             if let Some(guard) = guard {
                 lock_unpoisoned(guard).record_ineffective();
             }
@@ -563,6 +569,16 @@ pub struct ModelRoute {
 }
 
 impl ModelRoute {
+    /// How many messages the provider takes in one request, if it has already refused more.
+    fn message_limit(&self) -> Option<usize> {
+        crate::compaction::message_limit(self.provider.endpoint_key(), &self.model)
+    }
+
+    fn remember_message_limit(&self, limit: usize) {
+        let endpoint = self.provider.endpoint_key();
+        crate::compaction::remember_message_limit(endpoint, &self.model, limit);
+    }
+
     fn system_prompt(&self, saved: Option<&str>) -> String {
         match saved {
             Some(saved) => {
@@ -1522,7 +1538,7 @@ impl TurnError {
             self,
             Self::Provider(
                 ProviderError::InvalidRequest
-                    | ProviderError::ContextOverflow
+                    | ProviderError::ContextOverflow { .. }
                     | ProviderError::ImageInputUnsupported { .. }
                     | ProviderError::HttpStatus(400 | 413 | 422, _)
                     | ProviderError::Upstream { rejected: true, .. }
@@ -1618,6 +1634,9 @@ where
         sent[first_new_message]["content"] = Value::Array(parts);
     }
     let mut squeezes = 0usize;
+    // Compressions for a limit on messages are counted apart, and only those that freed little.
+    let mut tight_squeezes = 0usize;
+    let mut squeezed_once = false;
     let local_guard = Mutex::new(CompactionGuard::new());
     let guard = options.compaction_guard.unwrap_or(&local_guard);
     // `compression.max_attempts`: how often this turn may compress its own earlier steps.
@@ -1719,11 +1738,21 @@ where
             }
             // Before the request goes out: once the steps of this turn have outgrown the threshold,
             // replace the early ones with a summary instead of waiting for the provider to refuse.
-            if squeezes < max_squeezes && lock_unpoisoned(guard).check_blocked(false).is_none() {
-                if let Some(settings) = options.compression.filter(|s| {
+            let rows = sent.len() + options.prefill.map_or(0, <[Value]>::len);
+            let limit = route.message_limit();
+            let too_many = options
+                .compression
+                .and_then(|s| s.for_message_limit(rows, limit));
+            let attempts_left = if too_many.is_some() {
+                tight_squeezes < max_squeezes
+            } else {
+                squeezes < max_squeezes
+            };
+            if attempts_left && lock_unpoisoned(guard).check_blocked(false).is_none() {
+                if let Some(settings) = too_many.as_ref().or(options.compression.filter(|s| {
                     let bytes = messages_bytes(&sent) + messages_bytes(&tools);
                     s.enabled() && s.over_threshold(density.scale(bytes))
-                }) {
+                })) {
                     let summarizer = options.summarizer;
                     let squeezed = until_cancelled(
                         cancel,
@@ -1734,7 +1763,7 @@ where
                             &mut sent,
                             &tools,
                             first_new_message,
-                            squeezes > 0 || original.is_some(),
+                            squeezed_once || original.is_some(),
                             density,
                             guard,
                             options.profile,
@@ -1745,7 +1774,12 @@ where
                         interrupt!(String::new());
                     };
                     if squeezed {
-                        squeezes += 1;
+                        squeezed_once = true;
+                        if too_many.is_none() {
+                            squeezes += 1;
+                        } else if !made_room(rows, &sent, limit) {
+                            tight_squeezes += 1;
+                        }
                         on_event(TurnEvent::ContextSqueezed);
                     }
                 }
@@ -1864,14 +1898,30 @@ where
                             json!({"error": format!("{error:?}")}),
                         );
                     }
-                    if matches!(error, ProviderError::ContextOverflow)
+                    let rows = sent.len() + options.prefill.map_or(0, <[Value]>::len);
+                    let mut limit = None;
+                    if let ProviderError::ContextOverflow {
+                        max_messages: Some(most),
+                    } = error
+                    {
+                        // The provider may count otherwise, but this many were too many.
+                        let most = most.min(rows - 1).max(1);
+                        route.remember_message_limit(most);
+                        limit = Some(most);
+                    }
+                    let attempts_left = if limit.is_some() {
+                        tight_squeezes < max_squeezes
+                    } else {
+                        squeezes < max_squeezes
+                    };
+                    if matches!(error, ProviderError::ContextOverflow { .. })
                         && !emitted_text
-                        && squeezes < max_squeezes
+                        && attempts_left
                         && lock_unpoisoned(guard).check_blocked(true).is_none()
                     {
-                        if let Some(settings) =
-                            options.compression.and_then(CompactionSettings::for_manual)
-                        {
+                        if let Some(settings) = options.compression.and_then(|s| {
+                            s.for_message_limit(rows, limit).or_else(|| s.for_manual())
+                        }) {
                             let summarizer = options.summarizer;
                             let squeezed = until_cancelled(
                                 cancel,
@@ -1882,7 +1932,7 @@ where
                                     &mut sent,
                                     &tools,
                                     first_new_message,
-                                    squeezes > 0 || original.is_some(),
+                                    squeezed_once || original.is_some(),
                                     density,
                                     guard,
                                     options.profile,
@@ -1893,7 +1943,12 @@ where
                                 interrupt!(String::new());
                             };
                             if squeezed {
-                                squeezes += 1;
+                                squeezed_once = true;
+                                if limit.is_none() {
+                                    squeezes += 1;
+                                } else if !made_room(rows, &sent, limit) {
+                                    tight_squeezes += 1;
+                                }
                                 on_event(TurnEvent::ContextSqueezed);
                                 continue;
                             }
@@ -2533,6 +2588,13 @@ where
     }))
 }
 
+/// Whether a compression for the provider's `limit` on messages has freed enough of it to go on for
+/// some steps. Such passes do not use up the attempts of the turn: a long turn needs many, and each
+/// makes the request shorter by a quarter of the limit, so they cannot go round in circles.
+fn made_room(rows: usize, sent: &[Value], limit: Option<usize>) -> bool {
+    limit.is_some_and(|limit| rows.saturating_sub(sent.len()) >= limit.div_ceil(4).max(1))
+}
+
 /// Replace the early part of `sent` with a summary, over the span the reference's compressor would
 /// pick for the whole request (head, token-budget tail, anchors; see `compaction_window`), as it does
 /// when the request nears the threshold or the provider refuses it. When the span reaches the running
@@ -2553,7 +2615,9 @@ async fn squeeze_turn(
 ) -> bool {
     // Before the turn's first step there is nothing of this turn to replace: the history belongs to the
     // preflight pass (and, after a refusal, to the retry that compresses the saved history).
-    if sent.len() <= query_index + 1 {
+    // A history that is already compressed has no such retry.
+    let first_step = sent.len() <= query_index + 1;
+    if first_step && !(after_pass && settings.limits_messages()) {
         return false;
     }
     let Some(range) = settings.select_in_turn(sent, after_pass) else {
@@ -2649,7 +2713,8 @@ async fn squeeze_turn(
         candidate = build_candidate(&plain_text);
         new_bytes = messages_bytes(&candidate);
     }
-    if new_bytes >= old_bytes {
+    // Fewer messages are what matters when the provider counts them.
+    if new_bytes >= old_bytes && !(settings.limits_messages() && candidate.len() < sent.len()) {
         lock_unpoisoned(guard).record_ineffective();
         return false;
     }

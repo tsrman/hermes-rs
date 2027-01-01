@@ -299,9 +299,44 @@ pub struct CompactionSettings {
     /// `compression.min_tail_user_messages` (0 = not read, 1).
     #[serde(default)]
     min_tail_users: usize,
+    /// How many messages the provider takes in one request, learned from its refusal.
+    #[serde(default)]
+    max_messages: Option<usize>,
+}
+
+/// The learned limits, by endpoint and model.
+static MESSAGE_LIMITS: std::sync::Mutex<BTreeMap<(String, String), usize>> =
+    std::sync::Mutex::new(BTreeMap::new());
+
+pub(crate) fn message_limit(endpoint: &str, model: &str) -> Option<usize> {
+    let known = MESSAGE_LIMITS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    known.get(&(endpoint.to_owned(), model.to_owned())).copied()
+}
+
+pub(crate) fn remember_message_limit(endpoint: &str, model: &str, limit: usize) {
+    let mut known = MESSAGE_LIMITS
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    known.insert((endpoint.to_owned(), model.to_owned()), limit);
 }
 
 impl CompactionSettings {
+    /// Settings for a conversation of `rows` messages that is over the provider's `limit`; `None`
+    /// when it is not, or when compression is turned off.
+    pub(crate) fn for_message_limit(&self, rows: usize, limit: Option<usize>) -> Option<Self> {
+        let limit = limit.filter(|&limit| rows > limit)?;
+        let mut settings = self.for_manual()?;
+        settings.max_messages = Some(limit);
+        Some(settings)
+    }
+
+    /// Whether these settings are for a conversation with too many messages.
+    pub(crate) fn limits_messages(&self) -> bool {
+        self.max_messages.is_some()
+    }
+
     /// Configured or resolved context window in tokens, if known.
     pub fn context_window(&self) -> Option<u64> {
         self.context_length.map(|n| n as u64)
@@ -552,6 +587,7 @@ impl CompactionSettings {
             context_length: self.window(),
             min_tail_users: self.tail_settings().2,
             after_pass,
+            max_tail_rows: self.max_messages.map(|limit| limit / 2),
         })
     }
 
