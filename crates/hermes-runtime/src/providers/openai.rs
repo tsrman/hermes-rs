@@ -133,8 +133,9 @@ impl OpenAiProvider {
                 Ok(response) => return Ok(response),
                 Err(StreamOpenFailure::Provider(err)) => return Err(err),
                 Err(StreamOpenFailure::BadRequestBody(status, body_bytes)) => {
-                    if status == 400 && context_overflow_body(&body_bytes) {
-                        return Err(ProviderError::ContextOverflow);
+                    if let Some(overflow) = context_overflow(&body_bytes).filter(|_| status == 400)
+                    {
+                        return Err(overflow);
                     }
                     if super::image_input_unsupported_body(&body_bytes) {
                         return Err(ProviderError::ImageInputUnsupported {
@@ -555,11 +556,8 @@ async fn open_stream_bytes_or_400_body(
                     413 => {
                         let bytes = read_error_body(response).await.unwrap_or_default();
                         return Err(StreamOpenFailure::Provider(
-                            if context_overflow_body(&bytes) {
-                                ProviderError::ContextOverflow
-                            } else {
-                                super::status_error(413, &bytes)
-                            },
+                            context_overflow(&bytes)
+                                .unwrap_or_else(|| super::status_error(413, &bytes)),
                         ));
                     }
                     500 | 502 | 503 | 504 | 529 if !last_attempt => {}
@@ -640,8 +638,10 @@ pub(super) async fn open_stream_bytes(
                     429 if !last_attempt => wait_out_rate_limit(response).await?,
                     400 | 413 | 422 => {
                         let bytes = read_error_body(response).await.unwrap_or_default();
-                        if matches!(status, 400 | 413) && context_overflow_body(&bytes) {
-                            return Err(ProviderError::ContextOverflow);
+                        if let Some(overflow) =
+                            context_overflow(&bytes).filter(|_| matches!(status, 400 | 413))
+                        {
+                            return Err(overflow);
                         }
                         if matches!(status, 400 | 422)
                             && super::image_input_unsupported_body(&bytes)
@@ -735,12 +735,31 @@ pub(super) fn endpoint_url(base_url: &str, suffix: &str) -> Result<String, Provi
     Ok(endpoint.to_string())
 }
 
-pub(super) fn context_overflow_body(body: &[u8]) -> bool {
-    let Ok(error) = serde_json::from_slice::<Value>(body) else {
-        return false;
-    };
+/// The most messages a request may have, when `message` (in lower case) says that it has more:
+/// "257 messages > 256 maximum", "at most 256 messages", "'messages': array too long. Expected an
+/// array with maximum length 2048".
+fn max_messages(message: &str) -> Option<usize> {
+    static LIMITS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    let limits = LIMITS.get_or_init(|| {
+        [
+            r"\d+ messages? (?:>|exceeds?|is more than)[^\d.]{0,40}(\d+)",
+            r"(?:at most|maximum(?: of)?|max|up to|more than|limit of) (\d+) messages\b",
+            r"messages\W{1,4}array too long.{0,60}maximum length (\d+)",
+        ]
+        .iter()
+        .map(|pattern| regex::Regex::new(pattern).expect("a valid pattern"))
+        .collect()
+    });
+    let found = limits.iter().find_map(|limit| limit.captures(message))?;
+    found[1].parse().ok().filter(|&limit| limit > 0)
+}
+
+/// The refusal of a request that is too long, `None` when `body` is about something else.
+pub(super) fn context_overflow(body: &[u8]) -> Option<ProviderError> {
+    let error = serde_json::from_slice::<Value>(body).ok()?;
     let code = error
         .pointer("/error/code")
+        .or_else(|| error.get("code"))
         .and_then(Value::as_str)
         .unwrap_or("");
     let message = error
@@ -749,7 +768,9 @@ pub(super) fn context_overflow_body(body: &[u8]) -> bool {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
-    code == "context_length_exceeded"
+    let max_messages = max_messages(&message);
+    let overflow = max_messages.is_some()
+        || code == "context_length_exceeded"
         || [
             "maximum context length",
             "context length",
@@ -760,7 +781,8 @@ pub(super) fn context_overflow_body(body: &[u8]) -> bool {
         ]
         .iter()
         .any(|signal| message.contains(signal))
-        || error.pointer("/error/type").and_then(Value::as_str) == Some("request_too_large")
+        || error.pointer("/error/type").and_then(Value::as_str) == Some("request_too_large");
+    overflow.then_some(ProviderError::ContextOverflow { max_messages })
 }
 
 /// `Ok` when a 429 may pass by itself, otherwise the error to end with.
@@ -866,7 +888,29 @@ fn is_transient_rate_limit(body: &[u8], has_reset_header: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::context_overflow_body;
+    use super::context_overflow;
+    use crate::providers::ProviderError;
+
+    #[test]
+    fn a_limit_on_the_number_of_messages_is_read_from_the_refusal() {
+        let limit = |body: &str| match context_overflow(body.as_bytes()) {
+            Some(ProviderError::ContextOverflow { max_messages }) => max_messages,
+            _ => panic!("not an overflow: {body}"),
+        };
+        for body in [
+            r#"{"message":"prompt is too long: 257 messages > 256 maximum. Compact the conversation and retry.","type":"invalid_request_error","param":null,"code":"context_length_exceeded"}"#,
+            r#"{"error":{"message":"257 messages exceeds the limit of 256"}}"#,
+            r#"{"error":{"message":"A request may have at most 256 messages."}}"#,
+            r#"{"error":{"message":"Invalid 'messages': array too long. Expected an array with maximum length 256, but got an array with length 257 instead."}}"#,
+        ] {
+            assert_eq!(limit(body), Some(256), "{body}");
+        }
+        let tokens = r#"{"error":{"message":"This model's maximum context length is 8192 tokens. However, your messages resulted in 9000 tokens."}}"#;
+        assert_eq!(limit(tokens), None);
+        assert_eq!(limit(r#"{"code":"context_length_exceeded"}"#), None);
+        let other = br#"{"error":{"message":"messages 3 and 4 have the same role"}}"#;
+        assert!(context_overflow(other).is_none());
+    }
 
     #[test]
     fn recognises_context_overflow_errors_from_each_api() {
@@ -874,10 +918,10 @@ mod tests {
         let anthropic = br#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"#;
         let too_large = br#"{"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}"#;
         let other = br#"{"error":{"code":"invalid_api_key","message":"bad key"}}"#;
-        assert!(context_overflow_body(openai));
-        assert!(context_overflow_body(anthropic));
-        assert!(context_overflow_body(too_large));
-        assert!(!context_overflow_body(other));
-        assert!(!context_overflow_body(b"not json"));
+        assert!(context_overflow(openai).is_some());
+        assert!(context_overflow(anthropic).is_some());
+        assert!(context_overflow(too_large).is_some());
+        assert!(context_overflow(other).is_none());
+        assert!(context_overflow(b"not json").is_none());
     }
 }

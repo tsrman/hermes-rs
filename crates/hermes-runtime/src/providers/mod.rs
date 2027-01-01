@@ -19,8 +19,11 @@ pub enum ProviderError {
     InvalidEvent,
     InvalidSse(SseError),
     IncompleteStream,
-    /// The request exceeds the model's context window.
-    ContextOverflow,
+    /// The request exceeds the model's context window, or the number of messages the provider takes.
+    ContextOverflow {
+        /// That number, when this is what the request exceeds.
+        max_messages: Option<usize>,
+    },
     /// The model itself rejected image inputs as unsupported (not a transient size/format error).
     ImageInputUnsupported {
         message: String,
@@ -203,8 +206,8 @@ impl ProviderError {
     pub(super) fn upstream(error: &serde_json::Value) -> Self {
         use serde_json::Value;
         let body = serde_json::json!({"error": error}).to_string();
-        if openai::context_overflow_body(body.as_bytes()) {
-            return Self::ContextOverflow;
+        if let Some(overflow) = openai::context_overflow(body.as_bytes()) {
+            return overflow;
         }
         let text = error
             .as_str()
@@ -288,7 +291,10 @@ impl ProviderError {
             }
             Self::InvalidSse(SseError::EventTooLarge) => "SSE event exceeded size limit".to_owned(),
             Self::IncompleteStream | Self::InvalidSse(_) => "stream interrupted".to_owned(),
-            Self::ContextOverflow => "context window exceeded".to_owned(),
+            Self::ContextOverflow {
+                max_messages: Some(limit),
+            } => format!("more than {limit} messages"),
+            Self::ContextOverflow { .. } => "context window exceeded".to_owned(),
             Self::ImageInputUnsupported { .. } => "model does not support image inputs".to_owned(),
             Self::Upstream { message, .. } => {
                 let shortened = shorten_first_line(message);
@@ -544,7 +550,7 @@ mod upstream_tests {
         }
         assert!(matches!(
             ProviderError::from_payload(&json!({"error": {"code": "context_length_exceeded"}})),
-            Some(ProviderError::ContextOverflow)
+            Some(ProviderError::ContextOverflow { max_messages: None })
         ));
     }
 

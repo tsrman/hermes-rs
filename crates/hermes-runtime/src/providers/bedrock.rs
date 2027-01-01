@@ -859,7 +859,7 @@ impl BedrockProvider {
                             || lower.contains("input is too long")
                             || lower.contains("context length"))
                     {
-                        return Err(ProviderError::ContextOverflow);
+                        return Err(ProviderError::ContextOverflow { max_messages: None });
                     }
                     if matches!(code, 400 | 422)
                         && super::image_input_unsupported_body(text.as_bytes())

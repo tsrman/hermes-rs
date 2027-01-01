@@ -1009,7 +1009,7 @@ where
         .await;
         let overflow = matches!(
             result,
-            Err(TurnError::Provider(ProviderError::ContextOverflow))
+            Err(TurnError::Provider(ProviderError::ContextOverflow { .. }))
         );
         if !overflow || started || retried || history.is_compacted() {
             break result;
@@ -1894,7 +1894,7 @@ where
                 .await;
                 let overflow = matches!(
                     result,
-                    Err(TurnError::Provider(ProviderError::ContextOverflow))
+                    Err(TurnError::Provider(ProviderError::ContextOverflow { .. }))
                 );
                 if !overflow || started || retried || history.is_compacted() {
                     break result;

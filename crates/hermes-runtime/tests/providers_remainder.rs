@@ -737,7 +737,7 @@ async fn bedrock_converse_sigv4_and_mantle_sigv4_and_overflow() {
         )
         .await
         .unwrap_err();
-    assert!(matches!(err, ProviderError::ContextOverflow));
+    assert!(matches!(err, ProviderError::ContextOverflow { .. }));
 
     // 5. Mantle OpenAI Responses SigV4 signing (`bedrock-mantle` service)
     let sse = concat!(
