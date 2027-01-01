@@ -32,6 +32,7 @@ mod fuzzy;
 pub mod harden;
 pub mod image_gen;
 pub mod journal;
+mod knowledge;
 pub mod local_owner;
 mod mail;
 pub mod mcp;

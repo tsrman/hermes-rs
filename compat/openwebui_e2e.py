@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import http.client
+import io
 import json
 import pathlib
 import re
@@ -24,6 +25,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+import zipfile
 
 from compat import openwebui_mcp
 
@@ -204,6 +206,26 @@ class WebUi:
         return self.ask(json.dumps({"cells": cells}), **kwargs)
 
 
+def small_docx(text: str) -> bytes:
+    """The smallest Word document with one paragraph."""
+    kind = "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    office = "http://schemas.openxmlformats.org"
+    parts = {
+        "[Content_Types].xml": f'<Types xmlns="{office}/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        f'<Override PartName="/word/document.xml" ContentType="{kind}"/></Types>',
+        "_rels/.rels": f'<Relationships xmlns="{office}/package/2006/relationships"><Relationship Id="rId1" '
+        f'Type="{office}/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+        "word/document.xml": f'<w:document xmlns:w="{office}/wordprocessingml/2006/main"><w:body><w:p><w:r>'
+        f"<w:t>{text}</w:t></w:r></w:p></w:body></w:document>",
+    }
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as archive:
+        for name, body in parts.items():
+            archive.writestr(name, '<?xml version="1.0" encoding="UTF-8"?>' + body)
+    return out.getvalue()
+
+
 def checks(project: str, port: int) -> None:
     admin = WebUi(port)
     for _ in range(150):
@@ -341,15 +363,17 @@ def checks(project: str, port: int) -> None:
     expect("earlier links are not shown to the model", said[0] == "Done: a_b.docx", said)
 
     # Knowledge bases of Open WebUI are read with the rights of the person, by the Pipe.
-    def knowledge(readers: list[WebUi], title: str, name: str, text: str) -> tuple[str, str]:
+    def knowledge(readers: list[WebUi], title: str, name: str, text: str | bytes) -> tuple[str, str]:
         grants = [
             {"principal_type": "user", "principal_id": reader.json("GET", "/api/v1/auths/")["id"], "permission": "read"}
             for reader in readers
         ]
         form = {"name": title, "description": title, "access_grants": grants}
         base = admin.json("POST", "/api/v1/knowledge/create", form)["id"]
-        file = admin.upload(name, text.encode())
-        admin.json("POST", "/api/v1/retrieval/process/file", {"file_id": file})
+        file = admin.upload(name, text if isinstance(text, bytes) else text.encode())
+        # The slim image extracts no text from Word files: pass it.
+        given = {"content": title} if isinstance(text, bytes) else {}
+        admin.json("POST", "/api/v1/retrieval/process/file", {"file_id": file, **given})
         admin.json("POST", f"/api/v1/knowledge/{base}/file/add", {"file_id": file})
         return base, file
 
@@ -375,6 +399,31 @@ def checks(project: str, port: int) -> None:
            and "Access denied" in results, results)
     expect("the sources are shown", "отпуск.txt" in json.dumps(message.get("sources"), ensure_ascii=False), message)
     expect("the status names the tool plainly", "mcp__" not in str(message.get("statusHistory")), message)
+    def script(code: str) -> dict:
+        """Run Python in a saved chat: only there Open WebUI gives its built-in tools."""
+        return alice.wait_message(*alice.start_chat(json.dumps({"cells": [code]})))
+
+    script(
+        "from hermes_tools import kb_search, kb_read\n"
+        "r = kb_search(['заявление на отпуск', 'vacation request'], exact=['14 дней', 'СИНИЦА'])\n"
+        "print(r); print(kb_read(r['passages'][0]['file_id'], find=['заявления']))\n"
+        f"print(kb_read('{hidden}'))")
+    results = last_results()
+    expect("a script searches in several wordings", "'found_by': 2" in results and "отпуск.txt:1" in results, results)
+    expect("a script reads only what the person may", "СИНИЦА" not in results.replace("for \"СИНИЦА\"", "")
+           and "Access denied" in results, results)
+    _, template = knowledge([alice], "Шаблоны", "приказ.docx", small_docx("Приказ для {{ФИО}}"))
+    message = script(
+        "from hermes_tools import kb_save, docx_edit, docx_read\n"
+        f"print(kb_save('{hidden}'))\n"
+        f"path = kb_save('{template}')['path']; print(path)\n"
+        "docx_edit(path, 'приказ Иванов.docx', find_replace={'{{ФИО}}': 'Иванов'})\n"
+        "print(docx_read('приказ Иванов.docx')['paragraphs'])")
+    results = last_results()
+    expect("an original file is saved and filled in", "Приказ для Иванов" in results, results)
+    expect("that of others is not", "Access denied" in results, results)
+    shown = str(message.get("content"))
+    expect("only the result is offered", "приказ Иванов.docx" in shown and f"{template}-" not in shown, shown)
     bob.wait_message(*bob.start_chat(json.dumps({"cells": [tool("view_knowledge_file", file_id=hidden)]})))
     expect("their owner reads it", "Пароль Боба" in last_results(), last_results())
     # A folder brings its own prompt, and narrows the knowledge to the bases attached to it.
