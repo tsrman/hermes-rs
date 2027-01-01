@@ -21,6 +21,7 @@ use crate::mcp::McpClients;
 use crate::memory_tool::{MemorySettings, MemoryTurn};
 use crate::prompt::{load_cli_context, PromptSettings};
 use crate::providers::{Provider, ProviderError};
+use crate::reasoning_blocks::{self, Reader, BLOCKS};
 use crate::redact::redact_assistant_reply;
 use crate::skills::SkillCatalog;
 use crate::storage::UnfinishedTurn;
@@ -591,6 +592,21 @@ impl ModelRoute {
         }
         let known = lock_unpoisoned(&REASONING_FIELDS).get(&self.key()).copied();
         known.unwrap_or_else(|| self.needs_reasoning().then_some(REASONING))
+    }
+
+    /// Who reads the signed or encrypted reasoning on this route, unless the server refuses it.
+    fn blocks_reader(&self) -> Option<Reader> {
+        let bound = match self.provider {
+            Provider::Anthropic(_) => true,
+            Provider::Responses(_) => false,
+            Provider::OpenAi(_) | Provider::Bedrock(_) => return None,
+        };
+        let refused = lock_unpoisoned(&REASONING_FIELDS).get(&self.key()) == Some(&None);
+        let (endpoint, model) = self.key();
+        (!refused).then(|| Reader {
+            by: format!("{endpoint} {model}"),
+            bound,
+        })
     }
 
     fn needs_reasoning(&self) -> bool {
@@ -1698,6 +1714,7 @@ where
     let mut usage = (0u64, 0u64);
     let (mut cached, mut requests) = (0u64, 0u64);
     let mut quiet_steps = 0usize;
+    let mut block_refusals = 0;
     let mut last_context = (0u64, false);
     let mut density = history.density;
     let mut approve_dyn =
@@ -1783,6 +1800,7 @@ where
         let mut stripped_images_this_step = false;
         let mut pending_image_omission: Option<(bool, String)> = None;
         let mut thoughts = String::new();
+        let mut seal;
         let result = loop {
             thoughts.clear();
             if stopped() {
@@ -1861,6 +1879,9 @@ where
                 route.reasoning_field(),
                 route.needs_reasoning(),
             );
+            let reader = route.blocks_reader();
+            let (blocks_sent, after) = reasoning_blocks::place(&mut request, reader.as_ref());
+            seal = reader.map(|reader| (reader, after));
             if let Some(journal) = options.journal {
                 journal.record_for(options.child, "request", json!({"body": request}));
             }
@@ -1961,6 +1982,17 @@ where
                             "provider_error",
                             json!({"error": format!("{error:?}")}),
                         );
+                    }
+                    if blocks_sent && !emitted_text && refuses_blocks(&error) {
+                        // Something before the blocks has changed, or the key has. Once more, and
+                        // the model works without them.
+                        block_refusals += 1;
+                        if block_refusals > 1 {
+                            route.remember_reasoning_field(None);
+                        }
+                        drop_blocks(&mut sent);
+                        drop_blocks(&mut messages);
+                        continue;
                     }
                     if reasoning_sent && !emitted_text && refuses_reasoning(&error) {
                         route.remember_reasoning_field(None);
@@ -2226,6 +2258,14 @@ where
         if route.reasoning_field().is_some() && !thoughts.trim().is_empty() {
             assistant[REASONING] =
                 redact_assistant_reply(&thoughts, options.keep_phone_numbers).into();
+        }
+        if let Some((reader, after)) = seal.filter(|_| !result.reasoning_blocks.is_empty()) {
+            // A block cannot be changed, so one that shows a secret is not kept at all.
+            let shown = reasoning_blocks::readable(&result.reasoning_blocks);
+            if redact_assistant_reply(&shown, options.keep_phone_numbers) == shown {
+                assistant[BLOCKS] =
+                    reasoning_blocks::sealed(result.reasoning_blocks, &reader, &after);
+            }
         }
         sent.push(assistant.clone());
         messages.push(assistant);
@@ -2651,7 +2691,13 @@ where
     }
     // Keep the active route and tool definitions so the provider can reuse its prompt prefix.
     // Emit the summary only after verifying that the completion contains no tool calls.
-    let reply = until_cancelled(cancel, route.provider.complete(&request, |_| {})).await;
+    let reader = route.blocks_reader();
+    let (blocks_sent, _) = reasoning_blocks::place(&mut request, reader.as_ref());
+    let mut reply = until_cancelled(cancel, route.provider.complete(&request, |_| {})).await;
+    if matches!(&reply, Some(Err(error)) if blocks_sent && refuses_blocks(error)) {
+        reasoning_blocks::place(&mut request, None);
+        reply = until_cancelled(cancel, route.provider.complete(&request, |_| {})).await;
+    }
     let summary = match reply {
         Some(Ok(summary)) => summary,
         Some(Err(error)) => fail!(TurnError::Provider(error)),
@@ -2856,6 +2902,30 @@ fn replay_reasoning(request: &mut Value, field: Option<&str>, needs: bool) -> bo
         }
     }
     any || (needs && field.is_some())
+}
+
+fn drop_blocks(messages: &mut [Value]) {
+    for message in messages {
+        if let Some(fields) = message.as_object_mut() {
+            fields.remove(BLOCKS);
+        }
+    }
+}
+
+/// Whether the server cannot use the signed or encrypted reasoning in the request.
+fn refuses_blocks(error: &ProviderError) -> bool {
+    let message = match error {
+        ProviderError::HttpStatus(400 | 422, message) => message,
+        ProviderError::Upstream {
+            message,
+            rejected: true,
+            ..
+        } => message,
+        _ => return false,
+    };
+    ["reasoning", "thinking", "signature", "encrypted"]
+        .iter()
+        .any(|word| message.contains(word))
 }
 
 /// Whether the server refuses the request because of the reasoning in it.

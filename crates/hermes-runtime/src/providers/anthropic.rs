@@ -193,6 +193,8 @@ impl AnthropicProvider {
         let mut completion = Completion::default();
         let mut calls = BTreeMap::<u64, ToolCall>::new();
         let mut reported_arg_bytes = BTreeMap::<u64, usize>::new();
+        let mut thoughts = BTreeMap::<u64, Value>::new();
+        let mut text_at = None;
         let mut done = false;
         while let Some(bytes) = response.chunk().await.map_err(ProviderError::Http)? {
             for data in decoder.push(&bytes).map_err(ProviderError::InvalidSse)? {
@@ -203,7 +205,11 @@ impl AnthropicProvider {
                         let block = event
                             .get("content_block")
                             .ok_or(ProviderError::InvalidEvent)?;
-                        if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        let kind = block.get("type").and_then(Value::as_str);
+                        if matches!(kind, Some("thinking" | "redacted_thinking")) {
+                            thoughts.insert(index(&event)?, block.clone());
+                        }
+                        if kind == Some("tool_use") {
                             let idx = index(&event)?;
                             let call = calls.entry(idx).or_default();
                             call.id = string(block, "id")?;
@@ -232,6 +238,9 @@ impl AnthropicProvider {
                                     .get("text")
                                     .and_then(Value::as_str)
                                     .ok_or(ProviderError::InvalidEvent)?;
+                                if !text.is_empty() {
+                                    text_at = text_at.or(Some(index(&event)?));
+                                }
                                 on_delta(super::StreamDelta::Text(text));
                                 completion.content.push_str(text);
                             }
@@ -262,9 +271,13 @@ impl AnthropicProvider {
                                     if !thought.is_empty() {
                                         on_delta(super::StreamDelta::Reasoning(thought));
                                     }
+                                    extend(&mut thoughts, &event, "thinking", thought)?;
                                 }
                             }
-                            // Signature and other deltas are not part of the replayed history.
+                            Some("signature_delta") => {
+                                let signature = string(delta, "signature")?;
+                                extend(&mut thoughts, &event, "signature", &signature)?;
+                            }
                             _ => {}
                         }
                     }
@@ -336,6 +349,18 @@ impl AnthropicProvider {
         {
             return Err(ProviderError::InvalidEvent);
         }
+        // A block without its signature was cut off, and would be refused.
+        completion.reasoning_blocks = thoughts
+            .into_iter()
+            .filter(|(_, block)| {
+                block["type"] != "thinking"
+                    || block["signature"].as_str().is_some_and(|s| !s.is_empty())
+            })
+            .map(|(at, block)| {
+                let text = usize::from(text_at.is_some_and(|text| text < at));
+                (text + calls.range(..at).count(), block)
+            })
+            .collect();
         completion.tool_calls = calls
             .into_values()
             .map(|mut call| {
@@ -348,6 +373,20 @@ impl AnthropicProvider {
             .collect();
         Ok(completion)
     }
+}
+
+/// Append to a text field of the thinking block the event is about.
+fn extend(
+    thoughts: &mut BTreeMap<u64, Value>,
+    event: &Value,
+    field: &str,
+    more: &str,
+) -> Result<(), ProviderError> {
+    if let Some(block) = thoughts.get_mut(&index(event)?) {
+        let text = block[field].as_str().unwrap_or_default();
+        block[field] = format!("{text}{more}").into();
+    }
+    Ok(())
 }
 
 fn index(event: &Value) -> Result<u64, ProviderError> {
@@ -598,6 +637,9 @@ fn translate_request_with_cache(
                         "name": call.pointer("/function/name").and_then(Value::as_str).ok_or(ProviderError::InvalidRequest)?,
                         "input": input
                     }));
+                }
+                if let Some(message) = message.as_object() {
+                    crate::reasoning_blocks::weave(message, &mut blocks);
                 }
                 if blocks.is_empty() {
                     // The API rejects empty assistant content.
