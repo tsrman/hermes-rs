@@ -555,6 +555,7 @@ pub(crate) fn offered_names(env: &ToolEnv) -> std::collections::BTreeSet<String>
         .collect()
 }
 
+#[derive(Clone)]
 pub struct ModelRoute {
     pub provider: Provider,
     pub provider_name: &'static str,
@@ -2415,13 +2416,9 @@ where
                 duration: elapsed,
             });
         }
-        if let Some(scope) = options.state_scope {
-            let notices = crate::process::drain_notifications(scope);
-            if !notices.is_empty() {
-                let block = format!(
-                    "\n\n[BACKGROUND PROCESS NOTIFICATION]\n{}",
-                    notices.join("\n\n")
-                );
+        if options.child.is_none() {
+            if let Some(reports) = crate::background::take_reports(options.state_key()) {
+                let block = format!("\n\n{reports}");
                 if let Some(last_tool) = sent.iter_mut().rev().find(|m| m["role"] == "tool") {
                     if let Some(prev) = last_tool["content"].as_str() {
                         last_tool["content"] = json!(format!("{prev}{block}"));

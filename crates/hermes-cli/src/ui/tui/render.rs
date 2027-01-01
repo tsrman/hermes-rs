@@ -1032,6 +1032,18 @@ pub(super) fn render_composer<'a>(
         )
     };
 
+    let title = if app.in_background == 0 {
+        Line::from(title)
+    } else {
+        Line::from(vec![
+            title,
+            Span::styled(
+                format!("· {} in background ", app.in_background),
+                Style::default().fg(Color::Magenta),
+            ),
+        ])
+    };
+
     let border_color = if app.is_busy() {
         Color::Yellow
     } else {

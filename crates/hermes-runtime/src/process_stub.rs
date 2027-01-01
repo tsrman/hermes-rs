@@ -24,6 +24,18 @@ pub fn drain_notifications(_owner: &str) -> Vec<String> {
     Vec::new()
 }
 
+pub fn activity(_owner: &str) -> (usize, bool) {
+    (0, false)
+}
+
+pub(crate) fn running(_owner: &str) -> Vec<String> {
+    Vec::new()
+}
+
+pub(crate) fn silence(_owner: &str) {}
+
+pub(crate) async fn stop_all(_owner: &str) {}
+
 pub(crate) async fn call(_caller: &str, _arguments: &str) -> Value {
     json!({"error": "process_manage is not available on this platform"})
 }

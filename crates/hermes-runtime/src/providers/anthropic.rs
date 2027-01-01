@@ -16,6 +16,7 @@ use super::{Completion, ProviderError, ToolCall};
 const API_VERSION: &str = "2023-06-01";
 const DEFAULT_MAX_TOKENS: u64 = 8192;
 
+#[derive(Clone)]
 pub struct AnthropicProvider {
     client: reqwest::Client,
     endpoint: String,

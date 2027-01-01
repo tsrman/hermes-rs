@@ -711,6 +711,7 @@ pub fn translate_converse_request(
 
 // ── BedrockProvider (Converse REST API with SigV4 or Bearer) ────────────────────────
 
+#[derive(Clone)]
 pub struct BedrockProvider {
     client: reqwest::Client,
     base_url: String,

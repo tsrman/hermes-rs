@@ -332,6 +332,7 @@ pub use openai::OpenAiProvider;
 pub use responses::ResponsesProvider;
 
 /// A configured model API backend. Requests use OpenAI chat format for every variant.
+#[derive(Clone)]
 pub enum Provider {
     OpenAi(OpenAiProvider),
     Anthropic(AnthropicProvider),

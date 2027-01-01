@@ -1,5 +1,6 @@
 pub mod approval_detect;
 pub mod approval_policy;
+pub mod background;
 mod browser_cdp;
 pub mod browser_connect;
 mod browser_dialog;

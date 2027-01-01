@@ -9,8 +9,10 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.request import urlopen
 
 from test_file_tools import BINARY, ToolTestCase
@@ -441,6 +443,173 @@ class ReplInterruptTest(ReplBase):
         self.assertEqual(self.finish(process, master), 0)
         # Both stopped turns are in the one session of this conversation.
         self.assertEqual([count for _, count in self.sessions()], [4])
+
+
+@unittest.skipUnless(sys.platform == "linux", "requires Linux terminals")
+class BackgroundCommandTest(ReplBase):
+    """A command started with background=true tells the conversation when it has ended."""
+    scenario = "text"
+
+    def setUp(self):
+        super().setUp()
+        seen = self.seen = []
+        model = self
+        self.child_takes, self.fail_reports = 2, 0
+
+        class Model(BaseHTTPRequestHandler):
+            def do_POST(self):
+                request = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                seen.append(request)
+                last = request["messages"][-1]
+                child = "subagent" in str(request["messages"][0]["content"])[:200]
+                name, args = None, None
+                if child:
+                    time.sleep(model.child_takes)
+                elif last["role"] == "user" and last["content"].startswith("build"):
+                    name, args = "terminal", {"command": "sleep 2; echo built-ok", "background": True}
+                elif last["role"] == "user" and last["content"].startswith("delegate"):
+                    name, args = "delegate_task", {"goal": "look at the files", "background": True}
+                if name:
+                    delta = {"tool_calls": [{"index": 0, "id": "c1", "type": "function", "function": {
+                        "name": name, "arguments": json.dumps(args)}}]}
+                    reason = "tool_calls"
+                elif child:
+                    delta, reason = {"content": "the child is built-ok"}, "stop"
+                elif model.fail_reports and "built-ok" in str(last["content"]):
+                    model.fail_reports -= 1
+                    self.send_response(400)
+                    self.send_header("content-length", "0")
+                    self.end_headers()
+                    return
+                else:
+                    text = "RESULT_SEEN" if "built-ok" in str(last["content"]) else "STARTED_IT"
+                    delta, reason = {"content": text}, "stop"
+                self.send_response(200)
+                self.send_header("content-type", "text/event-stream")
+                self.end_headers()
+                for choice in ({"index": 0, "delta": delta}, {"index": 0, "delta": {}, "finish_reason": reason}):
+                    self.wfile.write(b"data: " + json.dumps({"choices": [choice]}).encode() + b"\n\n")
+                self.wfile.write(b"data: [DONE]\n\n")
+
+            def log_message(self, *args):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.model = ("--base-url", f"http://127.0.0.1:{server.server_port}/v1")
+
+    def test_an_idle_conversation_goes_on_by_itself_when_the_command_has_ended(self):
+        process, master = self.start("--yolo", "--ui", "tui", *self.model)
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+        self.wait_for(master, b"Type a request")
+        os.write(master, b"build\r")
+        self.wait_for(master, b"1 in background")
+        self.asked(master, 3)
+        self.assertEqual(len(self.seen), 3)
+        self.assertIn("exited with status", self.seen[2]["messages"][-1]["content"])
+        self.assertIn("goes on when your turn has ended", json.dumps(self.seen[0]["tools"]))
+        time.sleep(1.2)
+        self.assertEqual(len(self.seen), 3, "one report starts one turn")
+        os.write(master, b"\x04")
+        self.assertEqual(self.finish(process, master), 0)
+
+    def asked(self, master, count):
+        """Wait until the conversation, not a child, has asked the model `count` times."""
+        deadline = time.monotonic() + 20
+        while len(self.turns()) < count:
+            self.assertLess(time.monotonic(), deadline, [str(r["messages"][-1])[:300] for r in self.seen])
+            if select.select([master], [], [], 0.05)[0]:
+                self.transcript.extend(os.read(master, 65536))
+        # The answer to the last request reaches the screen.
+        time.sleep(0.5)
+
+    def turns(self):
+        return [r for r in self.seen if "focused subagent" not in str(r["messages"][0]["content"])]
+
+    def tui(self, *args):
+        process, master = self.start("--yolo", "--ui", "tui", *self.model, *args)
+        fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 120, 0, 0))
+        self.wait_for(master, b"Type a request")
+        return process, master
+
+    def reports(self):
+        return [r["messages"][-1]["content"] for r in self.seen
+                if "SUBAGENT NOTIFICATION" in str(r["messages"][-1]["content"])]
+
+    def test_a_background_subagent_outlives_the_turn_and_its_result_starts_the_next(self):
+        process, master = self.tui()
+        os.write(master, b"delegate\r")
+        self.asked(master, 2)
+        self.assertEqual(self.reports(), [], "the turn has ended before the child")
+        self.wait_for(master, b"1 in background")
+        self.asked(master, 3)
+        report, = self.reports()
+        self.assertIn("the child is built-ok", report)
+        self.assertIn('"status":"completed"', report)
+        tools = [{t["function"]["name"]: t["function"] for t in r.get("tools", [])} for r in self.seen]
+        offered = [t["delegate_task"]["parameters"]["properties"] for t in tools if "delegate_task" in t]
+        self.assertTrue(offered and all("background" in properties for properties in offered))
+        os.write(master, b"\x04")
+        self.assertEqual(self.finish(process, master), 0)
+
+    def test_stopped_background_work_starts_no_turn_and_the_model_learns_it_later(self):
+        self.child_takes = 6
+        process, master = self.tui()
+        os.write(master, b"delegate\r")
+        self.wait_for(master, b"1 in background")
+        self.asked(master, 2)
+        os.write(master, b"/background stop\r")
+        self.wait_for(master, b"Stopped")
+        before = len(self.turns())
+        time.sleep(6)
+        self.assertEqual(len(self.turns()), before)
+        os.write(master, b"and now?\r")
+        self.asked(master, 3)
+        self.assertIn("The user has stopped", self.turns()[-1]["messages"][-1]["content"])
+        self.assertIn("look at the files", self.turns()[-1]["messages"][-1]["content"])
+        os.write(master, b"\x04")
+        self.assertEqual(self.finish(process, master), 0)
+
+    def test_a_failed_turn_does_not_lose_the_report(self):
+        self.fail_reports = 1
+        process, master = self.tui()
+        os.write(master, b"delegate\r")
+        self.asked(master, 3)
+        time.sleep(1.2)
+        self.assertEqual(len(self.reports()), 1, "after an error the person goes on first")
+        os.write(master, b"/retry\r")
+        self.asked(master, 4)
+        self.assertEqual(len(self.reports()), 2)
+        os.write(master, b"\x04")
+        self.assertEqual(self.finish(process, master), 0)
+
+    def test_a_single_question_is_offered_no_background_subagents(self):
+        result = subprocess.run([str(BINARY), "chat", "--yolo", "--oneshot", "-q", "delegate", *self.model],
+                                cwd=self.root, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        offered = next(t["function"] for t in self.seen[0]["tools"] if t["function"]["name"] == "delegate_task")
+        self.assertNotIn("background", offered["parameters"]["properties"])
+        self.assertIn("not available in this run", self.seen[1]["messages"][-1]["content"])
+
+    def test_the_line_interface_gives_the_report_with_the_next_message(self):
+        process, master = self.start("--yolo", *self.model)
+        self.wait_for(master, PROMPT)
+        os.write(master, b"build\n")
+        self.wait_for(master, b"STARTED_IT")
+        time.sleep(2.5)
+        os.write(master, b"and now?\n")
+        self.wait_for(master, b"RESULT_SEEN")
+        self.assertTrue(self.seen[2]["messages"][-1]["content"].startswith("and now?"))
+        os.write(master, b"/exit\n")
+        self.assertEqual(self.finish(process, master), 0)
+
+    def test_a_single_question_is_told_that_its_process_ends_with_the_answer(self):
+        result = subprocess.run([str(BINARY), "chat", "--yolo", "--oneshot", "-q", "build", *self.model],
+                                cwd=self.root, env=self.env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("This run ends with your answer", self.seen[1]["messages"][-1]["content"])
 
 
 class PinnedSkillsTest(ReplBase):

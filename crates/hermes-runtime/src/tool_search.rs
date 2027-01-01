@@ -1131,6 +1131,7 @@ mod tests {
             write_files: true,
             terminal: true,
             delegation: Some(10),
+            delegate_background: false,
             has_profile: true,
             skills: true,
             memory: Some(MemorySettings::default()),

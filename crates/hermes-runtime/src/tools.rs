@@ -60,6 +60,8 @@ pub(crate) struct ToolEnv {
     pub no_code_approval: bool,
     /// The most subagents one call may start, when this turn may delegate.
     pub delegation: Option<usize>,
+    /// Whether subagents may outlive the turn.
+    pub delegate_background: bool,
     pub has_profile: bool,
     pub web: Option<WebSettings>,
     pub browser: Option<BrowserSettings>,
@@ -102,6 +104,9 @@ impl ToolEnv {
                 .delegation
                 .filter(|d| options.delegate_depth < d.settings.max_spawn_depth)
                 .map(|delegation| delegation.settings.max_concurrent_children),
+            delegate_background: options
+                .delegation
+                .is_some_and(crate::delegation::Delegation::offers_background),
             has_profile: options.profile.is_some(),
             web: options.web.cloned(),
             browser: options.browser.cloned(),
@@ -229,8 +234,7 @@ fn terminal_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFutur
         }
         let timeout = cx.options.terminal_approval_timeout_secs;
         let background = (cfg!(any(target_os = "linux", target_os = "macos"))
-            && cx.options.tools.allows(PROCESS_MANAGE)
-            && !cx.options.tools.is_deferred(PROCESS_MANAGE))
+            && cx.options.tools.allows(PROCESS_MANAGE))
         .then(|| cx.options.state_key());
         let defaults = terminal::TerminalSettings::default();
         let settings = cx.options.terminal_env.unwrap_or(&defaults);
@@ -251,7 +255,8 @@ fn terminal_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFutur
             }
         }
         let session = cx.options.state_key();
-        terminal::execute(
+        let ends_with_the_turn = cx.options.single_query;
+        let mut result = terminal::execute(
             cx.files,
             args,
             timeout,
@@ -262,7 +267,11 @@ fn terminal_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFutur
             cx.tool_output.clone(),
             &mut cx.approve,
         )
-        .await
+        .await;
+        if ends_with_the_turn && result["output"] == "Background process started" {
+            result["warning"] = json!("This run ends with your answer, and the process is stopped then. Wait for it with process_manage(action='wait') if you need its result.");
+        }
+        result
     })
 }
 
@@ -314,13 +323,16 @@ pub(crate) async fn terminal_argv_call(cx: &mut ToolContext<'_, '_>, args: &str)
     .await
 }
 
-/// `process_manage` manages what `terminal(background=true)` starts, so it is offered with the
-/// Unix terminal unless the tool-search bridge hides it.
-fn process_manage_offered(env: &ToolEnv) -> bool {
+/// `process_manage` manages what `terminal(background=true)` starts. It is there with the Unix
+/// terminal, listed or behind the tool-search bridge.
+fn background_offered(env: &ToolEnv) -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
         && env.terminal
         && env.policy.allows(PROCESS_MANAGE)
-        && !env.policy.is_deferred(PROCESS_MANAGE)
+}
+
+fn process_manage_offered(env: &ToolEnv) -> bool {
+    background_offered(env) && !env.policy.is_deferred(PROCESS_MANAGE)
 }
 
 fn process_manage_call<'a>(cx: &'a mut ToolContext<'_, '_>, args: &'a str) -> BoxFuture<'a, Value> {
@@ -679,7 +691,10 @@ static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: DELEGATE_TASK,
-        offered: |env| env.delegation.map(delegation::schema),
+        offered: |env| {
+            env.delegation
+                .map(|max| delegation::schema(max, env.delegate_background))
+        },
         call: delegation::call,
     },
     ToolDef {
@@ -755,7 +770,7 @@ static TOOLS: &[ToolDef] = &[
         name: TERMINAL,
         offered: |env| {
             env.terminal
-                .then(|| terminal::schema(process_manage_offered(env)))
+                .then(|| terminal::schema(background_offered(env)))
         },
         call: terminal_call,
     },
@@ -933,6 +948,7 @@ mod tests {
             embedded_python: cfg!(not(unix)),
             no_code_approval: false,
             delegation: Some(10),
+            delegate_background: false,
             has_profile: true,
             skills: true,
             skill_desc_limit: 0,
@@ -967,7 +983,6 @@ mod tests {
         // These tools carry the reference's schema verbatim; the rest are still hand-written.
         let verbatim = [
             "clarify",
-            "delegate_task",
             "execute_code",
             "memory",
             "patch",
@@ -1073,7 +1088,7 @@ mod tests {
     // process_manage and the terminal's background options exist only where the terminal is supported.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
-    fn background_commands_need_process_manage_to_be_offered() {
+    fn background_commands_need_process_manage_listed_or_behind_the_bridge() {
         let terminal_schema = |env: &ToolEnv| -> Value {
             offered_schemas(env)
                 .into_iter()
@@ -1093,7 +1108,7 @@ mod tests {
         let schema = terminal_schema(&env);
         assert!(schema["function"]["parameters"]["properties"]
             .get("background")
-            .is_none());
+            .is_some());
         let names: Vec<String> = offered_schemas(&env)
             .iter()
             .map(|s| s["function"]["name"].as_str().unwrap().to_owned())

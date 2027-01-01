@@ -5,13 +5,14 @@
 //! cannot delegate, ask questions, write memory, send messages or schedule work. A child has no
 //! person to ask, so a request that the approval rules do not settle is refused, unless
 //! `delegation.subagent_auto_approve` is set. Children of one call run in parallel and the call
-//! returns when all have finished; background dispatch and the `list`/`steer`/`stop`/`continue`
-//! actions are not ported.
+//! returns when all have finished. With `background=true` it returns at once, the children outlive
+//! the turn, and their results come as one report (see `background`).
 
 use crate::paths::PathExt;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 use futures_util::future::join_all;
@@ -19,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::approval_policy::{self, Verdict};
+use crate::mcp::McpClients;
 use crate::providers::ProviderError;
 use crate::tools::{BoxFuture, ToolContext};
 use crate::turn::{
@@ -152,6 +154,7 @@ struct LiveSubagent {
     started_at: Instant,
     stop_flag: Arc<AtomicBool>,
     steer_queue: Arc<Mutex<Vec<String>>>,
+    background: bool,
 }
 
 struct FinishedSubagent {
@@ -165,9 +168,64 @@ struct SubagentRegistry {
     next_seq: u64,
     live: BTreeMap<String, LiveSubagent>,
     finished: BTreeMap<String, FinishedSubagent>,
+    /// The tasks that carry background children.
+    tasks: Vec<tokio::task::AbortHandle>,
+}
+
+type Registry = Arc<Mutex<SubagentRegistry>>;
+
+/// The registries of conversations, which outlive their turns.
+static CONVERSATIONS: LazyLock<Mutex<HashMap<String, Registry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Finished children that a conversation can still continue.
+const MAX_FINISHED: usize = 32;
+
+fn conversation(scope: &str) -> Option<Registry> {
+    let conversations = CONVERSATIONS.lock().unwrap_or_else(|p| p.into_inner());
+    conversations.get(scope).cloned()
+}
+
+/// The goals of the children that run in the background of a conversation.
+pub(crate) fn background_goals(scope: &str) -> Vec<String> {
+    let Some(registry) = conversation(scope) else {
+        return Vec::new();
+    };
+    let registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    let children = registry.live.values().filter(|child| child.background);
+    children.map(|child| child.goal.clone()).collect()
+}
+
+/// Stop the background children of a conversation at once and without a report.
+pub(crate) fn abort_background(scope: &str) {
+    let Some(registry) = conversation(scope) else {
+        return;
+    };
+    let tasks = {
+        let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+        registry.live.retain(|_, child| !child.background);
+        std::mem::take(&mut registry.tasks)
+    };
+    for task in tasks {
+        task.abort();
+    }
+}
+
+pub(crate) fn forget_conversation(scope: &str) {
+    abort_background(scope);
+    let mut conversations = CONVERSATIONS.lock().unwrap_or_else(|p| p.into_inner());
+    conversations.remove(scope);
+}
+
+/// What children need to outlive the turn that starts them.
+#[derive(Clone)]
+struct BackgroundHost {
+    mcp: Option<Arc<McpClients>>,
+    approval_policy: Option<Arc<approval_policy::ApprovalPolicy>>,
 }
 
 /// The settings with what one run has spent, plus its in-process subagent control registry.
+#[derive(Clone)]
 pub struct Delegation {
     pub settings: DelegationSettings,
     /// Whether this is a finite one-shot run, whose child budget is limited.
@@ -175,8 +233,10 @@ pub struct Delegation {
     /// `delegation.model` and friends: the route subagents use instead of the parent's. A pinned
     /// route never borrows the parent's fallback chain.
     route: Option<ModelRoute>,
-    spawned: AtomicU32,
-    registry: Mutex<SubagentRegistry>,
+    spawned: Arc<AtomicU32>,
+    registry: Registry,
+    /// Set where a conversation can take results after the turn.
+    background: Option<BackgroundHost>,
 }
 
 impl Delegation {
@@ -185,14 +245,36 @@ impl Delegation {
             settings,
             oneshot,
             route: None,
-            spawned: AtomicU32::new(0),
-            registry: Mutex::new(SubagentRegistry::default()),
+            spawned: Arc::default(),
+            registry: Arc::default(),
+            background: None,
         }
     }
 
     pub fn with_route(mut self, route: Option<ModelRoute>) -> Self {
         self.route = route;
         self
+    }
+
+    /// Children belong to the conversation `scope`, not to one turn: they may work in the
+    /// background, and later turns can steer, stop and continue them.
+    pub fn in_conversation(
+        mut self,
+        scope: &str,
+        mcp: Option<Arc<McpClients>>,
+        approval_policy: Option<Arc<approval_policy::ApprovalPolicy>>,
+    ) -> Self {
+        let mut conversations = CONVERSATIONS.lock().unwrap_or_else(|p| p.into_inner());
+        self.registry = Arc::clone(conversations.entry(scope.to_owned()).or_default());
+        self.background = Some(BackgroundHost {
+            mcp,
+            approval_policy,
+        });
+        self
+    }
+
+    pub(crate) fn offers_background(&self) -> bool {
+        self.background.is_some()
     }
 
     fn allocate_id(&self) -> String {
@@ -205,10 +287,15 @@ impl Delegation {
         &self,
         subagent_id: String,
         goal: String,
+        background: bool,
     ) -> (Arc<AtomicBool>, Arc<Mutex<Vec<String>>>) {
+        let mut reg = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+        // A background child is registered when it is dispatched and again when it starts.
+        if let Some(live) = reg.live.get(&subagent_id) {
+            return (Arc::clone(&live.stop_flag), Arc::clone(&live.steer_queue));
+        }
         let stop_flag = Arc::new(AtomicBool::new(false));
         let steer_queue = Arc::new(Mutex::new(Vec::new()));
-        let mut reg = self.registry.lock().unwrap_or_else(|p| p.into_inner());
         reg.live.insert(
             subagent_id.clone(),
             LiveSubagent {
@@ -217,6 +304,7 @@ impl Delegation {
                 started_at: Instant::now(),
                 stop_flag: Arc::clone(&stop_flag),
                 steer_queue: Arc::clone(&steer_queue),
+                background,
             },
         );
         (stop_flag, steer_queue)
@@ -246,6 +334,9 @@ impl Delegation {
                     claimed: false,
                 },
             );
+            while reg.finished.len() > MAX_FINISHED {
+                reg.finished.pop_first();
+            }
         } else {
             reg.finished.remove(subagent_id);
         }
@@ -293,6 +384,22 @@ impl Delegation {
         };
         entry.stop_flag.store(true, Ordering::SeqCst);
         true
+    }
+
+    /// Background children of several calls add up, so the limit of one call holds for all.
+    fn room_for(&self, requested: usize, background: bool) -> Result<(), String> {
+        if !background {
+            return Ok(());
+        }
+        let reg = self.registry.lock().unwrap_or_else(|p| p.into_inner());
+        let running = reg.live.values().filter(|child| child.background).count();
+        let limit = self.settings.max_concurrent_children;
+        if running + requested > limit {
+            return Err(format!(
+                "{running} subagents already run in the background; with {requested} more there would be over {limit} (delegation.max_concurrent_children). Wait for their results, or leave background out."
+            ));
+        }
+        Ok(())
     }
 
     fn claim_finished(&self, subagent_id: &str) -> Result<(Task, TurnHistory), String> {
@@ -355,7 +462,7 @@ impl Delegation {
     }
 }
 
-pub(crate) fn schema(max_children: usize) -> Value {
+pub(crate) fn schema(max_children: usize, background: bool) -> Value {
     let mut schema: Value =
         serde_json::from_str(include_str!("schemas/delegate_task.json")).unwrap_or_default();
     if let Some(text) = schema
@@ -368,8 +475,46 @@ pub(crate) fn schema(max_children: usize) -> Value {
         );
         *text = Value::String(replaced);
     }
+    // The reference sends children to the background by itself. Here the model asks for it, and
+    // only where the conversation can take the results later.
+    let (results, lasting) = if background {
+        schema["parameters"]["properties"]["background"] = json!({"type": "boolean", "default": false,
+            "description": "For 'spawn' and 'continue': return at once and report the results when all children of this call have finished."});
+        (
+            format!("{WITHIN_THE_CALL} {IN_THE_BACKGROUND}"),
+            "cronjob. Stopping the turn stops the subagents inside the call. Background subagents go on until they finish, the user stops them (/background stop, /new) or the program exits.",
+        )
+    } else {
+        (
+            format!("{WITHIN_THE_CALL} {NOTHING_AFTER_THE_CALL}"),
+            "cronjob. Stopping the turn stops the subagents.",
+        )
+    };
+    if let Some(text) = schema["description"].as_str() {
+        let mut text = text.to_owned();
+        for (from, to, instead) in [
+            (
+                "Sessions without a later-result consumer",
+                "\n\nUSE FOR",
+                results.as_str(),
+            ),
+            ("cronjob or terminal(", "\n\nRULES", lasting),
+        ] {
+            let start = text.find(from);
+            let end = start.and_then(|at| Some(at + text[at..].find(to)?));
+            if let (Some(start), Some(end)) = (start, end) {
+                text.replace_range(start..end, instead);
+            }
+        }
+        schema["description"] = Value::String(text);
+    }
     json!({"type": "function", "function": schema})
 }
+
+const WITHIN_THE_CALL: &str = "The children work in parallel inside this call, which returns when all have finished, with their results.";
+const NOTHING_AFTER_THE_CALL: &str =
+    "Nothing goes on after it has returned: never say that subagents work in the background.";
+const IN_THE_BACKGROUND: &str = "With background=true the call returns at once with the ids of the children, and they go on when your turn has ended; their results come to you later in one message, tagged [BACKGROUND SUBAGENT NOTIFICATION]. Use it only when the user wants to go on talking meanwhile, or when you have independent work to do. Then say what is running and END YOUR TURN: never wait or poll. Background children share the files with you, so leave alone the files they work on. Never say that subagents work in the background unless you started them with background=true.";
 
 #[derive(Clone, Debug)]
 struct Task {
@@ -664,6 +809,7 @@ struct Family<'a> {
     fallbacks: &'a [ModelRoute],
     workspace: String,
     session: String,
+    background: bool,
 }
 
 /// Clears up after a child whose turn was dropped because its parent was stopped.
@@ -701,13 +847,14 @@ async fn run_child(
     followup_query: Option<String>,
     family: &Family<'_>,
 ) -> ChildRun {
-    let (stop_flag, steer_queue) = family
-        .delegation
-        .register_live(subagent_id.clone(), task.goal.clone());
+    let (stop_flag, steer_queue) =
+        family
+            .delegation
+            .register_live(subagent_id.clone(), task.goal.clone(), family.background);
     let mut abandoned = AbandonedChild {
         delegation: family.delegation,
         id: &subagent_id,
-        session: format!("{}#child{index}", family.session),
+        session: format!("{}#{subagent_id}", family.session),
         armed: true,
     };
     let inner = run_child_inner(
@@ -745,6 +892,8 @@ async fn run_child(
         }
         _ => inner.await,
     };
+    crate::terminal::forget_session(&abandoned.session);
+    crate::execute_code::end_session(&abandoned.session).await;
     abandoned.armed = false;
     let missed = family
         .delegation
@@ -780,8 +929,9 @@ async fn run_child_inner(spec: ChildRunSpec<'_>, family: &Family<'_>) -> ChildRu
         fallbacks,
         workspace,
         session: parent_session,
+        background: _,
     } = family;
-    let session = format!("{parent_session}#child{index}");
+    let session = format!("{parent_session}#{subagent_id}");
     let next_depth = parent.delegate_depth.saturating_add(1);
     let policy = if next_depth >= delegation.settings.max_spawn_depth {
         parent.tools.without_tools(&BLOCKED_FOR_CHILDREN)
@@ -1084,6 +1234,231 @@ fn handle_control_action(
     ))
 }
 
+/// One child to run: a new one, or a finished one with its conversation and next instruction.
+struct Job {
+    id: String,
+    task: Task,
+    continued: Option<(TurnHistory, String)>,
+}
+
+/// Run the children of one call and wait for all of them.
+async fn run_jobs(jobs: Vec<Job>, family: &Family<'_>) -> Value {
+    let started = Instant::now();
+    let results = join_all(jobs.into_iter().enumerate().map(|(index, job)| async move {
+        let began = Instant::now();
+        let (history, query) = job.continued.unzip();
+        let run = run_child(index, job.id, &job.task, history, query, family).await;
+        format_result_entry(index, &job.task, &run, began.elapsed(), &family.route.model)
+    }))
+    .await;
+    json!({"results": results, "total_duration_seconds": round2(started.elapsed())})
+}
+
+/// Owned copies of what the turn lends to its children.
+struct Detached {
+    delegation: Delegation,
+    host: BackgroundHost,
+    route: ModelRoute,
+    fallbacks: Vec<ModelRoute>,
+    scope: String,
+    web: Option<crate::web_tools::WebSettings>,
+    browser: Option<crate::browser_cdp::BrowserSettings>,
+    vision: Option<crate::vision_tool::VisionSettings>,
+    vision_route: Option<ModelRoute>,
+    image_gen: Option<crate::image_gen::ImageGenSettings>,
+    tts: Option<crate::tts_tool::TtsSettings>,
+    stt: Option<crate::stt::SttSettings>,
+    x_search: Option<crate::x_search::XSearchSettings>,
+    root: PathBuf,
+    profile: Option<PathBuf>,
+    compression: Option<crate::compaction::CompactionSettings>,
+    summarizer: Option<ModelRoute>,
+    intent_ack_continuation: crate::stall_guards::IntentAckContinuation,
+    terminal_env: Option<crate::terminal::TerminalSettings>,
+    tools: crate::tool_policy::ToolPolicy,
+    max_turns: u32,
+    approval_timeout_secs: Option<u32>,
+    terminal_approval_timeout_secs: Option<u32>,
+    terminal_local: bool,
+    keep_phone_numbers: bool,
+    stall_guards: bool,
+    clarify_timeout_secs: u32,
+    delegate_depth: u32,
+    image_input_mode_text: bool,
+}
+
+impl Detached {
+    fn new(
+        options: &TurnOptions<'_>,
+        delegation: &Delegation,
+        (route, fallbacks): (&ModelRoute, &[ModelRoute]),
+        host: &BackgroundHost,
+    ) -> Self {
+        Self {
+            // Children of background children work inside the calls of their parents.
+            delegation: Delegation {
+                background: None,
+                ..delegation.clone()
+            },
+            host: host.clone(),
+            route: route.clone(),
+            fallbacks: fallbacks.to_vec(),
+            scope: options.state_key().to_owned(),
+            web: options.web.cloned(),
+            browser: options.browser.cloned(),
+            vision: options.vision.cloned(),
+            vision_route: options.vision_route.cloned(),
+            image_gen: options.image_gen.cloned(),
+            tts: options.tts.cloned(),
+            stt: options.stt.cloned(),
+            x_search: options.x_search.cloned(),
+            root: options.root.to_owned(),
+            profile: options.profile.map(ToOwned::to_owned),
+            compression: options.compression.cloned(),
+            summarizer: options.summarizer.cloned(),
+            intent_ack_continuation: options.intent_ack_continuation.clone(),
+            terminal_env: options.terminal_env.cloned(),
+            tools: options.tools.clone(),
+            max_turns: options.max_turns,
+            approval_timeout_secs: options.approval_timeout_secs,
+            terminal_approval_timeout_secs: options.terminal_approval_timeout_secs,
+            terminal_local: options.terminal_local,
+            keep_phone_numbers: options.keep_phone_numbers,
+            stall_guards: options.stall_guards,
+            clarify_timeout_secs: options.clarify_timeout_secs,
+            delegate_depth: options.delegate_depth,
+            image_input_mode_text: options.image_input_mode_text,
+        }
+    }
+
+    fn options(&self) -> TurnOptions<'_> {
+        TurnOptions {
+            mcp: self.host.mcp.as_deref(),
+            web: self.web.as_ref(),
+            browser: self.browser.as_ref(),
+            memory: None,
+            vision: self.vision.as_ref(),
+            vision_route: self.vision_route.as_ref(),
+            image_gen: self.image_gen.as_ref(),
+            tts: self.tts.as_ref(),
+            stt: self.stt.as_ref(),
+            x_search: self.x_search.as_ref(),
+            root: &self.root,
+            profile: self.profile.as_deref(),
+            session_id: None,
+            single_query: false,
+            max_turns: self.max_turns,
+            approval_timeout_secs: self.approval_timeout_secs,
+            terminal_approval_timeout_secs: self.terminal_approval_timeout_secs,
+            terminal_local: self.terminal_local,
+            compression: self.compression.as_ref(),
+            summarizer: self.summarizer.as_ref(),
+            compaction_guard: None,
+            unfinished: None,
+            keep_phone_numbers: self.keep_phone_numbers,
+            stall_guards: self.stall_guards,
+            intent_ack_continuation: &self.intent_ack_continuation,
+            terminal_env: self.terminal_env.as_ref(),
+            clarify_timeout_secs: self.clarify_timeout_secs,
+            tools: &self.tools,
+            journal: None,
+            delegation: Some(&self.delegation),
+            system_prompt_override: None,
+            ephemeral_system_prompt: None,
+            child: None,
+            delegate_depth: self.delegate_depth,
+            cancel_flag: None,
+            steer_queue: None,
+            user_queue: None,
+            prefill: None,
+            state_scope: Some(&self.scope),
+            approval_policy: self.host.approval_policy.as_deref(),
+            image_input_mode_text: self.image_input_mode_text,
+            user_images: &[],
+        }
+    }
+
+    async fn run(self, jobs: Vec<Job>) {
+        let options = self.options();
+        let family = family(
+            &options,
+            &self.delegation,
+            &self.route,
+            &self.fallbacks,
+            true,
+        );
+        let results = run_jobs(jobs, &family).await;
+        crate::background::report_subagents(
+            &self.scope,
+            &format!("Background subagents have finished:\n{results}"),
+        );
+    }
+}
+
+fn family<'a>(
+    options: &'a TurnOptions<'a>,
+    delegation: &'a Delegation,
+    route: &'a ModelRoute,
+    fallbacks: &'a [ModelRoute],
+    background: bool,
+) -> Family<'a> {
+    Family {
+        options,
+        delegation,
+        route: delegation.route.as_ref().unwrap_or(route),
+        fallbacks: if delegation.route.is_some() {
+            &[]
+        } else {
+            fallbacks
+        },
+        workspace: options
+            .root
+            .canonical()
+            .unwrap_or_else(|_| options.root.to_path_buf())
+            .display()
+            .to_string(),
+        session: options.state_key().to_owned(),
+        background,
+    }
+}
+
+/// Run `jobs` inside the call, or send them to the background and say so.
+async fn dispatch(
+    options: &TurnOptions<'_>,
+    delegation: &Delegation,
+    (route, fallbacks): (&ModelRoute, &[ModelRoute]),
+    jobs: Vec<Job>,
+    background: bool,
+) -> Value {
+    let Some(host) = delegation.background.as_ref().filter(|_| background) else {
+        let family = family(options, delegation, route, fallbacks, false);
+        return run_jobs(jobs, &family).await;
+    };
+    let started: Vec<Value> = jobs
+        .iter()
+        .map(|job| json!({"subagent_id": job.id, "goal": job.task.goal}))
+        .collect();
+    // They count as running from now on, before the task gets its first turn.
+    for job in &jobs {
+        delegation.register_live(job.id.clone(), job.task.goal.clone(), true);
+    }
+    let detached = Detached::new(options, delegation, (route, fallbacks), host);
+    let task = tokio::spawn(detached.run(jobs)).abort_handle();
+    {
+        let mut registry = delegation
+            .registry
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        registry.tasks.retain(|task| !task.is_finished());
+        registry.tasks.push(task);
+    }
+    json!({
+        "status": "running in the background",
+        "subagents": started,
+        "note": "Their results come in one message when all have finished. Do not wait or poll: finish what does not depend on them, say what is running, and end your turn."
+    })
+}
+
 pub(crate) fn call<'a>(
     cx: &'a mut ToolContext<'_, '_>,
     arguments: &'a str,
@@ -1104,6 +1479,11 @@ pub(crate) fn call<'a>(
             .unwrap_or_default();
         let subagent_id_arg = args.get("subagent_id").and_then(Value::as_str);
         let message_arg = args.get("message").and_then(Value::as_str);
+
+        let background = args["background"] == true;
+        if background && delegation.background.is_none() {
+            return error("background=true is not available in this run. Leave it out: the call then returns the results.");
+        }
 
         if matches!(action.as_str(), "list" | "steer" | "stop") {
             return handle_control_action(&action, subagent_id_arg, message_arg, delegation);
@@ -1128,6 +1508,9 @@ pub(crate) fn call<'a>(
                     "Delegation depth limit reached (depth={depth}, max_spawn_depth={max_spawn})."
                 ));
             }
+            if let Err(message) = delegation.room_for(1, background) {
+                return error(&message);
+            }
             let (task, history) = match delegation.claim_finished(sid) {
                 Ok(pair) => pair,
                 Err(message) => return error(&message),
@@ -1136,38 +1519,19 @@ pub(crate) fn call<'a>(
                 delegation.release_finished(sid, history);
                 return error(&message);
             }
-            let workspace = cx
-                .options
-                .root
-                .canonical()
-                .unwrap_or_else(|_| cx.options.root.to_path_buf())
-                .display()
-                .to_string();
-            let family = Family {
-                options: cx.options,
-                delegation,
-                route: delegation.route.as_ref().unwrap_or(cx.route),
-                fallbacks: if delegation.route.is_some() {
-                    &[]
-                } else {
-                    cx.fallbacks
-                },
-                workspace,
-                session: cx.options.state_key().to_owned(),
+            let job = Job {
+                id: sid.to_owned(),
+                task,
+                continued: Some((history, msg.to_owned())),
             };
-            let started = Instant::now();
-            let run = run_child(
-                0,
-                sid.to_owned(),
-                &task,
-                Some(history),
-                Some(msg.to_owned()),
-                &family,
+            return dispatch(
+                cx.options,
+                delegation,
+                (cx.route, cx.fallbacks),
+                vec![job],
+                background,
             )
             .await;
-            let elapsed = started.elapsed();
-            let entry = format_result_entry(0, &task, &run, elapsed, &family.route.model);
-            return json!({"results": [entry], "total_duration_seconds": round2(elapsed)});
         }
         if !action.is_empty() && action != "spawn" {
             return error(&format!(
@@ -1194,55 +1558,28 @@ pub(crate) fn call<'a>(
         }) {
             return error("delegate_task 'images' are not supported in this runtime: subagents cannot be given images.");
         }
+        if let Err(message) = delegation.room_for(tasks.len(), background) {
+            return error(&message);
+        }
         if let Err(message) = delegation.charge(tasks.len() as u32) {
             return error(&message);
         }
-        let workspace = cx
-            .options
-            .root
-            .canonical()
-            .unwrap_or_else(|_| cx.options.root.to_path_buf())
-            .display()
-            .to_string();
-        let family = Family {
-            options: cx.options,
-            delegation,
-            route: delegation.route.as_ref().unwrap_or(cx.route),
-            fallbacks: if delegation.route.is_some() {
-                &[]
-            } else {
-                cx.fallbacks
-            },
-            workspace,
-            session: cx.options.state_key().to_owned(),
-        };
-        let ids: Vec<String> = (0..tasks.len()).map(|_| delegation.allocate_id()).collect();
-        let started = Instant::now();
-        let runs = join_all(tasks.iter().enumerate().map(|(index, task)| {
-            let family = &family;
-            let sid = ids[index].clone();
-            async move {
-                let began = Instant::now();
-                let run = run_child(index, sid, task, None, None, family).await;
-                let session = format!("{}#child{index}", family.session);
-                crate::terminal::forget_session(&session);
-                crate::execute_code::end_session(&session).await;
-                (run, began.elapsed())
-            }
-        }))
-        .await;
-        let mut results = Vec::new();
-        for (index, (run, elapsed)) in runs.into_iter().enumerate() {
-            let task = &tasks[index];
-            results.push(format_result_entry(
-                index,
+        let jobs = tasks
+            .into_iter()
+            .map(|task| Job {
+                id: delegation.allocate_id(),
                 task,
-                &run,
-                elapsed,
-                &family.route.model,
-            ));
-        }
-        json!({"results": results, "total_duration_seconds": round2(started.elapsed())})
+                continued: None,
+            })
+            .collect();
+        dispatch(
+            cx.options,
+            delegation,
+            (cx.route, cx.fallbacks),
+            jobs,
+            background,
+        )
+        .await
     })
 }
 
@@ -1253,6 +1590,49 @@ fn round2(duration: Duration) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_model_is_told_when_children_end_with_the_call() {
+        for background in [false, true] {
+            let schema = schema(3, background);
+            let text = schema["function"]["description"].as_str().unwrap();
+            assert!(
+                text.contains(WITHIN_THE_CALL) && text.contains("USE FOR"),
+                "{text}"
+            );
+            assert_eq!(text.contains(IN_THE_BACKGROUND), background, "{text}");
+            assert_eq!(text.contains(NOTHING_AFTER_THE_CALL), !background, "{text}");
+            let offered = &schema["function"]["parameters"]["properties"]["background"];
+            assert_eq!(offered.is_object(), background);
+            for gone in ["later-result consumer", "terminal(background=True"] {
+                assert!(!text.contains(gone), "{gone}: {text}");
+            }
+        }
+    }
+
+    #[test]
+    fn background_children_of_all_calls_share_one_limit() {
+        let settings = DelegationSettings {
+            max_concurrent_children: 2,
+            ..Default::default()
+        };
+        let scope = "bg-limit";
+        let first = Delegation::new(settings.clone(), false).in_conversation(scope, None, None);
+        first.register_live("sa_1".into(), "one".into(), true);
+        first.register_live("sa_2".into(), "two".into(), false);
+        // What is said to a child before it starts is not lost.
+        assert!(first.steer_live("sa_1", "hurry"));
+        let (_, steer) = first.register_live("sa_1".into(), "one".into(), true);
+        assert_eq!(*steer.lock().unwrap(), ["hurry"]);
+        // The next turn of the conversation knows them; only background children count.
+        let next = Delegation::new(settings, false).in_conversation(scope, None, None);
+        assert!(next.room_for(1, true).is_ok());
+        assert!(next.room_for(2, true).unwrap_err().contains("over 2"));
+        assert!(next.room_for(2, false).is_ok());
+        assert_eq!(background_goals(scope), ["one"]);
+        forget_conversation(scope);
+        assert!(background_goals(scope).is_empty());
+    }
 
     fn tasks(value: Value) -> Result<Vec<Task>, String> {
         normalize(&json!({"tasks": value}), 3)
@@ -1427,8 +1807,8 @@ mod tests {
             ),
             (10, 2, 250)
         );
-        let text =
-            schema(4)["function"]["parameters"]["properties"]["tasks"]["description"].to_string();
+        let text = schema(4, false)["function"]["parameters"]["properties"]["tasks"]["description"]
+            .to_string();
         assert!(text.contains("up to 4 for this user"), "{text}");
     }
 

@@ -273,6 +273,27 @@ pub fn write_stdout_line(line: &str) {
     let _ = output.flush();
 }
 
+/// The question of a turn that starts because background work has something to tell.
+pub(crate) const BACKGROUND_WAKE: &str =
+    "Background work has reported. Go on with the work it was for, or tell me its result.";
+
+/// What background work has reported since the last turn goes to the model with the question.
+/// Returns the question and the reports, which a failed turn gives back.
+fn with_background_reports(query: String, scope: Option<&str>) -> (String, Option<String>) {
+    let reports = scope.and_then(hermes_runtime::background::take_reports);
+    match &reports {
+        Some(reports) => (format!("{query}\n\n{reports}"), Some(reports.clone())),
+        None => (query, None),
+    }
+}
+
+/// The turn that took `reports` has failed and is not in the history.
+fn give_back(reports: Option<String>, scope: Option<&str>) {
+    if let (Some(reports), Some(scope)) = (reports, scope) {
+        hermes_runtime::background::return_reports(scope, reports);
+    }
+}
+
 /// Messages for the running turn, taken before its next request to the model.
 pub type UserQueue = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
@@ -920,6 +941,8 @@ where
         Some(expanded) => expanded.text,
         None => request.query.clone(),
     };
+    let (effective_query, reports) =
+        with_background_reports(effective_query, request.state_scope.as_deref());
 
     let mut approve = approve;
     let estimate_compaction = until_cancelled(
@@ -1108,8 +1131,11 @@ where
                     }
                 }
                 *session_history = turn.into_history();
-            } else if let Some(mut w) = writer.take() {
-                w.forget_turn();
+            } else {
+                if let Some(mut w) = writer.take() {
+                    w.forget_turn();
+                }
+                give_back(reports, request.state_scope.as_deref());
             }
             let msg = match err {
                 TurnError::Provider(ProviderError::HttpStatus(code, text)) if text.is_empty() => {
@@ -1670,6 +1696,17 @@ where
     let delegation =
         hermes_runtime::delegation::Delegation::new(request.delegation.clone(), request.oneshot)
             .with_route(delegate_route);
+    // Only a conversation in a program that goes on can take results after the turn.
+    let conversation = request
+        .state_scope
+        .clone()
+        .or_else(|| writer.as_ref()?.session_id().map(str::to_owned));
+    let delegation = match conversation.as_deref() {
+        Some(scope) if shared_mcp && !request.oneshot && !request.single_query => {
+            delegation.in_conversation(scope, mcp.clone(), request.approval_policy.clone())
+        }
+        _ => delegation,
+    };
     let options = TurnOptions {
         single_query: request.single_query,
         journal: journal.as_ref(),
@@ -1781,6 +1818,8 @@ where
         }
         None => request.query.clone(),
     };
+    let (effective_query, reports) =
+        with_background_reports(effective_query, conversation.as_deref());
 
     let mut receiving = true;
     let mut failed = None;
@@ -1929,7 +1968,10 @@ where
                             )));
                         }
                     },
-                    None => writer.forget_turn(),
+                    None => {
+                        writer.forget_turn();
+                        give_back(reports, conversation.as_deref());
+                    }
                 }
             }
             return Err(match error {

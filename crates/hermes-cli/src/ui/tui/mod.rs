@@ -390,6 +390,8 @@ pub struct TuiApp {
     pub(super) turn_query: Option<String>,
     /// Messages written during the turn that the model has not got yet.
     pub(super) user_queue: chat::UserQueue,
+    /// Commands and subagents of this conversation that run in the background now.
+    pub(super) in_background: usize,
     /// When the last key went into the composer during a turn.
     pub(super) last_typed_at: Option<Instant>,
     pub(super) last_listed_sessions: Vec<String>,
@@ -431,6 +433,7 @@ impl TuiApp {
             turn_usage: None,
             turn_query: None,
             user_queue: Default::default(),
+            in_background: 0,
             last_typed_at: None,
             last_listed_sessions: Vec::new(),
             modal: None,
@@ -1007,6 +1010,8 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
 
     let mut tick = tokio::time::interval(Duration::from_millis(65));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut background_tick = tokio::time::interval(Duration::from_millis(500));
+    background_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut active_handle: Option<JoinHandle<()>> = None;
     let mut turn_rx: Option<mpsc::UnboundedReceiver<TurnMsg>> = None;
     let mut pending_events: VecDeque<TermEvent> = VecDeque::new();
@@ -1047,6 +1052,24 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
                     app.spinner_tick = app.spinner_tick.wrapping_add(1);
                     dismiss_stale_modal(&mut app, state, true);
                     dirty = true;
+                    continue;
+                }
+                _ = background_tick.tick() => {
+                    let (running, reported) = hermes_runtime::background::activity(&state.scope);
+                    dirty |= running != app.in_background;
+                    app.in_background = running;
+                    // After an error or Ctrl-C the person goes on first.
+                    if reported && !app.is_busy() && app.modal.is_none() && state.unsaved.is_none() {
+                        start_turn(
+                            home,
+                            &mut app,
+                            state,
+                            chat::BACKGROUND_WAKE.to_owned(),
+                            &mut active_handle,
+                            &mut turn_rx,
+                        );
+                        dirty = true;
+                    }
                     continue;
                 }
                 maybe_msg = async {
@@ -1585,7 +1608,11 @@ fn start_turn(
     active_handle: &mut Option<JoinHandle<()>>,
     turn_rx: &mut Option<mpsc::UnboundedReceiver<TurnMsg>>,
 ) {
-    state.feed_entries.push(FeedEntry::User(query.clone()));
+    if query == chat::BACKGROUND_WAKE {
+        TuiApp::push_notice(state, NoticeKind::Info, "Background work has reported.");
+    } else {
+        state.feed_entries.push(FeedEntry::User(query.clone()));
+    }
     crate::ui::emit_terminal_status(
         state.request.terminal_osc().status,
         ActiveUi::Tui,
@@ -2132,7 +2159,9 @@ async fn handle_key_event(
                 app.insert_char('\n');
                 return None;
             }
-            if app.is_busy() {
+            // What runs in the background can be looked at and stopped during a turn too.
+            let for_background = app.input.trim_start().starts_with("/background");
+            if app.is_busy() && !for_background {
                 app.queue_message(state, home);
                 return None;
             }
@@ -3000,6 +3029,13 @@ async fn handle_slash_command(
                 },
                 format!("(Tip: `/reload-mcp` is now `/reload mcp`)\n{msg}"),
             );
+        }
+        "background" => {
+            let (kind, text) = match crate::ui::background_command(&state.scope, argument).await {
+                Ok(text) => (NoticeKind::Info, text),
+                Err(text) => (NoticeKind::Warn, text),
+            };
+            TuiApp::push_notice(state, kind, text);
         }
         "reload-skills" => {
             TuiApp::push_notice(
