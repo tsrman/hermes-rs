@@ -1,4 +1,4 @@
-"""End-to-end check of deploy/openwebui against a real Open WebUI. Needs Docker, not part of the gate.
+"""End-to-end check of deploy/openwebui against a real Open WebUI. Needs Docker; GitHub runs it in docker.yml.
 
     docker build --build-arg HSR_FEATURES=embedded-python -t hermes-rs:embedded .
     python3 -m compat.openwebui_e2e --hsr-image hermes-rs:embedded

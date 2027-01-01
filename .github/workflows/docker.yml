@@ -18,6 +18,10 @@ on:
       - '.dockerignore'
       - 'compose.yaml'
       - 'deploy/openwebui/**'
+      - 'compat/openwebui_*.py'
+      - 'compat/model_server.py'
+      # Every release changes the version here, so every release meets a real Open WebUI.
+      - 'crates/hermes-cli/Cargo.toml'
       - '.github/workflows/docker.yml'
   workflow_dispatch:
 
@@ -126,6 +130,12 @@ jobs:
           done
           protocols=$(docker run --rm --entrypoint ffmpeg hsr:smoke -hide_banner -protocols)
           if grep -qwE 'https?|tcp' <<<"$protocols"; then exit 1; fi
+
+      # Synthetic keys and a scripted model. Tags skip it: their commit was checked in its pull request.
+      - name: Test the agent with a real Open WebUI
+        if: matrix.variant == 'embedded' && github.ref_type != 'tag'
+        timeout-minutes: 25
+        run: python3 -u -m compat.openwebui_e2e --hsr-image hsr:smoke
 
   broker-smoke:
     name: Build and smoke-test Open WebUI broker image
