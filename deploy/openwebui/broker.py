@@ -279,6 +279,7 @@ class User:
     paused: float = 0.0  # seconds of this run spent on that
     waiting: bool = False
     tool_calls: int = 0
+    fetched: dict[str, tuple[int, int]] = field(default_factory=dict)  # files put in during a run
     tool_results: dict[str, asyncio.Future] = field(default_factory=dict)
     send: Callable | None = None  # an event to the Pipe of the current run
     trace: traces.Run | None = None  # of the current run, if traces are configured
@@ -906,11 +907,13 @@ async def put_file(request: web.Request) -> web.Response:
             if sum(s for s, _ in files.values()) + size > broker.settings.quota_bytes:
                 raise Refused(507, say(*FULL))
 
+            stored_at = int(time.time())
+
             async def tar_stream():
                 folder = tarfile.TarInfo("uploads")
                 folder.type, folder.mode = tarfile.DIRTYPE, 0o755
                 info = tarfile.TarInfo(path)
-                info.size, info.mode, info.mtime = size, 0o644, int(time.time())
+                info.size, info.mode, info.mtime = size, 0o644, stored_at
                 for item in (folder, info):
                     item.uid = item.gid = SANDBOX_UID
                     yield item.tobuf(tarfile.GNU_FORMAT)
@@ -924,6 +927,8 @@ async def put_file(request: web.Request) -> web.Response:
                 params={"path": WORKSPACE},
                 data=tar_stream(),
             )
+            if user.running:
+                user.fetched[path] = (size, stored_at)
     user.last_used = time.monotonic()
     return web.json_response({"path": path, "stored": True})
 
@@ -1081,6 +1086,7 @@ async def create_run(request: web.Request) -> web.StreamResponse:
         raise Refused(409, say(*BUSY))
     user.running, user.model_calls, user.audio_requests = True, 0, 0
     user.model_status = user.tool_calls = 0
+    user.fetched = {}
     user.run_id, user.run_task = str(body.get("id") or ""), asyncio.current_task()
     user.tools = tools
     user.asking = {tool["name"] for tool in body.get("tools") or [] if tool.get("ask") is True}
@@ -1335,7 +1341,15 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
     try:
         after = await broker.listing(sandbox)
         named = named_files(str((final or {}).get("output") or (final or {}).get("error") or ""), after)
-        changed = [path for path in sorted(after) if before.get(path) != after[path]]
+        # What the run has only taken from a knowledge base is not its result.
+        untouched = {
+            path for path, (size, at) in user.fetched.items()
+            if path in after and after[path][0] == size and int(float(after[path][1])) == at
+        }
+        changed = [
+            path for path in sorted(after)
+            if before.get(path) != after[path] and path not in untouched
+        ]
         # An answer may name a file of an earlier run, for example one that was stopped.
         results = [
             {"path": path, "size": after[path][0]} for path in dict.fromkeys(named + changed)

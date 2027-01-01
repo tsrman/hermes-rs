@@ -108,6 +108,9 @@ pub(crate) fn sandbox_tools(env: &ToolEnv) -> Vec<&'static str> {
             "video_frames" => env.video_frames_available,
             _ => false,
         })
+        .chain(crate::knowledge::offered(
+            env.mcp_tools.iter().map(|tool| tool.exposed.as_str()),
+        ))
         .collect()
 }
 
@@ -130,6 +133,16 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
         if tools.contains(&"transcribe") {
             text.push_str(
                 "\n\nAudio and video (`from hermes_tools import transcribe`): transcribe(path, language=None, start=None, end=None) returns {'success', 'duration', 'times': 'exact'|'approximate', 'segments': [{'start', 'end', 'text'}]} in seconds. Save the result to a file: it takes minutes for a long recording.",
+            );
+        }
+        if tools.contains(&"kb_search") {
+            text.push_str(
+                "\n\nKnowledge bases (`from hermes_tools import kb_search, kb_read`): kb_search(queries=['wording 1', 'wording 2', ...], exact=['No. 47-HR'], limit=10) searches in several wordings at once (synonyms, full and short names, the language of the documents) and returns {'passages': [{'source', 'file_id', 'text', 'found_by'}], 'lines'} with the best first; `exact` is for numbers, codes and names. kb_read(file_id, find=['words']) returns only the places of a long document that have these words in any form, with their neighbours; without `find` it returns all of its 'text' to work on in Python: do not print a long one. Prefer them to single mcp__openwebui__query_knowledge_files calls, and name the source documents in your answer.",
+            );
+        }
+        if tools.contains(&"kb_save") {
+            text.push_str(
+                "\n\nkb_save(file_id) from `hermes_tools` copies the original file of a knowledge base document (Word, Excel, PDF, drawing) into the current directory and returns {'path', 'filename'}: to fill in a template with docx_edit, to calculate with a table, to look at pages and pictures. Save the result under another name.",
             );
         }
         if tools.contains(&"video_frames") {
@@ -195,7 +208,43 @@ def retry(fn, max_attempts=3, delay=2):
 
 "#;
 
-    const STUBS: [(&str, &str); 31] = [
+    const STUBS: [(&str, &str); 34] = [
+        (
+            "kb_save",
+            r#"def kb_save(file_id):
+    """Copy the original file of a knowledge base document into the current directory.
+
+    Returns {'status', 'path', 'filename'}: open 'path' with docx_edit, xlsx_read and so on.
+    """
+    return _call('kb_save', {'file_id': file_id})
+
+
+"#,
+        ),
+        (
+            "kb_search",
+            r#"def kb_search(queries=None, exact=None, limit=10, knowledge_ids=None):
+    """Search the knowledge bases in several wordings at once and merge what is found.
+
+    queries: questions or key words in different wordings (synonyms, other languages).
+    exact: texts that must occur literally, such as numbers, codes and names.
+    Returns {'status', 'passages': [{'source', 'file_id', 'text', 'found_by'}], 'lines': [...]}.
+    """
+    return _call('kb_search', {'queries': queries, 'exact': exact, 'limit': limit, 'knowledge_ids': knowledge_ids})
+
+
+"#,
+        ),
+        (
+            "kb_read",
+            r#"def kb_read(file_id, find=None, around=1, limit=10):
+    """Read a document of a knowledge base: all of its 'text', or with find=['words'] only
+    the 'passages' that have these words in any form, with `around` paragraphs on each side."""
+    return _call('kb_read', {'file_id': file_id, 'find': find, 'around': around, 'limit': limit})
+
+
+"#,
+        ),
         (
             "web_search",
             r#"def web_search(query, limit=5):
@@ -3073,6 +3122,20 @@ async fn dispatch_sandbox_tool(
             Ok(val) => Ok(val),
             Err(_) => Err(()),
         };
+    }
+    if matches!(
+        name,
+        crate::knowledge::SEARCH | crate::knowledge::READ | crate::knowledge::SAVE
+    ) && allowed_tools.contains(&name)
+    {
+        *calls += 1;
+        let Some(mcp) = cx.options.mcp else {
+            return Ok(json!({"error": "no knowledge bases are connected"}));
+        };
+        let work = crate::knowledge::call(mcp, name, raw_args);
+        return tokio::time::timeout_at(deadline.into(), work)
+            .await
+            .map_err(|_| ());
     }
     if name == "http_request" {
         *calls += 1;

@@ -2,7 +2,7 @@
 title: Files (hsr) / Работа с файлами (hsr)
 description: Runs hsr in a private sandbox of the current user and returns the files it made.
 required_open_webui_version: 0.12.0
-version: 0.8.1
+version: 0.9.0
 """
 
 # Open WebUI Pipe for the hsr broker. Tested with Open WebUI 0.12.5.
@@ -16,6 +16,7 @@ version: 0.8.1
 import asyncio
 import base64
 import binascii
+import functools
 import hashlib
 import json
 import mimetypes
@@ -60,6 +61,19 @@ KNOWLEDGE_TOOLS = (
     "search_knowledge_files, query_knowledge_files, grep_knowledge_files, view_knowledge_file, "
     "kb_exec"
 )
+# A tool of this function, offered together with view_knowledge_file and with the same rights.
+SAVE_TOOL = "save_knowledge_file"
+SAVE_SPEC = {
+    "description": "Copy the original file of a knowledge base document (Word, Excel, PDF and so "
+    "on) into the current directory and return its path. Use it to fill in a template, to "
+    "calculate with a table or to look at drawings and pictures; for its text alone use "
+    "view_knowledge_file.",
+    "parameters": {
+        "type": "object",
+        "properties": {"file_id": {"type": "string", "description": "The ID of the file"}},
+        "required": ["file_id"],
+    },
+}
 TOOL_SECONDS = 110  # less than the broker waits
 MAX_TOOL_CHARS = 200_000
 IMAGE_TYPES = {
@@ -126,6 +140,8 @@ def sources_of(name: str, result: str) -> list[dict]:
         return []
     if name == "view_knowledge_file" and isinstance(found, dict) and "error" not in found:
         found = [{**found, "source": found.get("filename"), "file_id": found.get("id")}]
+    elif name == SAVE_TOOL and isinstance(found, dict) and "error" not in found:
+        found = [{**found, "source": found.get("filename"), "content": found.get("begins")}]
     elif name != "query_knowledge_files" or not isinstance(found, list):
         return []
     sources = {}
@@ -489,7 +505,28 @@ class Pipe:
             elif tool.get("type") == "mcp" and listed(name, self.valves.mcp_tools):
                 ask = not listed(name, self.valves.mcp_without_asking)
                 tools[short_name(name)] = {**tool, "title": name, "ask": ask}
+        view = tools.get("view_knowledge_file")
+        if view and view["type"] == "builtin":
+            tools[SAVE_TOOL] = {
+                "type": "builtin", "title": SAVE_TOOL, "ask": False, "spec": SAVE_SPEC,
+                "callable": None,  # needs the connection of the answer, see _answer
+            }
         return tools
+
+    async def _save(self, http, request, person: Person, view, file_id: str) -> dict:
+        """Copy the original of a document into the workspace, if the person may read it."""
+        # Open WebUI checks the rights twice: for the knowledge base here, for the file below.
+        found = json.loads(await view(file_id=file_id, max_chars=300))
+        if "error" in found:
+            return {"error": found["error"]}
+        name = str(found.get("filename") or "file")
+        url = self._webui(f"/api/v1/files/{quote(file_id, safe='')}/content")
+        async with http.get(url, headers=self._webui_auth(person, request)) as source:
+            if source.status != 200:
+                return {"error": "the original file is not available, only its text"}
+            data = source.content.iter_chunked(256 * 1024)
+            path = await self._put(http, person, file_id, name, data)
+        return {"path": path, "filename": name, "file_id": file_id, "begins": found.get("content")}
 
     @staticmethod
     def _offered(tools: dict) -> list[dict]:
@@ -663,6 +700,10 @@ class Pipe:
                     http, person, str(metadata.get("message_id") or int(time.time())),
                     turns[last].get("content"),
                 )
+                if SAVE_TOOL in tools:
+                    tools[SAVE_TOOL]["callable"] = functools.partial(
+                        self._save, http, request, person, tools["view_knowledge_file"]["callable"]
+                    )
                 instructions = INSTRUCTIONS + self._about(tools)
                 system = [
                     text_of(m.get("content"))
