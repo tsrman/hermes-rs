@@ -1,4 +1,4 @@
-"""End-to-end check of deploy/openwebui against a real Open WebUI. Needs Docker, not part of the gate.
+"""End-to-end check of deploy/openwebui against a real Open WebUI. Needs Docker; GitHub runs it in docker.yml.
 
     docker build --build-arg HSR_FEATURES=embedded-python -t hermes-rs:embedded .
     python3 -m compat.openwebui_e2e --hsr-image hermes-rs:embedded
@@ -445,6 +445,19 @@ def checks(project: str, port: int) -> None:
     form = {"TOOL_SERVER_CONNECTIONS": [openwebui_mcp.connection(reader)]}
     admin.json("POST", "/api/v1/configs/tool_servers", form)
     valves = {"mcp_without_asking": "wiki_*, crm_search"}
+    admin.json("POST", "/api/v1/functions/id/hsr_files/valves/update", valves)
+
+    # The model's reasoning stays off the page until the admin turns it on.
+    thinking = json.dumps({"cells": ["print(7)"], "think": "First I count."})
+    for shown in (False, True):
+        settings = {**valves, "show_reasoning": shown}
+        admin.json("POST", "/api/v1/functions/id/hsr_files/valves/update", settings)
+        found = alice.wait_message(*alice.start_chat(thinking))
+        saved = json.dumps(found, ensure_ascii=False)
+        expect(f"reasoning in a chat, shown: {shown}", ("First I count." in saved) == shown, saved[-800:])
+        answer = alice.ask(thinking)
+        expect(f"no reasoning in a plain answer, shown: {shown}",
+               "First I count." not in answer and "reasoning" not in answer, answer[-800:])
     admin.json("POST", "/api/v1/functions/id/hsr_files/valves/update", valves)
 
     def crm_calls() -> list[str]:

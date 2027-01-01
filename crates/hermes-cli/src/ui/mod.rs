@@ -222,6 +222,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "list the commands and subagents that run in the background, or stop them",
     },
     SlashCommand {
+        name: "/usage",
+        usage: "/usage",
+        description: "show the tokens this session has used, with the part read from the cache",
+    },
+    SlashCommand {
         name: "/compress",
         usage: "/compress [topic]",
         description: "compress the current session history now",
@@ -532,6 +537,14 @@ pub enum ParsedStderr {
     Other(String),
 }
 
+/// The non-empty lines of a thought.
+pub fn thought_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|line| approval::sanitize_terminal_text(line.trim()))
+        .filter(|line| !line.is_empty())
+        .collect()
+}
+
 /// Append a raw live-output or reasoning chunk into a rolling tail buffer of at most `max_lines`
 /// non-empty sanitized lines, preserving an in-progress partial line across chunk boundaries and
 /// handling `\r` progress overwrites cleanly.
@@ -768,6 +781,11 @@ pub struct ReplState {
 pub enum FeedEntry {
     User(String),
     Assistant(String),
+    /// What the model thought before a tool call; on the screen only when `open`.
+    Thought {
+        text: String,
+        open: bool,
+    },
     Tool {
         name: String,
         detail: Option<String>,
@@ -1029,6 +1047,30 @@ pub fn load_prompt_history_for_project(home: Option<&Path>, cwd: Option<&Path>) 
 /// Record a submitted entry into in-memory prompt history and persist it to `<home>/.hsr_history`.
 pub fn record_prompt_history(home: Option<&Path>, history: &mut Vec<String>, entry: &str) {
     record_prompt_history_for_project(home, None, history, entry);
+}
+
+/// `/usage`: what the saved turns of the session have cost.
+pub(crate) fn usage_command(home: Option<&Path>, session: Option<&str>) -> Result<String, String> {
+    let (Some(home), Some(session)) = (home, session) else {
+        return Ok("Nothing has been used yet.".into());
+    };
+    let usage = hermes_runtime::storage::session_usage(home, session)
+        .map_err(|error| format!("Could not read the usage: {error}"))?;
+    let Some([new, cached, output, requests]) = usage else {
+        return Ok("Nothing has been used yet.".into());
+    };
+    let input = new + cached;
+    let share = (cached * 100).checked_div(input).unwrap_or(0);
+    let each = input.checked_div(requests).unwrap_or(0);
+    Ok(format!(
+        "This session, {requests} requests to the model:\n\
+         input   {} tokens, {share}% of them from the cache\n\
+         output  {} tokens\n\
+         a request has {} input tokens on average",
+        format_tokens_compact(input),
+        format_tokens_compact(output),
+        format_tokens_compact(each),
+    ))
 }
 
 /// `/background [stop]`: the answer for the person.

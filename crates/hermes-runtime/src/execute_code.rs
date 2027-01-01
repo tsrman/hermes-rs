@@ -130,50 +130,72 @@ pub(crate) fn schema(tools: &[&str], embedded_python: bool) -> Value {
                 text = text.replacen(&format!("{line}\n"), "", 1);
             }
         }
-        if tools.contains(&"transcribe") {
-            text.push_str(
-                "\n\nAudio and video (`from hermes_tools import transcribe`): transcribe(path, language=None, start=None, end=None) returns {'success', 'duration', 'times': 'exact'|'approximate', 'segments': [{'start', 'end', 'text'}]} in seconds. Save the result to a file: it takes minutes for a long recording.",
-            );
-        }
-        if tools.contains(&"kb_search") {
-            text.push_str(
-                "\n\nKnowledge bases (`from hermes_tools import kb_search, kb_read`): kb_search(queries=['wording 1', 'wording 2', ...], exact=['No. 47-HR'], limit=10) searches in several wordings at once (synonyms, full and short names, the language of the documents) and returns {'passages': [{'source', 'file_id', 'text', 'found_by'}], 'lines'} with the best first; `exact` is for numbers, codes and names. kb_read(file_id, find=['words']) returns only the places of a long document that have these words in any form, with their neighbours; without `find` it returns all of its 'text' to work on in Python: do not print a long one. Prefer them to single mcp__openwebui__query_knowledge_files calls, and name the source documents in your answer.",
-            );
-        }
-        if tools.contains(&"kb_save") {
-            text.push_str(
-                "\n\nkb_save(file_id) from `hermes_tools` copies the original file of a knowledge base document (Word, Excel, PDF, drawing) into the current directory and returns {'path', 'filename'}: to fill in a template with docx_edit, to calculate with a table, to look at pages and pictures. Save the result under another name.",
-            );
-        }
-        if tools.contains(&"video_frames") {
-            text.push_str(
-                "\n\nPictures from a video (`from hermes_tools import video_frames`): video_frames(path, times=[12.5, 40], every=None, width=1600) returns {'success', 'duration', 'frames': [{'time', 'until', 'path'}]}: a new picture only when the screen has changed, shown from 'time' until 'until'. The paths work in vision_analyze and in docx_write image blocks as they are; do not copy the files. Only when the user asks for the pictures themselves, pass out_dir='folder'.",
-            );
-        }
-        if embedded_python {
-            let has_vision = tools.contains(&"vision_analyze");
-            let helper_imports = if has_vision {
-                "xlsx_read, xlsx_write, docx_read, docx_write, docx_edit, pptx_read, pptx_write, pdf_read, pdf_extract_images, pdf_texts, pdf_labels, pdf_translate, pdf_tables, pdf_compare, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit, vision_analyze, http_request"
-            } else {
-                "xlsx_read, xlsx_write, docx_read, docx_write, docx_edit, pptx_read, pptx_write, pdf_read, pdf_extract_images, pdf_texts, pdf_labels, pdf_translate, pdf_tables, pdf_compare, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit, http_request"
-            };
-            let vision_line = if has_vision {
-                "\n- vision_analyze(image_url, question='Describe this image in detail.', region=None, quick=False): call the configured vision LLM (`auxiliary.vision` or the active vision-capable model) on a local image path, extracted PDF page image, `data:` URL, or `http(s)` URL and return `{'success': True, 'analysis': '...'}` directly to Python (ideal for batch OCR over images or PDF pages, scanned or vector)."
-            } else {
-                ""
-            };
-            text.push_str(&format!(
-                "\n\nBuilt-in RustPython + Office/Document/Vision/HTTP helpers (no system Python, Poppler, Tesseract, Pillow, or Office required): `from hermes_tools import {helper_imports}`.\n- xlsx_read(path, sheet=None, max_rows=5000) / xlsx_write(path, sheets=None, rows=None, sheet_name=None, headers=None): `xlsx_read` returns `{{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {{name: [[...]]}}, 'truncated': bool}}` (no `'content'` key); `xlsx_write` writes .xlsx workbooks (`sheets={{'Sheet1': [[...]]}}` or `[{{'name': 'Sheet1', 'headers': [...], 'rows': [[...]]}}]`, or `rows=[[...]], sheet_name='...'`; formulas like '=SUM(B2:B10)', bold headers, autofit).\n- docx_read(path, max_paragraphs=5000) / docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None): `docx_read` returns `{{'status': 'ok', 'path': str, 'paragraphs': [...], 'tables': [...], 'paragraph_count': int, 'table_count': int, 'truncated': bool}}`; `docx_write` creates formatted Word .docx documents from Markdown (`content`) or structured `blocks` (heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break); pictures (PNG/JPEG/GIF files): `{{'type': 'image', 'path': 'shot.png', 'caption': '...', 'width_cm': 12}}` or `![caption](shot.png)` on its own Markdown line. To change an existing .docx (translate it, fill in a form, correct it) and keep its formatting, never edit its XML: `docx_read(path, segments=True)` returns `'segments': [{{'id', 'text', ...}}]` with all paragraphs, also of tables, headers and footnotes, then `docx_edit(path, out_path, replace={{id: 'new text'}}, find_replace={{'old': 'new'}})` puts the text back. Marks like `<1>word</1>` and `<2/>` in a text stand for formatting and objects: keep them around the matching words. Translate by reading the segments yourself and writing the new texts as a dict, in several cells for a long document (collect them in one variable).\n- pptx_read(path, max_slides=200) / pptx_write(path, slides, title=None, author=None, theme='corporate'): `pptx_read` returns `{{'status': 'ok', 'path': str, 'slide_count': int, 'slides': [...], 'truncated': bool}}`; `pptx_write` creates formatted 16:9 PowerPoint .pptx decks from `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, table, left/right columns, notes; themes: 'corporate', 'dark', 'minimal').\n- pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None): extract text from a workspace .pdf file (optional `pages` list/`range`/`'1-5'` or `first_page`/`last_page`); returns `{{'status': 'ok', 'path': str, 'page_count': int, 'text': str, 'chars': int, 'truncated': bool}}` (plus `needs_ocr=True` and `hint` for PDFs without a text layer, scanned or vector).\n- pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None, render=False, dpi=200, clip=None, figures=False): page images (JPEG/PNG) of any PDF, scanned or vector (a PDF without a text layer is not always a scan: CAD drawings and \"Print to PDF\" files often have their text as outlines), saved into `<profile>/cache/images/` (or workspace `out_dir`); returns `{{'status': 'ok', 'page_count': int, 'images': [{{'page': int, 'path': str, 'width': int, 'height': int, ...}}]}}` — iterate `for img in res['images']: vision_analyze(img['path'], ...)` (do NOT install `pypdf` or run `tesseract`). It takes the pictures inside the PDF and draws pages that have none (text as outlines); `render=True` draws any page as it looks, for drawings and diagrams. `figures=True` gives each chart, photo or diagram of the pages as a separate file, for use in another document; `clip=[left, top, right, bottom]` (fractions 0..1) draws only a part of a page, such as a chart drawn with lines. Never write a PDF rasterizer or image decoder yourself.\n- image_edit(path, out_path, crop=None, rotate=0, max_side=None): crop (`[left, top, right, bottom]` in pixels), turn (90/180/270 clockwise) or shrink a PNG/JPEG picture, saved as PNG.\n- pdf_write(path, content=None, title=None, blocks=None, page_size='A4', landscape=False, page_numbers=False): create a PDF from Markdown or the blocks of docx_write; `{{'type': 'pdf', 'path': 'a.pdf', 'pages': '1-3'}}` blocks join PDF files.\n- pdf_labels(path, pages=None) / pdf_translate(path, out_path, translated, check=True): the way to translate a drawing or a page in place, also when it is a scan or its letters are drawn as outlines (CAD). `pdf_labels` reads and numbers every line, `'labels': [{{'id', 'page', 'text'}}]` (call it again while it returns `'more'`); print them, translate them yourself, then `pdf_translate(path, 'out.pdf', {{id: 'new text'}})` puts the texts in place with the right size and direction, covers the old ones, checks the result and returns `'problems'`, `'too_long'` and `'not_translated'` to correct. For several files keep one dict of terms, so that the same words are translated alike.\n- pdf_tables(path, out_path=None, pages=None): the tables of a PDF as `'tables': [{{'page', 'rows'}}]`; out_path='tables.xlsx' saves them to Excel with numbers as numbers. It reads scans and outlined letters too and joins tables that go on over pages. Look at the rows before you report them.\n- pdf_compare(old, new, out_path='changes.pdf'): everything that differs between two versions of a drawing or document, `'changes': [{{'id', 'page', 'kind', 'was', 'now', 'what'}}]`, and a copy of the new version with numbered frames around the changes. Do not compare pages by eye.\n- pdf_texts(path, pages=None) / pdf_edit(path, out_path, replace=None, texts=None, images=None, pages=None): change an existing PDF, for example translate a drawing or a form in place. `pdf_texts` gives `'texts': [{{'page', 'text', 'box', 'size'}}]`; `replace={{old line: new line}}` writes over them; `texts=[{{'page', 'box': [left, top, right, bottom], 'text', 'angle': 0, 'background': 'auto'}}]` (fractions 0..1; angle 90 reads from the bottom to the top, 270 from the top to the bottom) writes anywhere. To replace text of a scan or a turned drawing do not search for coordinates and angles yourself: pdf_labels and pdf_translate do it. Check the result with pdf_extract_images(render=True). Fonts with Cyrillic are built in. Never write PDF or font code yourself.\n- mail_read(path, save_dir=None): read an Outlook .msg or .eml letter: `{{'subject', 'from', 'to', 'cc', 'date', 'body', 'attachments': [{{'name', 'bytes', 'path'}}]}}`; `save_dir='folder'` saves the attachments.\n- dwg_read(path, layer=None, layout=None, search=None): read an AutoCAD .dwg/.dxf drawing: `{{'layouts', 'layers', 'blocks', 'texts': [{{'text', 'layer', 'layout', 'x', 'y'}}], 'dimensions', 'tables', 'inserts': [{{'name', 'attributes'}}], 'notes'}}`; lines and shapes are only counted.\n- dwg_edit(path, out_path, replace): save a copy of the drawing with other texts, `replace={{old: new}}` with whole texts as dwg_read gives them; for translating a drawing in place. Lines and shapes cannot be changed. All Office/PDF helpers return `{{'status': 'error', 'error': str}}` on failure.{vision_line}\n- http_request(url, method='GET', headers=None, body=None, timeout=30): policy-gated HTTP(S) request (available when web tools are configured; bypasses system HTTP proxies to enforce SSRF/DNS-pin and website blocklist guards; mutating methods require approval; also backs sandboxed `urllib.request` and `requests`).\n- Stdlib + built-in modules: `open()` (writes restricted to workspace/temp; secret/profile reads blocked; deletions via `os.remove`/`os.unlink`/`os.rmdir`/`shutil.rmtree`/`os.replace` over existing files are hard-restricted to files/directories newly created by the model inside the active workspace or session temp), `pathlib`, `glob`, `shutil`, `tempfile`, `zipfile`, `tarfile`, `sqlite3`, `yaml`, `unittest`, and approval-gated `subprocess` (when `terminal` is enabled; on Windows, `cmd.exe` builtins such as `dir`/`echo` require `shell=True`).\n- RustPython sandbox limitations: this kernel is embedded RustPython (not CPython) — third-party PyPI / C-extension packages (e.g. `numpy`, `pandas`, `PIL`/`Pillow`, `pymupdf`/`fitz`, `openpyxl`, `python-docx`, `python-pptx`, `lxml`, `cryptography`) cannot be imported here; NEVER run `pip install`, `python -m pip`, or `uv pip` (blocked in `subprocess` and invisible to RustPython) — use stdlib or built-in `hermes_tools` helpers instead; raw sockets, `multiprocessing`, `sqlite3` `ATTACH DATABASE`/`VACUUM INTO`, and `subprocess` `stdin`/`input`/`env` overrides are blocked; `asyncio` is a minimal coroutine-only shim (no async I/O event loop)."
-            ));
-        } else if cfg!(windows) {
-            text.push_str(
-                "\n\nBuilt-in Office/PDF helpers are preinstalled in `hermes_tools` (no `pip install python-docx`/`openpyxl`/`python-pptx`/`pypdf` needed): `from hermes_tools import xlsx_read, xlsx_write, docx_read, docx_write, docx_edit, pptx_read, pptx_write, pdf_read, pdf_extract_images, pdf_texts, pdf_labels, pdf_translate, pdf_tables, pdf_compare, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit`. `xlsx_read` returns `{'status': 'ok', 'path': str, 'sheet_names': [...], 'sheets': {name: [[...]]}, 'truncated': bool}` (no `'content'` key); `xlsx_write(path, sheets={'Sheet1': [[...]]})` also accepts `rows=[[...]], sheet_name='...'`. `docx_read` returns `{'status': 'ok', 'paragraphs': [...], 'tables': [...]}`; `docx_write(path, content=None, title=None, subtitle=None, blocks=None, author=None)` accepts Markdown `content` or structured `blocks` (heading, paragraph, bullets, numbered, table, image, quote, code, rule, page_break); pictures (PNG/JPEG/GIF files): `{'type': 'image', 'path': 'shot.png', 'caption': '...', 'width_cm': 12}` or `![caption](shot.png)` on its own Markdown line. To change an existing .docx (translate it, fill in a form, correct it) and keep its formatting, never edit its XML: `docx_read(path, segments=True)` returns `'segments': [{'id', 'text', ...}]` with all paragraphs, also of tables, headers and footnotes, then `docx_edit(path, out_path, replace={id: 'new text'}, find_replace={'old': 'new'})` puts the text back. Marks like `<1>word</1>` and `<2/>` in a text stand for formatting and objects: keep them around the matching words. Translate by reading the segments yourself and writing the new texts as a dict, in several cells for a long document (collect them in one variable). `pptx_read` returns `{'status': 'ok', 'slide_count': int, 'slides': [...]}`; `pptx_write(path, slides, title=None, author=None, theme='corporate')` takes `slides` dicts (title, subtitle, layout='title'|'content'|'section', bullets, body, paragraphs, table, left/right, notes; themes: 'corporate', 'dark', 'minimal'). `pdf_read(path, max_chars=100000, pages=None, first_page=None, last_page=None)` returns `{'status': 'ok', 'page_count': int, 'text': str, ...}`. `pdf_extract_images(path, pages=None, first_page=None, last_page=None, max_images=30, out_dir=None, render=False, dpi=200)` returns `{'status': 'ok', 'page_count': int, 'images': [{'page': int, 'path': str, ...}]}`; It works for scanned and vector PDFs (CAD drawings, text as outlines): pages without text or a large picture are drawn; `render=True` draws any page as it looks, `clip=[left, top, right, bottom]` (fractions) only a part of them, `figures=True` gives each picture of the pages separately. `image_edit(path, out_path, crop=None, rotate=0, max_side=None)` crops, turns and shrinks PNG/JPEG. `pdf_write(path, content=None, title=None, blocks=None, page_size='A4', landscape=False, page_numbers=False)` creates a PDF from Markdown or the blocks of docx_write; `{'type': 'pdf', 'path': 'a.pdf', 'pages': '1-3'}` blocks join PDF files. To change an existing PDF, `pdf_texts(path, pages=None)` gives its lines with their boxes, and `pdf_edit(path, out_path, replace={old line: new line}, texts=[{'page', 'box', 'text', 'angle': 0, 'background': 'auto'}], images=None, pages=None)` writes over them (angle 90 reads from the bottom to the top, 270 from the top to the bottom), also over pages that are only a picture. `mail_read(path, save_dir=None)` reads an Outlook .msg or .eml letter and saves its attachments. `dwg_read(path, layer=None, layout=None, search=None)` reads the texts, dimensions, tables and block attributes of an AutoCAD .dwg/.dxf drawing. `dwg_edit(path, out_path, replace={old: new})` saves a copy with other texts, for example their translation. All Office/PDF helpers return `{'status': 'error', 'error': str}` on failure. Every helper exposes `__doc__` and works with `inspect.getdoc`/`inspect.getsource`. Prefer these helpers inside `execute_code` over installing third-party document packages via `terminal`."
-            );
-        }
+        text.push_str(&helper_text(tools, embedded_python));
         function["description"] = Value::String(text);
     }
     json!({"type": "function", "function": function})
 }
+
+/// The helpers that `hermes_tools` adds to the tools, in short. The description is sent with every
+/// request, so the details are in `guide()`, which a script prints when it needs them.
+fn helper_text(tools: &[&str], embedded_python: bool) -> String {
+    let has = |name: &str| tools.contains(&name);
+    let documents = embedded_python || cfg!(windows);
+    let mut text = String::new();
+    let mut lines: Vec<&str> = Vec::new();
+    if documents {
+        lines.extend([
+            "Excel: xlsx_read(path) -> {'sheets': {name: rows}, ...}; xlsx_write(path, sheets={'Sheet1': rows})",
+            "Word: docx_read(path, segments=False) -> {'paragraphs', 'tables', ...}; docx_write(path, content=markdown); docx_edit changes an existing document (translation, template, form, correction) and keeps its formatting",
+            "PowerPoint: pptx_read(path), pptx_write(path, slides)",
+            "PDF, reading: pdf_read(path) -> {'text', ...}; pdf_extract_images(path, render=False, figures=False) -> {'images': [{'page', 'path'}]} for scanned and vector PDFs (one without a text layer is not always a scan); pdf_tables(path, out_path='tables.xlsx')",
+            "PDF, changing: pdf_labels + pdf_translate translate a drawing, scan or page in place; pdf_compare(old, new) finds what differs between two versions; pdf_texts + pdf_edit replace or add text; pdf_write(path, content=markdown) creates, joins and splits",
+            "image_edit(path, out_path, crop, rotate, max_side) for PNG/JPEG",
+            "mail_read(path) for .msg and .eml; dwg_read(path), dwg_edit(path, out_path, replace={old: new}) for AutoCAD .dwg and .dxf",
+        ]);
+    }
+    if embedded_python && has("vision_analyze") {
+        lines.push("vision_analyze(path, question, region=None, quick=False) -> {'analysis'}: ask about a picture or page; quick=True to read the text of scans");
+    }
+    if embedded_python {
+        lines.push("http_request(url, method='GET', headers=None, body=None, timeout=30), also behind `urllib.request` and `requests`, when web access is configured");
+    }
+    if has("transcribe") {
+        lines.push("transcribe(path) -> {'segments': [{'start', 'end', 'text'}]}: speech of audio and video; takes minutes, save the result to a file");
+    }
+    if has("video_frames") {
+        lines.push("video_frames(path, times=[12.5, 40]) -> {'frames': [{'time', 'path'}]}: pictures from a video");
+    }
+    if has("kb_search") {
+        lines.push("kb_search(queries=['wording 1', 'wording 2'], exact=['No. 47-HR']) -> {'passages': [{'source', 'file_id', 'text'}]}: search the knowledge bases in several wordings at once; kb_read(file_id, find=['words']): only these places of a long document. Prefer them to single mcp__openwebui__query_knowledge_files calls and name the source documents in the answer");
+    }
+    if has("kb_save") {
+        lines.push("kb_save(file_id) -> {'path'}: copy the original file of a knowledge base document here, for example a Word template");
+    }
+    if lines.is_empty() {
+        return text;
+    }
+    text.push_str(if embedded_python {
+        "\n\nBuilt-in RustPython + document helpers"
+    } else {
+        "\n\nBuilt-in helpers"
+    });
+    text.push_str(" (`from hermes_tools import ...`; no packages or programs needed; they return dicts, `{'status': 'error', 'error': str}` on failure):\n- ");
+    text.push_str(&lines.join("\n- "));
+    text.push_str("\nThis is only a summary. Before the first use of a helper read its arguments, results and advice, for all helpers of the task at once: `from hermes_tools import guide; print(guide('docx_read', 'docx_edit'))`.");
+    if documents {
+        text.push_str(
+            " Do not write code for PDF, Office XML, images or fonts yourself: a helper does it.",
+        );
+    }
+    if embedded_python {
+        text.push_str("\n\nRustPython sandbox limitations: not CPython, so no pip and no third-party packages (`numpy`, `pandas`, `PIL`, `fitz`, `openpyxl`, `python-docx`, `lxml`); there are the standard library, `yaml` and `sqlite3`. Files are written only in the workspace and the temp directory; only files created in this session can be deleted or replaced by `os` and `shutil`. No raw sockets, `multiprocessing` or `asyncio` I/O. `subprocess` needs approval and the `terminal` tool, without `stdin`, `input` and `env` (on Windows `shell=True` for `dir`, `echo` and the like).");
+    }
+    text
+}
+
+/// What `guide()` prints: blocks with the names of the helpers in the first line.
+const HELPER_GUIDES: &str = include_str!("schemas/helper_guides.txt");
 
 /// Virtual source filename registered in `linecache` for `hermes_tools` helpers so
 /// `inspect.getsource(...)` and `help(...)` work identically in CPython and RustPython.
@@ -204,6 +226,24 @@ def retry(fn, max_attempts=3, delay=2):
             if attempt < max_attempts - 1:
                 time.sleep(delay * (2 ** attempt))
     raise last_err
+
+
+"#;
+
+    const GUIDE: &str = r#"
+
+def guide(*names):
+    """The arguments, results and advice for these helpers, such as guide('docx_read', 'docx_edit')."""
+    blocks = [block.partition('\n') for block in _GUIDES.strip().split('\n\n')]
+    if not names:
+        return 'Guides: ' + ', '.join(head.replace(' ', ', ') for head, _, _ in blocks)
+    names = [getattr(name, '__name__', name) for name in names]
+    found = [text for head, _, text in blocks if set(head.split()) & set(names)]
+    known = {name for head, _, _ in blocks for name in head.split()}
+    missing = [str(name) for name in names if name not in known]
+    if missing:
+        found.append('No guide for: ' + ', '.join(missing))
+    return '\n\n'.join(found)
 
 
 "#;
@@ -1218,7 +1258,8 @@ def pdf_labels(path, pages=None):
         })
         .map(|(_, source)| *source)
         .collect();
-    format!("{UTILS}{stubs}")
+    let guides = serde_json::to_string(HELPER_GUIDES).expect("serialize the guides");
+    format!("{UTILS}_GUIDES = {guides}\n{GUIDE}{stubs}")
 }
 
 /// The Python the subprocess kernel runs: the cell loop, and the `hermes_tools` module with
@@ -1233,6 +1274,7 @@ fn build_kernel_source(connect_head: &str, tools: &[&str]) -> String {
         "json_parse",
         "shell_quote",
         "retry",
+        "guide",
         "xlsx_read",
         "xlsx_write",
         "docx_read",
@@ -5198,16 +5240,46 @@ mod tests {
         let with_desc = with_vision["function"]["description"].as_str().unwrap();
         assert!(with_desc.contains("pdf_extract_images"));
         assert!(with_desc.contains("- vision_analyze("));
-        assert!(with_desc.contains(
-            "pdf_extract_images, pdf_texts, pdf_labels, pdf_translate, pdf_tables, pdf_compare, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit, vision_analyze, http_request"
-        ));
 
         let without_vision = schema(&["read_file"], true);
         let without_desc = without_vision["function"]["description"].as_str().unwrap();
         assert!(without_desc.contains("pdf_extract_images"));
         assert!(!without_desc.contains("- vision_analyze("));
-        assert!(without_desc
-            .contains("pdf_extract_images, pdf_texts, pdf_labels, pdf_translate, pdf_tables, pdf_compare, pdf_edit, pdf_write, mail_read, dwg_read, dwg_edit, image_edit, http_request"));
+    }
+
+    #[test]
+    fn the_short_description_names_every_helper_and_each_has_a_guide() {
+        let tools = [
+            "read_file",
+            "vision_analyze",
+            "transcribe",
+            "video_frames",
+            "kb_search",
+            "kb_read",
+            "kb_save",
+        ];
+        let text = helper_text(&tools, true);
+        let source = hermes_tools_source(&tools);
+        let guided: Vec<&str> = HELPER_GUIDES
+            .split("\n\n")
+            .flat_map(|block| block.lines().next().unwrap().split(' '))
+            .collect();
+        for name in source
+            .lines()
+            .filter_map(|line| line.strip_prefix("def ")?.split('(').next())
+            .filter(|name| {
+                let plain = ["json_parse", "shell_quote", "retry", "guide", "read_file"];
+                !name.starts_with('_') && !plain.contains(name)
+            })
+        {
+            assert!(text.contains(name), "{name} is not in the description");
+            assert!(guided.contains(&name), "{name} has no guide");
+        }
+        assert!(
+            text.len() < 5_000,
+            "{} characters go with every request",
+            text.len()
+        );
     }
 
     #[test]

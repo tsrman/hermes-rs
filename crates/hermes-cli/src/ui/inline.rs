@@ -513,6 +513,13 @@ pub fn format_banner(
     )
 }
 
+/// Show what the model thought, above its text or its tool call.
+fn print_thought(thought: &str, shown: bool) {
+    for line in crate::ui::thought_lines(thought).iter().filter(|_| shown) {
+        let _ = write_stdout(&format!("\x1b[2;3m  ┆ {line}\x1b[0m\n"));
+    }
+}
+
 /// Run the inline streaming REPL (or plain mode when `mode == ActiveUi::Plain`).
 pub async fn run(
     home: Option<&Path>,
@@ -963,6 +970,10 @@ pub async fn run(
                         println!("{msg}");
                     }
                 }
+                "usage" => match crate::ui::usage_command(home, state.session.as_deref()) {
+                    Ok(text) => println!("{text}"),
+                    Err(text) => eprintln!("{text}"),
+                },
                 "background" => {
                     match crate::ui::background_command(&state.scope, argument).await {
                         Ok(text) => println!("{text}"),
@@ -1058,6 +1069,8 @@ pub async fn run(
         };
 
         let sp_for_events = spinner.clone();
+        let mut thought = String::new();
+        let show_thoughts = hermes_runtime::config::shows_reasoning(home);
         let sp_for_approve = spinner.clone();
 
         let turn_outcome = tokio::select! {
@@ -1075,6 +1088,7 @@ pub async fn run(
                                     return output_open;
                                 }
                                 sp_for_events.pause_and_clear();
+                                print_thought(&std::mem::take(&mut thought), show_thoughts);
                                 has_printed_text = true;
                                 assistant_buf.push_str(trimmed);
                                 let rendered = md.push(trimmed);
@@ -1124,8 +1138,12 @@ pub async fn run(
                                     } else {
                                         tool_details.remove(&name);
                                     }
+                                    let thought = std::mem::take(&mut thought);
                                     if styled {
-                                        if has_printed_text {
+                                        if !has_printed_text {
+                                            sp_for_events.pause_and_clear();
+                                            print_thought(&thought, show_thoughts);
+                                        } else {
                                             let tail = md.finish();
                                             if !tail.is_empty() {
                                                 let _ = write_stdout(&tail);
@@ -1165,6 +1183,7 @@ pub async fn run(
                                 }
                                 ParsedStderr::ToolMedia { .. } => true,
                                 ParsedStderr::Reasoning(text) => {
+                                    thought.push_str(&text);
                                     if styled && !has_printed_text {
                                         if let Some(last) = text
                                             .lines()

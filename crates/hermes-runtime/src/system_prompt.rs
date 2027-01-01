@@ -67,6 +67,16 @@ fn text() -> &'static Text {
     })
 }
 
+/// The reference's identity forbids the model to comment on its tool calls, and the agent then works
+/// for hundreds of steps without a word. This port asks for short news instead (`PROGRESS`).
+const SILENCE: &str = ", no narrating tool calls the user can see";
+
+const PROGRESS: &str = "# Keeping the user informed
+The user does not see your reasoning or the results of the tools, only the text of your messages. Before the first tool call say in one sentence what you are going to do. Later add one or two sentences to a message with a tool call when you have found something that matters, change your approach or start another part of the task: what you know now and what comes next. Write them in the user's language as ordinary text, not before every call, and always with the next tool call in the same message: a message without one ends your work.";
+
+const FEWER_STEPS: &str = "# Fewer steps
+Every step sends the whole conversation again. Do related work in one step: one script that reads, computes, saves and checks is better than a script for each small question. Look at several files in one loop. Print what you need to decide what comes next (counts, samples, failures), not whole files, and do not print again what you have already seen.";
+
 /// A config gate: on, off, or decided by the model name.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Gate {
@@ -256,7 +266,10 @@ pub(crate) fn build(inputs: &Inputs<'_>) -> String {
     let skills = inputs.skills_prompt.as_deref().unwrap_or("");
 
     // Stable tier.
-    let mut stable: Vec<String> = vec![inputs.soul.clone().unwrap_or_else(|| t.identity.clone())];
+    let mut stable: Vec<String> = vec![inputs
+        .soul
+        .clone()
+        .unwrap_or_else(|| t.identity.replace(SILENCE, ""))];
     stable.push(
         if has("skill_view") && skills.contains("- hermes-agent:") {
             &t.help_guidance
@@ -272,6 +285,10 @@ pub(crate) fn build(inputs: &Inputs<'_>) -> String {
         if inputs.gates.parallel_tool_calls {
             stable.push(t.parallel_tool_calls.clone());
         }
+        if has("execute_code") || has("terminal") {
+            stable.push(FEWER_STEPS.to_owned());
+        }
+        stable.push(PROGRESS.to_owned());
     }
     let tool_guidance = [
         inputs.memory_guidance.clone().filter(|_| has("memory")),

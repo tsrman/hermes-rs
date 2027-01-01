@@ -209,6 +209,11 @@ class Pipe:
             description="How many earlier messages of the chat the model gets | "
             "Сколько прошлых сообщений чата передавать модели",
         )
+        show_reasoning: bool = Field(
+            default=False,
+            description="Show what the model thought between its steps, folded | "
+            "Показывать рассуждения модели между шагами, в свёрнутом виде",
+        )
         webui_tools: str = Field(
             default=KNOWLEDGE_TOOLS,
             description="Built-in tools of Open WebUI for the agent, separated by commas. By "
@@ -744,6 +749,12 @@ class Pipe:
                                     separate = False
                                 streamed = streamed or bool(event["delta"].strip())
                                 yield event["delta"]
+                            elif event["event"] == "reasoning":
+                                # Without streaming, Open WebUI would add it to the answer as text.
+                                if self.valves.show_reasoning and body.get("stream"):
+                                    # Open WebUI folds this into a "Thought" block of its own.
+                                    thought = {"reasoning_content": event["text"].strip() + "\n\n"}
+                                    yield {"choices": [{"index": 0, "delta": thought}]}
                             elif event["event"] == "question":
                                 await status(person.say("Waiting for your answer…", "Жду вашего ответа…"))
                                 answer = await self._ask(person, caller, event) if caller else None

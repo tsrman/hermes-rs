@@ -94,6 +94,13 @@ impl UiModeSetting {
     }
 }
 
+/// `display.show_reasoning`: whether what the model thought between its steps stays on the screen.
+/// Off by default, as in the reference.
+pub fn shows_reasoning(home: Option<&Path>) -> bool {
+    home.and_then(|home| read_config(&home.join("config.yaml")).ok())
+        .is_some_and(|config| config["display"]["show_reasoning"].as_bool() == Some(true))
+}
+
 /// Display tuning for resumed-session recaps (`display.resume_*`).
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct ResumeDisplaySettings {

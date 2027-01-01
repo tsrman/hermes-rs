@@ -36,6 +36,13 @@ pub const CONTINUE_INTENT_NUDGE: &str =
 pub const DEGENERATE_FINAL_NUDGE: &str =
     "[System: Your previous message ended the turn with a fragment that is not a usable answer. If the task is unfinished, continue it and then give the complete answer. If that fragment WAS your complete answer, send it again exactly as before.]";
 
+/// How many steps in a row the model may take without a word to the user. Some models explain
+/// themselves only in their reasoning, which nobody sees, and work for hundreds of steps in silence.
+pub const QUIET_STEPS: usize = 10;
+
+/// Added to the last tool result after `QUIET_STEPS`.
+pub const QUIET_NUDGE: &str = "\n\n[System: The user has not had a word from you for 10 steps, and does not see your reasoning or the tool results. In your next message write one or two sentences of ordinary text for them, in their language: what you have found or done so far and what comes next. Put the next tool call into the same message and go on with the task.]";
+
 /// Read `agent.stall_guards` from `config.yaml` with Python `bool(section.get("stall_guards", True))`
 /// semantics (absent -> `true`; explicit `null`/`false`/`0`/`""`/`[]`/`{}` -> `false`).
 pub fn parse_stall_guards(config: &Yaml) -> bool {

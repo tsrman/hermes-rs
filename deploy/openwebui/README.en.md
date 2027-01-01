@@ -6,6 +6,8 @@ Every Open WebUI user gets their own `hsr` container with the built-in RustPytho
 
 The function and the broker talk to each user in the language of their Open WebUI interface: Russian with a Russian interface, otherwise English. Requests through the API do not name a language and get Russian messages. To use one language for everybody, set `language` to `en` or `ru` in the settings of the function (**Admin Panel → Functions → gear icon**). The setting does not affect the answers of the model.
 
+The model's reasoning between its steps is not shown. To show it as a folded block, turn on `show_reasoning` in the function settings (**Admin Panel → Functions**).
+
 ```
 Open WebUI ─ pipe.py ─► broker.py ─► the user's hsr container ─► /workspace volume
                             ▲                    │
@@ -422,7 +424,7 @@ Look at the log first: `docker compose -f docker-compose.yml -f hsr/compose.hsr.
 
 ## Testing
 
-The end-to-end test starts a temporary Open WebUI with synthetic keys and removes everything afterwards:
+The end-to-end test starts a temporary Open WebUI with synthetic keys and removes everything afterwards. GitHub runs its first form in the `Docker` workflow:
 
 ```bash
 python3 -m compat.openwebui_e2e --hsr-image hermes-rs:embedded

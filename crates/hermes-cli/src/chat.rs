@@ -2018,6 +2018,8 @@ where
                 let mut fields = serde_json::Map::new();
                 fields.insert("input_tokens".into(), serde_json::json!(input));
                 fields.insert("output_tokens".into(), serde_json::json!(output));
+                let cached = turn.cached_tokens();
+                fields.insert("cached_tokens".into(), serde_json::json!(cached));
                 emit(Event::Stdout(json_event("usage", fields)));
             } else if request.state_scope.is_some() {
                 emit(Event::Stderr(format!("Usage: {input} {output}")));
@@ -2061,6 +2063,8 @@ where
                     let mut fields = serde_json::Map::new();
                     fields.insert("input_tokens".into(), serde_json::json!(input));
                     fields.insert("output_tokens".into(), serde_json::json!(output));
+                    let cached = turn.cached_tokens();
+                    fields.insert("cached_tokens".into(), serde_json::json!(cached));
                     emit(Event::Stdout(json_event("usage", fields)));
                 } else if request.state_scope.is_some() {
                     emit(Event::Stderr(format!("Usage: {input} {output}")));
@@ -2105,6 +2109,8 @@ where
                 let mut fields = serde_json::Map::new();
                 fields.insert("input_tokens".into(), serde_json::json!(input));
                 fields.insert("output_tokens".into(), serde_json::json!(output));
+                let cached = turn.cached_tokens();
+                fields.insert("cached_tokens".into(), serde_json::json!(cached));
                 emit(Event::Stdout(json_event("usage", fields)));
             } else if request.state_scope.is_some() {
                 emit(Event::Stderr(format!("Usage: {input} {output}")));

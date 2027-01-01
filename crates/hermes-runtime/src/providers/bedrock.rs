@@ -637,6 +637,7 @@ pub fn normalize_converse_response(response: &Value) -> Completion {
         Usage {
             input_tokens,
             output_tokens,
+            cached_tokens: get("cacheReadInputTokens"),
         }
     });
 
@@ -653,6 +654,7 @@ pub fn normalize_converse_response(response: &Value) -> Completion {
     }
 
     Completion {
+        reasoning_field: None,
         usage,
         content: text_parts.join("\n"),
         finish_reason: Some(finish_reason.to_owned()),

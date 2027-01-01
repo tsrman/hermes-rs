@@ -2094,3 +2094,32 @@ async fn a_message_written_during_a_turn_waits_for_the_model_or_comes_back() {
     assert_eq!(app.input, "in Russian\n\nd", "nothing written is lost");
     assert!(app.user_queue.lock().unwrap().is_empty() && !app.is_busy());
 }
+
+#[tokio::test]
+async fn a_thought_is_hidden_until_ctrl_t_asks_for_it() {
+    let mut app = TuiApp::new();
+    let mut state = sample_state();
+    let event = |kind: &str| ChatEvent::Stderr(kind.to_owned());
+    app.thought = "First I read the file.\nThen I write the table.".into();
+    let news = ChatEvent::Stdout("Reading the file now.".into());
+    handle_turn_event(&mut app, &mut state, news);
+    handle_turn_event(&mut app, &mut state, event("Tool started: \"read_file\""));
+    let screen = |app: &TuiApp, state: &ReplState| {
+        let mut terminal = Terminal::new(TestBackend::new(96, 40)).unwrap();
+        terminal.draw(|f| render_frame(f, app, state)).unwrap();
+        buffer_text(&terminal)
+    };
+    assert!(!screen(&app, &state).contains("Then I write"));
+    for shown in [true, false] {
+        let key = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        handle_key_event(&mut app, &mut state, None, key, &mut None, &mut None).await;
+        assert_eq!(
+            screen(&app, &state).contains("First I read the file."),
+            shown
+        );
+        assert_eq!(
+            screen(&app, &state).contains("Then I write the table."),
+            shown
+        );
+    }
+}

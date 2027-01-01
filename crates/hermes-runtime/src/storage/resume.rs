@@ -6,9 +6,11 @@ use regex::Regex;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 
-use super::write::{insert_messages, open_write, timestamp, verify_write_schema, RANDOM_UID};
+use super::write::{
+    add_usage, insert_messages, open_write, timestamp, verify_write_schema, RANDOM_UID,
+};
 use super::{compression, read_content, StorageError};
-use crate::turn::{CompletedTurn, TurnHistory};
+use crate::turn::{CompletedTurn, TurnHistory, REASONING};
 
 const LEASE_SECONDS: f64 = 300.0;
 
@@ -202,6 +204,7 @@ impl ResumeState {
                 prior_tools
             ],
         )?;
+        add_usage(&transaction, &self.id, turn)?;
         release(&transaction, &self.root, &self.holder)?;
         transaction.commit()?;
         self.released = true;
@@ -441,7 +444,7 @@ struct RepairedHistory {
 fn read_history(connection: &Connection, id: &str) -> Result<RepairedHistory, StorageError> {
     let mut statement = connection.prepare(
         "SELECT role, content, api_content, tool_calls, tool_call_id, id,
-                display_kind, _compressed_summary, finish_reason
+                display_kind, _compressed_summary, finish_reason, reasoning_content
          FROM messages
          WHERE session_id = ?1 AND active = 1
            AND role IN ('user', 'assistant', 'tool', 'system', 'developer')
@@ -492,6 +495,11 @@ fn read_history(connection: &Connection, id: &str) -> Result<RepairedHistory, St
                         })
                         .collect::<Result<Vec<_>, StorageError>>()?;
                     message["tool_calls"] = Value::Array(normalized);
+                    if let Some(thoughts) = row.get::<_, Option<String>>(9)? {
+                        if !thoughts.is_empty() {
+                            message[REASONING] = thoughts.into();
+                        }
+                    }
                 }
             }
         } else if role == "tool" {

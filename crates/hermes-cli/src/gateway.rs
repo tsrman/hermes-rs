@@ -503,6 +503,18 @@ impl RunEntry {
         self.notify.notify_waiters();
     }
 
+    /// What the model thought before its text or its tool call, as one event.
+    fn push_thought(&self, thought: &mut String) {
+        let text = std::mem::take(thought);
+        if !text.trim().is_empty() {
+            self.push_event(json!({
+                "event": "reasoning.available",
+                "run_id": self.run_id,
+                "text": text,
+            }));
+        }
+    }
+
     /// Stream answer text. Tokens that come faster than `DELTA_INTERVAL` share one event.
     fn push_delta(&self, text: &str) {
         {
@@ -2519,6 +2531,7 @@ async fn execute_run(
     };
 
     let event_entry = Arc::clone(&entry);
+    let mut thought = String::new();
     let approve_entry = Arc::clone(&entry);
     let cancel_flag = Arc::clone(&entry.cancel);
 
@@ -2532,12 +2545,17 @@ async fn execute_run(
         state.mcp_pool.as_ref(),
         cancel_flag.as_ref(),
         move |event| match event {
-            TurnEvent::Text(delta) if !delta.is_empty() => event_entry.push_delta(delta),
+            TurnEvent::Reasoning(delta) => thought.push_str(delta),
+            TurnEvent::Text(delta) if !delta.is_empty() => {
+                event_entry.push_thought(&mut thought);
+                event_entry.push_delta(delta);
+            }
             TurnEvent::ToolStarted {
                 name,
                 call_id,
                 detail,
             } => {
+                event_entry.push_thought(&mut thought);
                 event_entry.push_event(json!({
                     "event": "tool.started",
                     "run_id": event_entry.run_id,

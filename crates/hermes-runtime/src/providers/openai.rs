@@ -291,11 +291,7 @@ impl OpenAiProvider {
                     return Err(error);
                 }
                 if let Some(usage) = event.get("usage").filter(|usage| usage.is_object()) {
-                    let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-                    completion.usage = Some(super::Usage {
-                        input_tokens: count("prompt_tokens"),
-                        output_tokens: count("completion_tokens"),
-                    });
+                    completion.usage = Some(super::Usage::of_chat(usage));
                 }
                 // A usage-only chunk may carry no choices at all.
                 let none = Vec::new();
@@ -314,7 +310,8 @@ impl OpenAiProvider {
                     let Some(delta) = choice.get("delta") else {
                         continue;
                     };
-                    emit_reasoning_deltas(delta, &mut on_delta);
+                    let field = emit_reasoning_deltas(delta, &mut on_delta);
+                    completion.reasoning_field = completion.reasoning_field.or(field);
                     if let Some(text) = delta.get("content").and_then(Value::as_str) {
                         on_delta(super::StreamDelta::Text(text));
                         completion.content.push_str(text);
@@ -396,11 +393,7 @@ where
     }
     let mut completion = Completion::default();
     if let Some(usage) = payload.get("usage").filter(|u| u.is_object()) {
-        let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-        completion.usage = Some(super::Usage {
-            input_tokens: count("prompt_tokens"),
-            output_tokens: count("completion_tokens"),
-        });
+        completion.usage = Some(super::Usage::of_chat(usage));
     }
     let choices = payload
         .get("choices")
@@ -420,7 +413,7 @@ where
     );
     let message_val = choice.get("message").ok_or(ProviderError::InvalidEvent)?;
     let message = message_val.as_object().ok_or(ProviderError::InvalidEvent)?;
-    emit_reasoning_deltas(message_val, &mut on_delta);
+    completion.reasoning_field = emit_reasoning_deltas(message_val, &mut on_delta);
     if let Some(text) = message.get("content").and_then(Value::as_str) {
         if !text.is_empty() {
             on_delta(super::StreamDelta::Text(text));
@@ -673,19 +666,16 @@ pub(super) async fn open_stream_bytes(
     }
 }
 
-fn emit_reasoning_deltas<F>(container: &Value, on_delta: &mut F)
+/// Pass the reasoning on, and name the plain text field that held it.
+fn emit_reasoning_deltas<F>(container: &Value, on_delta: &mut F) -> Option<&'static str>
 where
     F: FnMut(super::StreamDelta<'_>),
 {
-    if let Some(thought) = container
-        .get("reasoning_content")
-        .or_else(|| container.get("reasoning"))
-        .or_else(|| container.get("thinking"))
-        .and_then(Value::as_str)
-    {
-        if !thought.is_empty() {
+    for field in ["reasoning_content", "reasoning", "thinking"] {
+        let thought = container.get(field).and_then(Value::as_str);
+        if let Some(thought) = thought.filter(|thought| !thought.is_empty()) {
             on_delta(super::StreamDelta::Reasoning(thought));
-            return;
+            return (field != "thinking").then_some(field);
         }
     }
     if let Some(details) = container.get("reasoning_details").and_then(Value::as_array) {
@@ -701,6 +691,7 @@ where
             }
         }
     }
+    None
 }
 
 pub(super) fn build_client(timeout: Duration) -> Result<reqwest::Client, ProviderError> {

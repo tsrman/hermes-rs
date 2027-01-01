@@ -7,14 +7,16 @@ use std::io;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OpenFlags, Transaction, TransactionBehavior};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde_json::{json, Map, Value};
 
 use super::{
     is_writable_schema_version, read_schema_version, resume::ResumeState, StorageError,
     UnfinishedTurn, CONTENT_JSON_PREFIX, MIN_MIGRATABLE_SCHEMA_VERSION, SCHEMA_VERSION,
 };
-use crate::turn::{CompletedTurn, TurnHistory};
+use crate::turn::{CompletedTurn, TurnHistory, REASONING};
 
 pub(super) const SCHEMA: &str = include_str!("schema_v33.sql");
 pub(super) const FTS_STORAGE_VERSION: &str = "3";
@@ -419,9 +421,61 @@ impl<'a> SessionWriter<'a> {
                 tool_call_count as i64
             ],
         )?;
+        add_usage(&transaction, &id, turn)?;
         transaction.commit()?;
         Ok(id)
     }
+}
+
+/// Add the tokens of `turn` to those of its session. As in the reference, `input_tokens` leaves out
+/// the tokens read from the cache.
+pub(super) fn add_usage(
+    transaction: &Transaction<'_>,
+    session_id: &str,
+    turn: &CompletedTurn,
+) -> Result<(), StorageError> {
+    let count = |tokens: u64| i64::try_from(tokens).unwrap_or(i64::MAX);
+    transaction.execute(
+        "UPDATE sessions SET
+             input_tokens = COALESCE(input_tokens, 0) + ?2,
+             cache_read_tokens = COALESCE(cache_read_tokens, 0) + ?3,
+             output_tokens = COALESCE(output_tokens, 0) + ?4,
+             api_call_count = COALESCE(api_call_count, 0) + ?5
+         WHERE id = ?1",
+        params![
+            session_id,
+            count(turn.input_tokens.saturating_sub(turn.cached_tokens)),
+            count(turn.cached_tokens),
+            count(turn.output_tokens),
+            count(turn.requests),
+        ],
+    )?;
+    Ok(())
+}
+
+/// What the turns of a saved session have cost: new input tokens, cached input tokens, output
+/// tokens and requests. Older versions did not count, so their turns are missing here.
+pub fn session_usage(profile: &Path, id: &str) -> Result<Option<[u64; 4]>, StorageError> {
+    let path = profile.join("state.db");
+    if !database_exists(&path)? {
+        return Ok(None);
+    }
+    let connection = open_database(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let found = connection
+        .query_row(
+            "SELECT input_tokens, cache_read_tokens, output_tokens, api_call_count
+             FROM sessions WHERE id = ?1",
+            [id],
+            |row| {
+                let count = |index: usize| -> rusqlite::Result<u64> {
+                    let value: Option<i64> = row.get(index)?;
+                    Ok(u64::try_from(value.unwrap_or(0)).unwrap_or(0))
+                };
+                Ok([count(0)?, count(1)?, count(2)?, count(3)?])
+            },
+        )
+        .optional()?;
+    Ok(found)
 }
 
 /// A claim on a session that can be renewed from another thread than its writer's.
@@ -596,8 +650,9 @@ pub(super) fn insert_messages(
 ) -> Result<usize, StorageError> {
     let mut statement = transaction.prepare(
         "INSERT INTO messages(session_id, role, content, timestamp, tool_calls, tool_call_id,
-                              tool_name, finish_reason, active, tool_call_uids, tool_call_uid)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10)",
+                              tool_name, finish_reason, active, tool_call_uids, tool_call_uid,
+                              reasoning_content)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11)",
     )?;
     let mut mint_uid = transaction.prepare(RANDOM_UID)?;
     let mut calls_by_id = HashMap::new();
@@ -647,6 +702,7 @@ pub(super) fn insert_messages(
             finish_reason,
             call_uids,
             tool.map(|(_, uid)| uid),
+            message[REASONING].as_str(),
         ])?;
         timestamp = (timestamp + 1e-6).min(ended_at);
     }
@@ -692,6 +748,8 @@ mod tests {
             compaction: None,
             input_tokens: 0,
             output_tokens: 0,
+            cached_tokens: 0,
+            requests: 0,
             context_tokens: 0,
             context_estimated: false,
         };
@@ -723,6 +781,8 @@ mod tests {
             compaction: None,
             input_tokens: 0,
             output_tokens: 0,
+            cached_tokens: 0,
+            requests: 0,
             context_tokens: 0,
             context_estimated: false,
         };

@@ -380,6 +380,9 @@ pub struct TuiApp {
     pub(super) streaming_assistant: String,
     pub(super) streaming_reasoning_lines: Vec<String>,
     pub(super) streaming_reasoning_partial: String,
+    /// All of the current thought, kept in the feed when a tool call follows it.
+    pub(super) thought: String,
+    pub(super) thoughts_open: bool,
     pub(super) preparing_tool: Option<(String, usize)>,
     pub(super) active_tools: HashMap<String, Instant>,
     pub(super) active_tool_output: HashMap<String, (Vec<String>, String)>,
@@ -424,6 +427,8 @@ impl TuiApp {
             streaming_assistant: String::new(),
             streaming_reasoning_lines: Vec::new(),
             streaming_reasoning_partial: String::new(),
+            thought: String::new(),
+            thoughts_open: false,
             preparing_tool: None,
             active_tools: HashMap::new(),
             active_tool_output: HashMap::new(),
@@ -965,6 +970,7 @@ pub async fn run(home: Option<&Path>, state: &mut ReplState) -> Result<UiOutcome
 
     let mut app = TuiApp::new();
     app.home = home.map(Path::to_path_buf);
+    app.thoughts_open = hermes_runtime::config::shows_reasoning(home);
     hermes_runtime::context_refs::prewarm_skill_commands(home);
     hermes_runtime::context_refs::prewarm_workspace_entries(&app.root);
     let stop_reader = Arc::new(AtomicBool::new(false));
@@ -1319,12 +1325,22 @@ pub(super) fn parse_clarify_questions(content: &str) -> Vec<ClarifyQuestion> {
         .collect()
 }
 
+/// Move what the model thought before its text or its tool call into the feed.
+fn keep_thought(app: &mut TuiApp, state: &mut ReplState) {
+    let text = std::mem::take(&mut app.thought);
+    if !text.trim().is_empty() {
+        let open = app.thoughts_open;
+        state.feed_entries.push(FeedEntry::Thought { text, open });
+    }
+}
+
 pub(super) fn handle_turn_event(app: &mut TuiApp, state: &mut ReplState, ev: ChatEvent) {
     match ev {
         ChatEvent::Stdout(chunk) => {
             if !chunk.trim().is_empty() {
                 app.streaming_reasoning_lines.clear();
                 app.streaming_reasoning_partial.clear();
+                keep_thought(app, state);
                 app.preparing_tool = None;
             }
             if app.streaming_assistant.is_empty() {
@@ -1344,6 +1360,7 @@ pub(super) fn handle_turn_event(app: &mut TuiApp, state: &mut ReplState, ev: Cha
                 state.record_context(tokens, estimated);
             }
             ParsedStderr::Reasoning(chunk) => {
+                app.thought.push_str(&chunk);
                 crate::ui::append_preview_lines(
                     &mut app.streaming_reasoning_lines,
                     &mut app.streaming_reasoning_partial,
@@ -1357,6 +1374,7 @@ pub(super) fn handle_turn_event(app: &mut TuiApp, state: &mut ReplState, ev: Cha
             ParsedStderr::ToolStarted { name, detail } => {
                 app.streaming_reasoning_lines.clear();
                 app.streaming_reasoning_partial.clear();
+                keep_thought(app, state);
                 app.preparing_tool = None;
                 let flushed = std::mem::take(&mut app.streaming_assistant);
                 let cleaned = flushed.trim_start_matches(['\r', '\n']).trim_end();
@@ -1546,6 +1564,7 @@ pub(super) fn finish_turn(app: &mut TuiApp, state: &mut ReplState, result: Resul
     finalize_running_tools(state, "interrupted");
     app.streaming_reasoning_lines.clear();
     app.streaming_reasoning_partial.clear();
+    app.thought.clear();
     app.preparing_tool = None;
     let final_text = std::mem::take(&mut app.streaming_assistant);
     let cleaned = final_text.trim_start_matches(['\r', '\n']).trim_end();
@@ -1623,6 +1642,7 @@ fn start_turn(
     app.streaming_assistant.clear();
     app.streaming_reasoning_lines.clear();
     app.streaming_reasoning_partial.clear();
+    app.thought.clear();
     app.preparing_tool = None;
     app.active_tools.clear();
     app.active_tool_output.clear();
@@ -1923,6 +1943,7 @@ async fn handle_key_event(
             finalize_running_tools(state, "cancelled");
             app.streaming_reasoning_lines.clear();
             app.streaming_reasoning_partial.clear();
+            app.thought.clear();
             let partial = std::mem::take(&mut app.streaming_assistant);
             let cleaned = partial.trim_start_matches(['\r', '\n']).trim_end();
             if !cleaned.is_empty() {
@@ -2006,6 +2027,15 @@ async fn handle_key_event(
         }
         _ if ctrl_letter == Some('u') => {
             app.scroll_feed_up(12);
+            return None;
+        }
+        _ if ctrl_letter == Some('t') => {
+            app.thoughts_open = !app.thoughts_open;
+            for entry in &mut state.feed_entries {
+                if let FeedEntry::Thought { open, .. } = entry {
+                    *open = app.thoughts_open;
+                }
+            }
             return None;
         }
         (KeyCode::End, m)
@@ -3029,6 +3059,13 @@ async fn handle_slash_command(
                 },
                 format!("(Tip: `/reload-mcp` is now `/reload mcp`)\n{msg}"),
             );
+        }
+        "usage" => {
+            let (kind, text) = match crate::ui::usage_command(home, state.session.as_deref()) {
+                Ok(text) => (NoticeKind::Info, text),
+                Err(text) => (NoticeKind::Warn, text),
+            };
+            TuiApp::push_notice(state, kind, text);
         }
         "background" => {
             let (kind, text) = match crate::ui::background_command(&state.scope, argument).await {

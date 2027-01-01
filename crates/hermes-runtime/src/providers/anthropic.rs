@@ -284,6 +284,10 @@ impl AnthropicProvider {
                         .sum();
                         let usage = completion.usage.get_or_insert_with(Default::default);
                         usage.input_tokens = input;
+                        usage.cached_tokens = event
+                            .pointer("/message/usage/cache_read_input_tokens")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
                     }
                     Some("message_delta") => {
                         if let Some(output) = event

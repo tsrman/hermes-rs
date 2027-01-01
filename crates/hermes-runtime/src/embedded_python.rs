@@ -2333,6 +2333,7 @@ fn bootstrap_source(tools: &[&str], env: &[(String, String)]) -> String {
         "json_parse",
         "shell_quote",
         "retry",
+        "guide",
         "xlsx_read",
         "xlsx_write",
         "docx_read",
@@ -4867,6 +4868,15 @@ print("OFFICE_OK")
         let p3 = run_test_cell(&mut kernel, code3, dir.path(), deadline).await;
         assert_eq!(p3["status"], "ok", "{p3}");
         assert!(p3["stdout"].as_str().unwrap().contains("OFFICE_OK"), "{p3}");
+
+        // The details of the helpers, which the description only names.
+        let code4 = "from hermes_tools import guide\nprint(guide('docx_edit'))";
+        let p4 = run_test_cell(&mut kernel, code4, dir.path(), deadline).await;
+        assert_eq!(p4["status"], "ok", "{p4}");
+        assert!(
+            p4["stdout"].as_str().unwrap().contains("docx_edit("),
+            "{p4}"
+        );
         kernel.shutdown();
     }
 

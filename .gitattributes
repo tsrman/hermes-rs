@@ -1,0 +1,2 @@
+# Built into hsr and split at its empty lines, so Windows must not change the line ends.
+crates/hermes-runtime/src/schemas/*.txt text eol=lf

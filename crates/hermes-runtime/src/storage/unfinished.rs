@@ -270,6 +270,8 @@ fn recover(profile: &Path, data: &[u8]) -> Result<Option<String>, StorageError> 
         compaction: None,
         input_tokens: 0,
         output_tokens: 0,
+        cached_tokens: 0,
+        requests: 0,
         context_tokens: 0,
         context_estimated: true,
     };

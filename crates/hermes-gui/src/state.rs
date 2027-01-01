@@ -38,6 +38,8 @@ pub enum FeedRow {
         media_paths: Vec<PathBuf>,
         state: ToolCardState,
     },
+    /// The last lines of what the model thought before a tool call.
+    Thought(String),
     Notice {
         is_error: bool,
         text: String,
@@ -595,6 +597,23 @@ impl GuiState {
         Some((running.turn_id.clone(), 0))
     }
 
+    /// Move the last lines of what the model thought into the feed, if the settings ask for it.
+    fn keep_thought(&mut self) {
+        let mut thought = std::mem::take(&mut self.live_reasoning);
+        let partial = std::mem::take(&mut self.live_reasoning_partial);
+        if !partial.trim().is_empty() {
+            thought.push(partial.trim().to_owned());
+        }
+        if thought.is_empty()
+            || !hermes_runtime::config::shows_reasoning(Some(&self.active_profile))
+        {
+            return;
+        }
+        let hidden = thought.len().saturating_sub(3);
+        self.feed
+            .push(FeedRow::Thought(thought.split_off(hidden).join("\n")));
+    }
+
     /// Apply one sequenced event from the local owner, ignoring duplicates on reconnect.
     pub fn apply_turn_event(&mut self, turn_id: &str, ev: SequencedTurnEvent) -> bool {
         if self.active_turn_id.as_deref() != Some(turn_id) || ev.seq <= self.last_seq {
@@ -620,8 +639,7 @@ impl GuiState {
             }
             TurnStreamEvent::TextDelta { text } => {
                 if !text.trim().is_empty() {
-                    self.live_reasoning.clear();
-                    self.live_reasoning_partial.clear();
+                    self.keep_thought();
                 }
                 if let Some(FeedRow::Assistant { text: existing, .. }) = self.feed.last_mut() {
                     existing.push_str(&text);
@@ -652,8 +670,7 @@ impl GuiState {
             }
             TurnStreamEvent::ToolStarted { name, detail } => {
                 self.refresh_last_assistant_media();
-                self.live_reasoning.clear();
-                self.live_reasoning_partial.clear();
+                self.keep_thought();
                 self.active_tool_starts
                     .insert(name.clone(), std::time::Instant::now());
                 self.feed.push(FeedRow::Tool {

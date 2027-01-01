@@ -1,6 +1,6 @@
 //! One in-memory conversation turn with local tools.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
@@ -92,6 +92,10 @@ pub struct CompletedTurn {
     pub(crate) compaction: Option<Box<CompactedHistory>>,
     pub(crate) input_tokens: u64,
     pub(crate) output_tokens: u64,
+    /// The part of `input_tokens` that the provider read from its cache.
+    pub(crate) cached_tokens: u64,
+    /// Requests to the model.
+    pub(crate) requests: u64,
     pub(crate) context_tokens: u64,
     pub(crate) context_estimated: bool,
 }
@@ -113,6 +117,11 @@ impl CompletedTurn {
     /// Tokens the provider reported for the turn.
     pub fn usage(&self) -> (u64, u64) {
         (self.input_tokens, self.output_tokens)
+    }
+
+    /// The part of the turn's input tokens that the provider read from its cache.
+    pub fn cached_tokens(&self) -> u64 {
+        self.cached_tokens
     }
 
     /// Current context window occupancy `(prompt_tokens, estimated)` from the last API call.
@@ -568,7 +577,42 @@ pub struct ModelRoute {
     pub model: String,
 }
 
+/// Where each model, by endpoint and name, takes its reasoning back; `None` after a refusal.
+static REASONING_FIELDS: Mutex<BTreeMap<(String, String), Option<&'static str>>> =
+    Mutex::new(BTreeMap::new());
+
 impl ModelRoute {
+    /// The field in which the model takes back the reasoning of its earlier steps: without it, it
+    /// sees what it did, but not why. It is the field the reasoning came in, unless the server has
+    /// refused it there; some models need it back before they have sent any.
+    fn reasoning_field(&self) -> Option<&'static str> {
+        if !matches!(self.provider, Provider::OpenAi(_)) {
+            return None;
+        }
+        let known = lock_unpoisoned(&REASONING_FIELDS).get(&self.key()).copied();
+        known.unwrap_or_else(|| self.needs_reasoning().then_some(REASONING))
+    }
+
+    fn needs_reasoning(&self) -> bool {
+        crate::reasoning::echoes_reasoning(&self.model, self.provider.endpoint_key())
+    }
+
+    /// Remember the field the reasoning came in, or `None` when the server refuses it.
+    fn remember_reasoning_field(&self, field: Option<&'static str>) {
+        let mut known = lock_unpoisoned(&REASONING_FIELDS);
+        if field.is_none() {
+            known.insert(self.key(), None);
+        } else {
+            // What the server has refused it does not get again.
+            known.entry(self.key()).or_insert(field);
+        }
+    }
+
+    fn key(&self) -> (String, String) {
+        let endpoint = self.provider.endpoint_key();
+        (endpoint.to_owned(), self.model.clone())
+    }
+
     /// How many messages the provider takes in one request, if it has already refused more.
     fn message_limit(&self) -> Option<usize> {
         crate::compaction::message_limit(self.provider.endpoint_key(), &self.model)
@@ -1652,6 +1696,8 @@ where
     let mut stall_continuations = 0usize;
     let mut unusable = 0usize;
     let mut usage = (0u64, 0u64);
+    let (mut cached, mut requests) = (0u64, 0u64);
+    let mut quiet_steps = 0usize;
     let mut last_context = (0u64, false);
     let mut density = history.density;
     let mut approve_dyn =
@@ -1675,6 +1721,8 @@ where
                 compaction: history.compaction,
                 input_tokens: usage.0,
                 output_tokens: usage.1,
+                cached_tokens: cached,
+                requests,
                 context_tokens: last_context.0,
                 context_estimated: last_context.1,
             });
@@ -1707,6 +1755,8 @@ where
                 compaction: history.compaction,
                 input_tokens: usage.0,
                 output_tokens: usage.1,
+                cached_tokens: cached,
+                requests,
                 context_tokens: last_context.0,
                 context_estimated: last_context.1,
             }));
@@ -1732,7 +1782,9 @@ where
         let mut interruptions = 0;
         let mut stripped_images_this_step = false;
         let mut pending_image_omission: Option<(bool, String)> = None;
+        let mut thoughts = String::new();
         let result = loop {
+            thoughts.clear();
             if stopped() {
                 interrupt!(String::new());
             }
@@ -1798,11 +1850,16 @@ where
                 None
             };
             let wire_messages = stripped_copy.as_deref().unwrap_or(&sent);
-            let request = chat_request(
+            let mut request = chat_request(
                 &route.model,
                 wire_messages,
                 &tools,
                 options.prefill.unwrap_or(&[]),
+            );
+            let reasoning_sent = replay_reasoning(
+                &mut request,
+                route.reasoning_field(),
+                route.needs_reasoning(),
             );
             if let Some(journal) = options.journal {
                 journal.record_for(options.child, "request", json!({"body": request}));
@@ -1823,6 +1880,7 @@ where
                         }
                         crate::providers::StreamDelta::Reasoning(thought) => {
                             if !thought.is_empty() {
+                                thoughts.push_str(thought);
                                 on_event(TurnEvent::Reasoning(thought));
                             }
                         }
@@ -1839,7 +1897,12 @@ where
             };
             match result {
                 Ok(result) => {
+                    requests += 1;
+                    if result.reasoning_field.is_some() {
+                        route.remember_reasoning_field(result.reasoning_field);
+                    }
                     if let Some(reported) = result.usage {
+                        cached += reported.cached_tokens;
                         usage.0 += reported.input_tokens;
                         usage.1 += reported.output_tokens;
                         if reported.input_tokens > 0 {
@@ -1871,6 +1934,7 @@ where
                                 "usage": result.usage.map(|usage| json!({
                                     "input_tokens": usage.input_tokens,
                                     "output_tokens": usage.output_tokens,
+                                    "cached_tokens": usage.cached_tokens,
                                 })),
                                 "tool_calls": result.tool_calls.iter().map(|call| json!({
                                     "id": call.id, "name": call.name, "arguments": call.arguments
@@ -1897,6 +1961,10 @@ where
                             "provider_error",
                             json!({"error": format!("{error:?}")}),
                         );
+                    }
+                    if reasoning_sent && !emitted_text && refuses_reasoning(&error) {
+                        route.remember_reasoning_field(None);
+                        continue;
                     }
                     let rows = sent.len() + options.prefill.map_or(0, <[Value]>::len);
                     let mut limit = None;
@@ -2065,6 +2133,8 @@ where
                     compaction: history.compaction,
                     input_tokens: usage.0,
                     output_tokens: usage.1,
+                    cached_tokens: cached,
+                    requests,
                     context_tokens: last_context.0,
                     context_estimated: last_context.1,
                 }));
@@ -2109,6 +2179,8 @@ where
                     compaction: history.compaction,
                     input_tokens: usage.0,
                     output_tokens: usage.1,
+                    cached_tokens: cached,
+                    requests,
                     context_tokens: last_context.0,
                     context_estimated: last_context.1,
                 }));
@@ -2150,7 +2222,11 @@ where
             .collect();
         let content = (!result.content.is_empty())
             .then(|| redact_assistant_reply(&result.content, options.keep_phone_numbers));
-        let assistant = json!({"role": "assistant", "content": content, "tool_calls": calls});
+        let mut assistant = json!({"role": "assistant", "content": content, "tool_calls": calls});
+        if route.reasoning_field().is_some() && !thoughts.trim().is_empty() {
+            assistant[REASONING] =
+                redact_assistant_reply(&thoughts, options.keep_phone_numbers).into();
+        }
         sent.push(assistant.clone());
         messages.push(assistant);
         keep(&messages);
@@ -2471,6 +2547,24 @@ where
                 duration: elapsed,
             });
         }
+        if options.child.is_none() && options.stall_guards {
+            quiet_steps = if result.content.trim().is_empty() {
+                quiet_steps + 1
+            } else {
+                0
+            };
+            if quiet_steps == crate::stall_guards::QUIET_STEPS {
+                quiet_steps = 0;
+                for list in [&mut sent, &mut messages] {
+                    if let Some(last) = list.last_mut().filter(|m| m["role"] == "tool") {
+                        if let Some(content) = last["content"].as_str() {
+                            last["content"] =
+                                json!(format!("{content}{}", crate::stall_guards::QUIET_NUDGE));
+                        }
+                    }
+                }
+            }
+        }
         if options.child.is_none() {
             if let Some(reports) = crate::background::take_reports(options.state_key()) {
                 let block = format!("\n\n{reports}");
@@ -2547,6 +2641,11 @@ where
         &tools,
         options.prefill.unwrap_or(&[]),
     );
+    replay_reasoning(
+        &mut request,
+        route.reasoning_field(),
+        route.needs_reasoning(),
+    );
     if !tools.is_empty() {
         request["tool_choice"] = json!("none");
     }
@@ -2564,7 +2663,9 @@ where
     {
         fail!(TurnError::InvalidIterationSummary);
     }
+    requests += 1;
     if let Some(u) = summary.usage {
+        cached += u.cached_tokens;
         usage.0 = usage.0.saturating_add(u.input_tokens);
         usage.1 = usage.1.saturating_add(u.output_tokens);
         last_context = (u.input_tokens, false);
@@ -2583,6 +2684,8 @@ where
         compaction: history.compaction,
         input_tokens: usage.0,
         output_tokens: usage.1,
+        cached_tokens: cached,
+        requests,
         context_tokens: last_context.0,
         context_estimated: last_context.1,
     }))
@@ -2731,6 +2834,45 @@ fn lock_unpoisoned<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, 
 /// A chat request. An empty `tools` array is omitted, since providers reject it.
 /// The request body. `prefill` messages go right after the system prompt in what is sent, but
 /// never into the conversation that is kept.
+/// The field of an assistant message that holds the model's reasoning, as DeepSeek names it.
+pub(crate) const REASONING: &str = "reasoning_content";
+
+/// Put the reasoning of the earlier steps in the `field` that this model takes, or take it out for
+/// one that takes none. Whoever `needs` it may refuse a step with calls that lacks the field.
+/// Returns whether there is any reasoning in the request.
+fn replay_reasoning(request: &mut Value, field: Option<&str>, needs: bool) -> bool {
+    let mut any = false;
+    for message in request["messages"].as_array_mut().into_iter().flatten() {
+        let has_calls = message["role"] == "assistant" && message["tool_calls"].is_array();
+        let Some(fields) = message.as_object_mut() else {
+            continue;
+        };
+        let thought = fields.remove(REASONING);
+        if let (Some(field), true) = (field, has_calls) {
+            any |= thought.is_some();
+            if let Some(thought) = thought.or_else(|| needs.then(|| "".into())) {
+                fields.insert(field.to_owned(), thought);
+            }
+        }
+    }
+    any || (needs && field.is_some())
+}
+
+/// Whether the server refuses the request because of the reasoning in it.
+fn refuses_reasoning(error: &ProviderError) -> bool {
+    let message = match error {
+        ProviderError::HttpStatus(400 | 422, message) => message,
+        ProviderError::Upstream {
+            message,
+            rejected: true,
+            ..
+        } => message,
+        _ => return false,
+    };
+    // "The reasoning_content must be passed back" is the opposite complaint.
+    message.contains("reasoning") && !message.contains("passed back")
+}
+
 fn chat_request(model: &str, messages: &[Value], tools: &[Value], prefill: &[Value]) -> Value {
     let mut sent: Vec<Value> = messages.to_vec();
     let at = usize::from(sent.first().is_some_and(|first| first["role"] == "system"));

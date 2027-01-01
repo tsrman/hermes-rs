@@ -2207,6 +2207,36 @@ impl Render for HermesAppView {
                         )
                         .into_any_element()
                 }
+                FeedRow::Thought(text) => {
+                    let key = FeedTextKey {
+                        row_idx,
+                        block_idx: 0,
+                        sub_idx: 0,
+                    };
+                    div()
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .justify_start()
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(780.0))
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .text_xs()
+                                .text_color(text_dim)
+                                .child(render_selectable_feed_text(
+                                    &mut self.feed_layouts,
+                                    active_feed_sel,
+                                    key,
+                                    format!("┆ {}", text.replace('\n', "\n┆ ")),
+                                    cx,
+                                )),
+                        )
+                        .into_any_element()
+                }
                 FeedRow::Notice { is_error, text } => {
                     let key = FeedTextKey {
                         row_idx,
