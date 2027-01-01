@@ -2,7 +2,7 @@
 
 A fast, standalone Rust implementation of [Hermes Agent](https://github.com/NousResearch/hermes-agent) — a single native CLI binary (`hsr`) with no Python runtime dependency, designed to live cleanly side-by-side with Python `hermes` using `~/.hsr` by default (override with `HSR_HOME` or `HERMES_HOME`) while staying drop-in compatible with existing `~/.hermes` profiles, `config.yaml`, `.env`, `auth.json`, skills, cron jobs, and SQLite `state.db` history.
 
-> Current releases: CLI **`v0.7.84`** (Linux x86_64/arm64 GNU & musl, macOS Apple Silicon & Intel, Windows x64) · Desktop GUI **`gui-v0.7.84`** (standalone `hsr-gui` for Linux GNU/musl & Windows x64; GUI versioning was synchronized with CLI starting at `0.7.14`, up from `gui-v0.4.11`)
+> Current releases: CLI **`v0.7.85`** (Linux x86_64/arm64 GNU & musl, macOS Apple Silicon & Intel, Windows x64) · Desktop GUI **`gui-v0.7.85`** (standalone `hsr-gui` for Linux GNU/musl & Windows x64; GUI versioning was synchronized with CLI starting at `0.7.14`, up from `gui-v0.4.11`)
 
 ## Highlights
 
@@ -41,7 +41,7 @@ Download the archive and `.sha256` checksum for your platform from [Releases](ht
 **Linux / macOS:**
 
 ```bash
-tag=v0.7.84
+tag=v0.7.85
 target=x86_64-unknown-linux-gnu
 archive="hsr-${tag#v}-$target.tar.gz"
 url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
@@ -65,7 +65,7 @@ url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
 **Windows (PowerShell):**
 
 ```powershell
-$Tag = 'v0.7.84'
+$Tag = 'v0.7.85'
 $Archive = "hsr-$($Tag.Substring(1))-x86_64-pc-windows-msvc.zip"
 $Url = "https://github.com/tsrman/hermes-rs/releases/download/$Tag"
 Invoke-WebRequest "$Url/$Archive" -OutFile $Archive
@@ -218,7 +218,9 @@ Neither setting applies to system Python or `terminal`, which can read whatever 
 | `hsr acp [--cwd] [--yolo]` | Run the JSON-RPC 2.0 stdio Agent Client Protocol (ACP) server for editors (Zed, JetBrains, VS Code, Neovim). |
 | `hsr owner` | Run the local session authority daemon for the selected profile (Unix socket / Windows loopback TCP). |
 
-Inside interactive `hsr chat`, available slash commands include `/help`, `/new`, `/sessions`, `/resume`, `/model`, `/compress` (`/compact`), `/yolo`, `/retry`, `/ui [inline|tui|plain]`, `/browser`, `/skills`, `/<skill>`, `/clear`, `/reset`, `/undo`, `/copy`, `/paste`, `/detach`, and `/exit`, alongside `@` context refs (`@file`, `@folder`, `@diff`, `@staged`, `@git`, `@url`) and local `!<cmd>`. Local clipboard image paste works directly via `Ctrl+V` / `Shift+Insert` (Wayland, X11/`ssh -X`, macOS, Windows, WSL); for Windows Terminal over SSH, convert clipboard screenshots to `data:image/...;base64,...` using [examples/windows-clipboard-image-to-datauri.ps1](examples/windows-clipboard-image-to-datauri.ps1) (supports `-InstallShortcut` to create a `Ctrl+Alt+V` Desktop shortcut) or the ready-made archive [examples/windows-clipboard-image-shortcut.zip](examples/windows-clipboard-image-shortcut.zip), then press `Ctrl+V` in `hsr`.
+Inside interactive `hsr chat`, available slash commands include `/help`, `/new`, `/sessions`, `/resume`, `/model`, `/compress` (`/compact`), `/usage` (tokens of the session), `/yolo`, `/retry`, `/ui [inline|tui|plain]`, `/browser`, `/skills`, `/<skill>`, `/clear`, `/reset`, `/undo`, `/copy`, `/paste`, `/detach`, and `/exit`, alongside `@` context refs (`@file`, `@folder`, `@diff`, `@staged`, `@git`, `@url`) and local `!<cmd>`. Local clipboard image paste works directly via `Ctrl+V` / `Shift+Insert` (Wayland, X11/`ssh -X`, macOS, Windows, WSL); for Windows Terminal over SSH, convert clipboard screenshots to `data:image/...;base64,...` using [examples/windows-clipboard-image-to-datauri.ps1](examples/windows-clipboard-image-to-datauri.ps1) (supports `-InstallShortcut` to create a `Ctrl+Alt+V` Desktop shortcut) or the ready-made archive [examples/windows-clipboard-image-shortcut.zip](examples/windows-clipboard-image-shortcut.zip), then press `Ctrl+V` in `hsr`.
+
+`hsr` asks the model for short news during long work and reminds it after 10 silent steps (`agent.stall_guards: false` turns the reminder off). The model's reasoning stays off the screen by default: in the full-screen mode `Ctrl+T` shows or hides it, and `display.show_reasoning: true` shows it from the start in every interface. A model that sends its reasoning over the chat completions API gets it back with each step, unless the server refuses it; Claude and the Responses API do not get it back yet.
 
 ## Workspace Architecture
 

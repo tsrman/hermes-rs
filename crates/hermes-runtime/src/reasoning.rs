@@ -114,7 +114,7 @@ fn parse_effort(value: &Yaml) -> Option<Asked> {
 
 /// `needs_reasoning_echo` for a `custom` route (the reference's `_REASONING_ECHO_RULES`): a model
 /// name that holds `deepseek`, `mimo` or `stealth/missingno`, or a Kimi, DeepSeek or MiMo host.
-fn echoes_reasoning(model: &str, base_url: &str) -> bool {
+pub(crate) fn echoes_reasoning(model: &str, base_url: &str) -> bool {
     let model = model.to_lowercase();
     if ["deepseek", "mimo", "stealth/missingno"]
         .iter()

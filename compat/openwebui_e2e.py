@@ -447,6 +447,19 @@ def checks(project: str, port: int) -> None:
     valves = {"mcp_without_asking": "wiki_*, crm_search"}
     admin.json("POST", "/api/v1/functions/id/hsr_files/valves/update", valves)
 
+    # The model's reasoning stays off the page until the admin turns it on.
+    thinking = json.dumps({"cells": ["print(7)"], "think": "First I count."})
+    for shown in (False, True):
+        settings = {**valves, "show_reasoning": shown}
+        admin.json("POST", "/api/v1/functions/id/hsr_files/valves/update", settings)
+        found = alice.wait_message(*alice.start_chat(thinking))
+        saved = json.dumps(found, ensure_ascii=False)
+        expect(f"reasoning in a chat, shown: {shown}", ("First I count." in saved) == shown, saved[-800:])
+        answer = alice.ask(thinking)
+        expect(f"no reasoning in a plain answer, shown: {shown}",
+               "First I count." not in answer and "reasoning" not in answer, answer[-800:])
+    admin.json("POST", "/api/v1/functions/id/hsr_files/valves/update", valves)
+
     def crm_calls() -> list[str]:
         script = "import urllib.request as u; print(u.urlopen('http://127.0.0.1:9002/calls').read().decode())"
         return json.loads(run("docker", "exec", f"{project}-fake-1", "python", "-c", script))

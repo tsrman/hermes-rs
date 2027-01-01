@@ -21,7 +21,7 @@ pub use migration::migrate_session_copy;
 #[cfg(target_os = "linux")]
 pub(crate) use migration::{write_verified_snapshot, SnapshotReport};
 pub use unfinished::{recover_unfinished_turns, UnfinishedTurn};
-pub use write::{SessionLease, SessionWriter};
+pub use write::{session_usage, SessionLease, SessionWriter};
 
 /// Ensure `<profile>/state.db` exists with schema v33 and FTS layout 3 without clobbering.
 pub fn ensure_initialized(profile: &Path) -> Result<bool, StorageError> {

@@ -320,8 +320,27 @@ pub struct ToolCall {
 /// What a provider says a request cost, when it says.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Usage {
+    /// All tokens of the request, also those read from the cache.
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// How many of `input_tokens` the provider read from its cache.
+    pub cached_tokens: u64,
+}
+
+impl Usage {
+    /// From the `usage` of a chat completion. DeepSeek names the cached tokens in its own way.
+    pub(super) fn of_chat(usage: &serde_json::Value) -> Self {
+        let count = |path: &str| usage.pointer(path).and_then(serde_json::Value::as_u64);
+        let input_tokens = count("/prompt_tokens").unwrap_or(0);
+        Self {
+            input_tokens,
+            output_tokens: count("/completion_tokens").unwrap_or(0),
+            cached_tokens: count("/prompt_tokens_details/cached_tokens")
+                .or_else(|| count("/prompt_cache_hit_tokens"))
+                .unwrap_or(0)
+                .min(input_tokens),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -330,6 +349,8 @@ pub struct Completion {
     pub content: String,
     pub finish_reason: Option<String>,
     pub tool_calls: Vec<ToolCall>,
+    /// The message field in which the model's reasoning came, when the same field takes it back.
+    pub reasoning_field: Option<&'static str>,
 }
 
 pub use anthropic::AnthropicProvider;

@@ -66,6 +66,15 @@ fn entry_fingerprint(entry: &FeedEntry) -> EntryFingerprint {
             extra: 0,
             edge_hash: str_edge_hash(text),
         },
+        FeedEntry::Thought { text, open } => EntryFingerprint {
+            kind: 4,
+            ptr_a: text.as_ptr() as usize,
+            len_a: text.len(),
+            ptr_b: 0,
+            len_b: 0,
+            extra: u64::from(*open),
+            edge_hash: str_edge_hash(text),
+        },
         FeedEntry::Tool {
             name,
             detail,
@@ -554,6 +563,20 @@ fn render_feed_entry(
                 Some(width),
             ));
             lines.push(Line::from(""));
+        }
+        FeedEntry::Thought { text, open } => {
+            let thought = open.then(|| crate::ui::thought_lines(text));
+            for line in thought.into_iter().flatten() {
+                lines.push(Line::from(vec![
+                    Span::styled("  ┆ ", Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        line,
+                        Style::default()
+                            .fg(Color::DarkGray)
+                            .add_modifier(Modifier::ITALIC),
+                    ),
+                ]));
+            }
         }
         FeedEntry::Tool {
             name,

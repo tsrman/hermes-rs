@@ -450,6 +450,9 @@ class Handler(BaseHTTPRequestHandler):
         delta = dict(message)
         if wants_tool:
             delta["tool_calls"] = [{"index": 0, **tool_call}]
+            if scenario == "code":
+                # {"cells": [...], "think": text}: what the model thinks before each call.
+                delta["reasoning_content"] = json.loads(messages[user_index]["content"]).get("think")
         chunks = [
             {
                 **common,

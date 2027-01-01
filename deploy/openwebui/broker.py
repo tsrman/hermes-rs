@@ -1252,6 +1252,8 @@ async def stream_run(broker, user, sandbox, turn, before, response, can_ask) -> 
                                     if k in event
                                 }
                             )
+                        elif event["event"] == "reasoning.available":
+                            await send({"event": "reasoning", "text": event["text"]})
                         elif event["event"] == "message.delta":
                             await send({"event": "message.delta", "delta": event["delta"]})
                         elif event["event"] == "clarify.request":
