@@ -154,6 +154,7 @@ fn create(path: &Path) -> std::io::Result<File> {
 
 fn write_jobs(path: &Path, queue: &Receiver<Job>, discard: &AtomicBool) {
     let mut file = create(path).ok();
+    #[cfg(unix)]
     let mut folder_synced = false;
     // After an error, such as a full disk, what is there stays and a cut last line is ignored
     // later. The file stays open and locked: its turn is still running.
@@ -189,8 +190,8 @@ fn write_jobs(path: &Path, queue: &Receiver<Job>, discard: &AtomicBool) {
             #[cfg(unix)]
             if !folder_synced {
                 let _ = path.parent().map(|folder| File::open(folder)?.sync_all());
+                folder_synced = true;
             }
-            folder_synced = true;
         }
     }
     if discard.load(Ordering::SeqCst) && file.is_some() {
