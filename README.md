@@ -2,7 +2,7 @@
 
 A fast, standalone Rust implementation of [Hermes Agent](https://github.com/NousResearch/hermes-agent) — a single native CLI binary (`hsr`) with no Python runtime dependency, designed to live cleanly side-by-side with Python `hermes` using `~/.hsr` by default (override with `HSR_HOME` or `HERMES_HOME`) while staying drop-in compatible with existing `~/.hermes` profiles, `config.yaml`, `.env`, `auth.json`, skills, cron jobs, and SQLite `state.db` history.
 
-> Current releases: CLI **`v0.7.81`** (Linux x86_64/arm64 GNU & musl, macOS Apple Silicon & Intel, Windows x64) · Desktop GUI **`gui-v0.7.81`** (standalone `hsr-gui` for Linux GNU/musl & Windows x64; GUI versioning was synchronized with CLI starting at `0.7.14`, up from `gui-v0.4.11`)
+> Current releases: CLI **`v0.7.82`** (Linux x86_64/arm64 GNU & musl, macOS Apple Silicon & Intel, Windows x64) · Desktop GUI **`gui-v0.7.82`** (standalone `hsr-gui` for Linux GNU/musl & Windows x64; GUI versioning was synchronized with CLI starting at `0.7.14`, up from `gui-v0.4.11`)
 
 ## Highlights
 
@@ -41,7 +41,7 @@ Download the archive and `.sha256` checksum for your platform from [Releases](ht
 **Linux / macOS:**
 
 ```bash
-tag=v0.7.81
+tag=v0.7.82
 target=x86_64-unknown-linux-gnu
 archive="hsr-${tag#v}-$target.tar.gz"
 url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
@@ -65,7 +65,7 @@ url="https://github.com/tsrman/hermes-rs/releases/download/$tag"
 **Windows (PowerShell):**
 
 ```powershell
-$Tag = 'v0.7.81'
+$Tag = 'v0.7.82'
 $Archive = "hsr-$($Tag.Substring(1))-x86_64-pc-windows-msvc.zip"
 $Url = "https://github.com/tsrman/hermes-rs/releases/download/$Tag"
 Invoke-WebRequest "$Url/$Archive" -OutFile $Archive
@@ -163,6 +163,10 @@ sessions:
 ```
 
 To go back to a copy, close every `hsr`, rename `state.db`, `state.db-wal` and `state.db-shm`, and put the copy in place of `state.db`.
+
+### Background Work
+
+The model can leave commands (`background=true`, Linux and macOS) and subagents (`delegate_task` with `background=true`, all systems) running after its turn. When they end, the full-screen interface starts a turn with the result; the line interface and the desktop app give it to the model with your next message. The frame of the composer shows how much is running, `/background` lists it and `/background stop` stops it. Everything stops when `hsr` exits. Nobody can approve actions for a background subagent, so what the rules do not allow is refused. `-q` runs, cron jobs and the gateway have no background subagents.
 
 ### Python Engine Selection (`execute_code` & `browser_exec`)
 

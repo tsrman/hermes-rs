@@ -16,6 +16,7 @@ use serde_json::{json, Map, Value};
 use super::openai::{build_client, endpoint_url, open_stream_bytes};
 use super::{Completion, ProviderError, ToolCall};
 
+#[derive(Clone)]
 pub struct ResponsesProvider {
     client: reqwest::Client,
     endpoint: String,

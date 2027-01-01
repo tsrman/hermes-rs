@@ -89,6 +89,49 @@ pub fn drain_notifications(owner: &str) -> Vec<String> {
     drained
 }
 
+/// How many processes of `owner` run now, and whether a notification waits for its conversation.
+pub fn activity(owner: &str) -> (usize, bool) {
+    let waits = NOTIFICATIONS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .iter()
+        .any(|item| item.owner == owner);
+    let running = sessions()
+        .iter()
+        .filter(|session| session.owner == owner && !session.lock().exited)
+        .count();
+    (running, waits)
+}
+
+/// The commands of `owner` that run now.
+pub(crate) fn running(owner: &str) -> Vec<String> {
+    sessions()
+        .iter()
+        .filter(|session| session.owner == owner && !session.lock().exited)
+        .map(|session| session.command.clone())
+        .collect()
+}
+
+/// What `owner` started goes on without telling anyone.
+pub(crate) fn silence(owner: &str) {
+    for session in sessions().iter().filter(|session| session.owner == owner) {
+        let mut state = session.lock();
+        state.notify_on_complete = false;
+        state.watch_patterns.clear();
+    }
+    drain_notifications(owner);
+}
+
+pub(crate) async fn stop_all(owner: &str) {
+    silence(owner);
+    let running: Vec<_> = sessions()
+        .iter()
+        .filter(|session| session.owner == owner && !session.lock().exited)
+        .cloned()
+        .collect();
+    futures_util::future::join_all(running.iter().map(|session| kill(session))).await;
+}
+
 fn push_notification(owner: &str, session_id: &str, kind: &'static str, text: String) {
     let mut queue = NOTIFICATIONS
         .lock()
@@ -1222,7 +1265,13 @@ pub(crate) async fn call(caller: &str, arguments: &str) -> Value {
                     redact_result(read_log(&session, offset, limit))
                 }
                 "wait" => redact_result(wait(&session, args.get("timeout")).await),
-                "kill" => redact_result(kill(&session).await),
+                "kill" => {
+                    let result = redact_result(kill(&session).await);
+                    // Whoever stopped it need not be told that it has ended.
+                    session.lock().completion_acknowledged = true;
+                    clear_completion_notification(&session.id);
+                    result
+                }
                 "write" => {
                     let data = args.get("data").and_then(Value::as_str).unwrap_or("");
                     write_stdin(&session, data)

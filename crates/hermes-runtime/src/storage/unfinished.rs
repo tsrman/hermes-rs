@@ -8,7 +8,10 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -19,12 +22,36 @@ use crate::turn::{interrupted_tool_result, CompletedTurn, INTERRUPTED_REPLY};
 
 pub(super) const FOLDER: &str = "unfinished";
 
+/// How long the end of a turn waits for a slow disk.
+const CLOSE_WAIT: Duration = Duration::from_secs(5);
+
 /// The file of one running turn. Without a disk to write to the turn goes on without it.
+///
+/// A thread of its own writes: on a busy disk a flush takes many seconds, and the turn must not
+/// wait for it.
 pub struct UnfinishedTurn {
     path: PathBuf,
     /// What is known before the turn starts; the model and the prompt are added by the turn.
     header: Value,
-    file: Mutex<Option<(File, usize)>>,
+    writer: Mutex<Option<Writer>>,
+}
+
+struct Writer {
+    jobs: Sender<Job>,
+    /// How many messages of the turn have been handed over.
+    written: usize,
+    /// The turn is saved, so the rest need not reach the disk.
+    discard: Arc<AtomicBool>,
+    /// Closed when the thread has let the file go.
+    done: Receiver<()>,
+}
+
+enum Job {
+    /// Empty the file and write the header.
+    Begin(String),
+    Add(String),
+    #[cfg(test)]
+    Read(Sender<Vec<u8>>),
 }
 
 impl UnfinishedTurn {
@@ -33,7 +60,7 @@ impl UnfinishedTurn {
         Self {
             path: profile.join(FOLDER).join(name),
             header,
-            file: Mutex::new(None),
+            writer: Mutex::new(None),
         }
     }
 
@@ -42,72 +69,133 @@ impl UnfinishedTurn {
         let mut header = self.header.clone();
         header["model"] = json!(model);
         header["system_prompt"] = json!(system_prompt);
-        let mut slot = self.file.lock().unwrap_or_else(|p| p.into_inner());
-        let file = match slot.take() {
-            Some((mut file, _)) => file
-                .set_len(0)
-                .and_then(|()| file.rewind())
-                .map(|()| file)
-                .ok(),
-            None => self.create().ok(),
-        };
-        *slot = file.and_then(|mut file| {
-            append(&mut file, std::slice::from_ref(&header)).ok()?;
-            Some((file, 0))
-        });
+        let mut slot = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        if slot.is_none() {
+            *slot = self.start_writer();
+        }
+        if let Some(writer) = slot.as_mut() {
+            writer.written = 0;
+            let _ = writer.jobs.send(Job::Begin(format!("{header}\n")));
+        }
     }
 
-    fn create(&self) -> std::io::Result<File> {
-        let folder = self.path.parent().unwrap_or(Path::new("."));
-        fs::create_dir_all(folder)?;
-        let mut options = OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(&self.path)?;
-        // Until the lock is taken the file is empty, and an empty file is not recovered.
-        file.try_lock().map_err(std::io::Error::from)?;
-        #[cfg(unix)]
-        File::open(folder)?.sync_all()?;
-        Ok(file)
+    fn start_writer(&self) -> Option<Writer> {
+        let (jobs, queue) = channel();
+        let (finished, done) = channel::<()>();
+        let discard = Arc::new(AtomicBool::new(false));
+        let (path, skip) = (self.path.clone(), Arc::clone(&discard));
+        std::thread::Builder::new()
+            .name("unfinished-turn".into())
+            .spawn(move || {
+                write_jobs(&path, &queue, &skip);
+                drop(finished);
+            })
+            .ok()?;
+        Some(Writer {
+            jobs,
+            written: 0,
+            discard,
+            done,
+        })
     }
 
     /// Write down what is new in `messages`, the messages of the turn so far.
     pub(crate) fn record(&self, messages: &[Value]) {
-        let mut slot = self.file.lock().unwrap_or_else(|p| p.into_inner());
-        let Some((file, written)) = slot.as_mut() else {
+        let mut slot = self.writer.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(writer) = slot.as_mut() else {
             return;
         };
-        let new = messages.get(*written..).unwrap_or_default();
+        let new = messages.get(writer.written..).unwrap_or_default();
         if new.is_empty() {
             return;
         }
-        if append(file, new).is_ok() {
-            *written = messages.len();
-        } else {
-            // A full disk: what is there stays, and a cut last line is ignored later.
-            *slot = None;
-        }
+        writer.written = messages.len();
+        let lines = new.iter().map(|message| format!("{message}\n")).collect();
+        let _ = writer.jobs.send(Job::Add(lines));
     }
 
     /// The turn is in `state.db`, or not worth keeping.
     pub(super) fn remove(&self) {
-        let _ = fs::remove_file(&self.path);
-        *self.file.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.close(true);
+    }
+
+    /// Let the thread finish and free the file, which the next one to open the session looks at.
+    fn close(&self, discard: bool) {
+        let writer = self.writer.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(writer) = writer {
+            writer.discard.store(discard, Ordering::SeqCst);
+            drop(writer.jobs);
+            let _ = writer.done.recv_timeout(CLOSE_WAIT);
+        }
     }
 }
 
-fn append(file: &mut File, values: &[Value]) -> std::io::Result<()> {
-    let mut lines = String::new();
-    for value in values {
-        lines.push_str(&value.to_string());
-        lines.push('\n');
+impl Drop for UnfinishedTurn {
+    fn drop(&mut self) {
+        self.close(false);
     }
-    file.write_all(lines.as_bytes())?;
-    file.sync_data()
+}
+
+fn create(path: &Path) -> std::io::Result<File> {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    fs::create_dir_all(folder)?;
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    // Until the lock is taken the file is empty, and an empty file is not recovered.
+    file.try_lock().map_err(std::io::Error::from)?;
+    Ok(file)
+}
+
+fn write_jobs(path: &Path, queue: &Receiver<Job>, discard: &AtomicBool) {
+    let mut file = create(path).ok();
+    let mut folder_synced = false;
+    // After an error, such as a full disk, what is there stays and a cut last line is ignored
+    // later. The file stays open and locked: its turn is still running.
+    let mut broken = false;
+    while let Ok(first) = queue.recv() {
+        let Some(file) = file.as_mut() else {
+            continue;
+        };
+        for job in std::iter::once(first).chain(queue.try_iter()) {
+            if discard.load(Ordering::SeqCst) {
+                continue;
+            }
+            match job {
+                Job::Begin(header) => {
+                    let emptied = file.set_len(0).and_then(|()| file.rewind());
+                    broken = emptied
+                        .and_then(|()| file.write_all(header.as_bytes()))
+                        .is_err();
+                }
+                Job::Add(lines) => broken = broken || file.write_all(lines.as_bytes()).is_err(),
+                #[cfg(test)]
+                Job::Read(reply) => {
+                    let mut data = Vec::new();
+                    file.rewind().unwrap();
+                    file.read_to_end(&mut data).unwrap();
+                    reply.send(data).unwrap();
+                }
+            }
+        }
+        // Written lines outlive the process; only these flushes make them outlive the computer.
+        if !broken && !discard.load(Ordering::SeqCst) {
+            let _ = file.sync_data();
+            #[cfg(unix)]
+            if !folder_synced {
+                let _ = path.parent().map(|folder| File::open(folder)?.sync_all());
+            }
+            folder_synced = true;
+        }
+    }
+    if discard.load(Ordering::SeqCst) && file.is_some() {
+        let _ = fs::remove_file(path);
+    }
 }
 
 /// Add the turns that died with their process to their sessions. Gives the ids of these sessions.
@@ -277,12 +365,10 @@ mod tests {
     impl UnfinishedTurn {
         /// Through its own handle: on Windows nobody else can read a locked file.
         fn contents(&self) -> Vec<u8> {
-            let mut slot = self.file.lock().unwrap();
-            let (file, _) = slot.as_mut().unwrap();
-            let mut data = Vec::new();
-            file.rewind().unwrap();
-            file.read_to_end(&mut data).unwrap();
-            data
+            let (reply, data) = channel();
+            let slot = self.writer.lock().unwrap();
+            slot.as_ref().unwrap().jobs.send(Job::Read(reply)).unwrap();
+            data.recv().unwrap()
         }
     }
 
@@ -332,9 +418,10 @@ mod tests {
         writer.track_turn(&before, dir.path());
         writer.unfinished().unwrap().begin("m", "prompt");
         writer.unfinished().unwrap().record(&[question("two")]);
+        // The answer comes from the writing thread, so the file is there afterwards.
+        let copy = writer.unfinished().unwrap().contents();
         let file = fs::read_dir(dir.path().join(FOLDER)).unwrap().next();
         let file = file.unwrap().unwrap().path();
-        let copy = writer.unfinished().unwrap().contents();
         std::mem::forget(writer); // a killed process does not give its claim back
         fs::remove_file(&file).unwrap();
         // The cut line of a crash in the middle of a write is left out.

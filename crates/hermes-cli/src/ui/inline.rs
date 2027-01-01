@@ -575,6 +575,13 @@ pub async fn run(
     loop {
         let line = match rerun.take() {
             Some(line) => line,
+            // What ended while the turn ran; later reports go with the next message.
+            None if state.unsaved.is_none()
+                && hermes_runtime::background::activity(&state.scope).1 =>
+            {
+                eprintln!("Background work has reported.");
+                chat::BACKGROUND_WAKE.to_owned()
+            }
             None => match next_input(&mut editor, styled, &pending_paste).await {
                 Input::Line(line) => line.trim().to_owned(),
                 Input::Interrupted => {
@@ -956,6 +963,12 @@ pub async fn run(
                         println!("{msg}");
                     }
                 }
+                "background" => {
+                    match crate::ui::background_command(&state.scope, argument).await {
+                        Ok(text) => println!("{text}"),
+                        Err(text) => eprintln!("{text}"),
+                    }
+                }
                 "reload-skills" => {
                     eprintln!("Note: `/reload-skills` is now `/reload skills`.");
                     println!("{}", crate::mcp_cmd::reload_skills(home));
@@ -993,7 +1006,7 @@ pub async fn run(
             images.extend(extracted.images);
             let clean = extracted.remaining_text;
             let summary = pasted_media::format_history_summary(&clean, &images);
-            if !summary.is_empty() {
+            if !summary.is_empty() && line != chat::BACKGROUND_WAKE {
                 let _ = editor.add_history_entry(summary.as_str());
                 record_prompt_history_for_project(
                     home,

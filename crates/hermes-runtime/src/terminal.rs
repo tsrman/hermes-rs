@@ -487,6 +487,7 @@ fn store_session_snapshot(session: &str, snapshot: Vec<u8>) {
 /// and persisted shell environment.
 pub fn forget_session(session: &str) {
     track_directory(session, None);
+    crate::background::forget(session);
     if let Ok(mut map) = SESSION_SNAPSHOTS.lock() {
         map.remove(session);
     }
@@ -596,14 +597,20 @@ pub(crate) fn schema(background: bool) -> Value {
             "description": "Run the command in the background and return a session_id at once (no timeout). Manage it with process_manage."});
         properties["pty"] = json!({"type": "boolean", "default": false,
             "description": "Allocate a pseudo-terminal (PTY) for a background process so process_manage write/submit/close can send interactive stdin."});
-        properties["notify_on_complete"] = json!({"type": "boolean", "default": false,
-            "description": "Queue a completion notification into the conversation when this background process exits."});
+        properties["notify_on_complete"] = json!({"type": "boolean", "default": true,
+            "description": "Tell the conversation when this background process exits: at once in the interactive terminal, elsewhere with the person's next message. false for servers and daemons."});
         properties["watch_patterns"] = json!({"type": "array", "items": {"type": "string"},
             "description": "Substring patterns in background output that trigger rate-limited notifications (falling back to notify_on_complete if noisy)."});
     }
+    let after_the_turn = if background {
+        "Only a command started with background=true goes on when your turn has ended. Never say that work goes on in the background unless you started it with background=true."
+    } else {
+        "Commands run only while you wait for them, and nothing goes on when your turn has ended. Never say that work goes on in the background: do it now, or say that it is not done."
+    };
+    let description = format!("Run a local shell command with the user's permissions after approval. Set workdir to a directory in the workspace. The child starts with a minimal environment. {after_the_turn}");
     json!({"type": "function", "function": {
         "name": TERMINAL,
-        "description": "Run a local shell command with the user's permissions after approval. Set workdir to a directory in the workspace. The child starts with a minimal environment.",
+        "description": description,
         "parameters": {"type": "object", "properties": properties,
             "required": ["command"], "additionalProperties": false}
     }})
@@ -1422,7 +1429,7 @@ mod shell {
             );
             let opts = crate::process::SpawnOptions {
                 pty,
-                notify_on_complete: args.notify_on_complete == Some(true),
+                notify_on_complete: args.notify_on_complete != Some(false),
                 watch_patterns: args
                     .watch_patterns
                     .unwrap_or_default()
@@ -2763,7 +2770,8 @@ mod tests {
         let owner = format!("terminal-test-bg-{}", directory.path().display());
         let started = run(
             directory.path(),
-            json!({"command": "echo started in $(pwd | xargs basename); exit 2", "background": true}),
+            json!({"command": "echo started in $(pwd | xargs basename); exit 2", "background": true,
+                   "notify_on_complete": false}),
             Some(&owner),
             ApprovalDecision::Approved,
         )

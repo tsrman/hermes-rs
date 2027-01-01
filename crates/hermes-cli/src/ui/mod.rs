@@ -217,6 +217,11 @@ pub const SLASH_COMMANDS: &[SlashCommand] = &[
         description: "show or change the model for the next turns",
     },
     SlashCommand {
+        name: "/background",
+        usage: "/background [stop]",
+        description: "list the commands and subagents that run in the background, or stop them",
+    },
+    SlashCommand {
         name: "/compress",
         usage: "/compress [topic]",
         description: "compress the current session history now",
@@ -1024,6 +1029,31 @@ pub fn load_prompt_history_for_project(home: Option<&Path>, cwd: Option<&Path>) 
 /// Record a submitted entry into in-memory prompt history and persist it to `<home>/.hsr_history`.
 pub fn record_prompt_history(home: Option<&Path>, history: &mut Vec<String>, entry: &str) {
     record_prompt_history_for_project(home, None, history, entry);
+}
+
+/// `/background [stop]`: the answer for the person.
+pub(crate) async fn background_command(scope: &str, argument: &str) -> Result<String, String> {
+    use hermes_runtime::background;
+    match argument {
+        "" => {
+            let running = background::list(scope);
+            Ok(if running.is_empty() {
+                "Nothing runs in the background.".into()
+            } else {
+                format!(
+                    "In the background now:\n{}\n`/background stop` stops all of it.",
+                    running.join("\n")
+                )
+            })
+        }
+        "stop" => Ok(match background::stop(scope).await {
+            0 => "Nothing runs in the background.".into(),
+            stopped => format!("Stopped in the background: {stopped}."),
+        }),
+        other => Err(format!(
+            "Unknown action '{other}'. Usage: /background [stop]"
+        )),
+    }
 }
 
 /// Record a submitted entry into in-memory prompt history and persist it to the project-scoped

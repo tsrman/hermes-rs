@@ -1,7 +1,7 @@
 //! Streaming OpenAI-compatible chat completions.
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hermes_core::sse::SseDecoder;
@@ -20,6 +20,7 @@ enum ReasoningClampState {
     NoneDropped,
 }
 
+#[derive(Clone)]
 pub struct OpenAiProvider {
     client: reqwest::Client,
     endpoint: String,
@@ -28,7 +29,7 @@ pub struct OpenAiProvider {
     extras: super::Extras,
     strip_tool_message_names: bool,
     streaming: bool,
-    reasoning_clamp: Mutex<ReasoningClampState>,
+    reasoning_clamp: Arc<Mutex<ReasoningClampState>>,
 }
 
 impl OpenAiProvider {
@@ -41,7 +42,7 @@ impl OpenAiProvider {
             extras: super::Extras::default(),
             strip_tool_message_names: false,
             streaming: true,
-            reasoning_clamp: Mutex::new(ReasoningClampState::Unconstrained),
+            reasoning_clamp: Arc::new(Mutex::new(ReasoningClampState::Unconstrained)),
         })
     }
 
