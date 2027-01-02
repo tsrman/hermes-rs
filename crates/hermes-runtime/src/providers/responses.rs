@@ -256,6 +256,8 @@ impl ResponsesProvider {
         // Finished function calls keyed by output index, so order follows the model output.
         let mut calls = BTreeMap::<u64, ToolCall>::new();
         let mut pending_call_names = BTreeMap::<u64, (String, usize, usize)>::new();
+        let mut thoughts = BTreeMap::<u64, Value>::new();
+        let mut text_at = None;
         let mut done = false;
         while let Some(bytes) = response.chunk().await.map_err(ProviderError::Http)? {
             for data in decoder.push(&bytes).map_err(ProviderError::InvalidSse)? {
@@ -267,6 +269,9 @@ impl ResponsesProvider {
                             .get("delta")
                             .and_then(Value::as_str)
                             .ok_or(ProviderError::InvalidEvent)?;
+                        if !text.is_empty() {
+                            text_at = text_at.or(event.get("output_index").and_then(Value::as_u64));
+                        }
                         on_delta(super::StreamDelta::Text(text));
                         completion.content.push_str(text);
                     }
@@ -319,6 +324,21 @@ impl ResponsesProvider {
                     }
                     Some("response.output_item.done") => {
                         let item = event.get("item").ok_or(ProviderError::InvalidEvent)?;
+                        let sealed = item.get("encrypted_content").and_then(Value::as_str);
+                        if let (Some("reasoning"), Some(at), true) = (
+                            item.get("type").and_then(Value::as_str),
+                            event.get("output_index").and_then(Value::as_u64),
+                            sealed.is_some_and(|sealed| !sealed.is_empty()),
+                        ) {
+                            // Nothing is stored at the provider, so an identifier finds nothing.
+                            let mut item = item.clone();
+                            if let Some(fields) = item.as_object_mut() {
+                                fields.remove("id");
+                                fields.remove("status");
+                                fields.entry("summary").or_insert_with(|| json!([]));
+                            }
+                            thoughts.insert(at, item);
+                        }
                         if item.get("type").and_then(Value::as_str) == Some("function_call") {
                             let index = event
                                 .get("output_index")
@@ -347,6 +367,7 @@ impl ResponsesProvider {
                         }
                     }
                     Some("response.completed") => {
+                        completion.usage = usage(&event);
                         completion.finish_reason = Some(
                             if calls.is_empty() {
                                 "stop"
@@ -358,6 +379,7 @@ impl ResponsesProvider {
                         done = true;
                     }
                     Some("response.incomplete") => {
+                        completion.usage = usage(&event);
                         let reason = event
                             .pointer("/response/incomplete_details/reason")
                             .and_then(Value::as_str);
@@ -392,9 +414,26 @@ impl ResponsesProvider {
             decoder.finish().map_err(ProviderError::InvalidSse)?;
             return Err(ProviderError::IncompleteStream);
         }
+        completion.reasoning_blocks = thoughts
+            .into_iter()
+            .map(|(at, item)| {
+                let text = usize::from(text_at.is_some_and(|text| text < at));
+                (text + calls.range(..at).count(), item)
+            })
+            .collect();
         completion.tool_calls = calls.into_values().collect();
         Ok(completion)
     }
+}
+
+fn usage(event: &Value) -> Option<super::Usage> {
+    let usage = event.pointer("/response/usage")?;
+    let count = |at: &str| usage.pointer(at).and_then(Value::as_u64);
+    Some(super::Usage {
+        input_tokens: count("/input_tokens")?,
+        output_tokens: count("/output_tokens").unwrap_or(0),
+        cached_tokens: count("/input_tokens_details/cached_tokens").unwrap_or(0),
+    })
 }
 
 /// Convert an OpenAI chat-format request into a streaming Responses request.
@@ -459,8 +498,9 @@ pub(super) fn translate_request(request: &Value) -> Result<Map<String, Value>, P
                 }));
             }
             Some("assistant") => {
+                let mut parts = Vec::new();
                 if let Some(text) = content.filter(|text| !text.is_empty()) {
-                    input.push(json!({
+                    parts.push(json!({
                         "role": "assistant",
                         "content": [{"type": "output_text", "text": text}]
                     }));
@@ -476,13 +516,17 @@ pub(super) fn translate_request(request: &Value) -> Result<Map<String, Value>, P
                             .and_then(Value::as_str)
                             .ok_or(ProviderError::InvalidRequest)
                     };
-                    input.push(json!({
+                    parts.push(json!({
                         "type": "function_call",
                         "call_id": text("/id")?,
                         "name": text("/function/name")?,
                         "arguments": text("/function/arguments")?
                     }));
                 }
+                if let Some(message) = message.as_object() {
+                    crate::reasoning_blocks::weave(message, &mut parts);
+                }
+                input.append(&mut parts);
             }
             Some("tool") => input.push(json!({
                 "type": "function_call_output",

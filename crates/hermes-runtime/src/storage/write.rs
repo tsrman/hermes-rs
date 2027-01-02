@@ -16,6 +16,7 @@ use super::{
     is_writable_schema_version, read_schema_version, resume::ResumeState, StorageError,
     UnfinishedTurn, CONTENT_JSON_PREFIX, MIN_MIGRATABLE_SCHEMA_VERSION, SCHEMA_VERSION,
 };
+use crate::reasoning_blocks::BLOCKS;
 use crate::turn::{CompletedTurn, TurnHistory, REASONING};
 
 pub(super) const SCHEMA: &str = include_str!("schema_v33.sql");
@@ -651,8 +652,8 @@ pub(super) fn insert_messages(
     let mut statement = transaction.prepare(
         "INSERT INTO messages(session_id, role, content, timestamp, tool_calls, tool_call_id,
                               tool_name, finish_reason, active, tool_call_uids, tool_call_uid,
-                              reasoning_content)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11)",
+                              reasoning_content, reasoning_details, codex_reasoning_items)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1, ?9, ?10, ?11, ?12, ?13)",
     )?;
     let mut mint_uid = transaction.prepare(RANDOM_UID)?;
     let mut calls_by_id = HashMap::new();
@@ -690,6 +691,9 @@ pub(super) fn insert_messages(
         } else {
             "stop"
         });
+        // The reference has a column for each kind.
+        let encrypted = message[BLOCKS][1]["type"] == "reasoning";
+        let blocks = message.get(BLOCKS).map(Value::to_string);
         let call_uids = (!uids.is_empty()).then(|| Value::Object(uids).to_string());
         statement.execute(params![
             id,
@@ -703,6 +707,8 @@ pub(super) fn insert_messages(
             call_uids,
             tool.map(|(_, uid)| uid),
             message[REASONING].as_str(),
+            blocks.as_ref().filter(|_| !encrypted),
+            blocks.as_ref().filter(|_| encrypted),
         ])?;
         timestamp = (timestamp + 1e-6).min(ended_at);
     }

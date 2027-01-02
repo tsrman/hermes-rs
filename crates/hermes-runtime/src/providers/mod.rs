@@ -351,6 +351,8 @@ pub struct Completion {
     pub tool_calls: Vec<ToolCall>,
     /// The message field in which the model's reasoning came, when the same field takes it back.
     pub reasoning_field: Option<&'static str>,
+    /// Signed or encrypted reasoning, to be sent back unchanged.
+    pub(crate) reasoning_blocks: crate::reasoning_blocks::Blocks,
 }
 
 pub use anthropic::AnthropicProvider;

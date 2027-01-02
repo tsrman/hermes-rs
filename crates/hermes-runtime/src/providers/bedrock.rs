@@ -655,6 +655,7 @@ pub fn normalize_converse_response(response: &Value) -> Completion {
 
     Completion {
         reasoning_field: None,
+        reasoning_blocks: Vec::new(),
         usage,
         content: text_parts.join("\n"),
         finish_reason: Some(finish_reason.to_owned()),

@@ -10,6 +10,7 @@ use super::write::{
     add_usage, insert_messages, open_write, timestamp, verify_write_schema, RANDOM_UID,
 };
 use super::{compression, read_content, StorageError};
+use crate::reasoning_blocks::{self, BLOCKS};
 use crate::turn::{CompletedTurn, TurnHistory, REASONING};
 
 const LEASE_SECONDS: f64 = 300.0;
@@ -444,7 +445,8 @@ struct RepairedHistory {
 fn read_history(connection: &Connection, id: &str) -> Result<RepairedHistory, StorageError> {
     let mut statement = connection.prepare(
         "SELECT role, content, api_content, tool_calls, tool_call_id, id,
-                display_kind, _compressed_summary, finish_reason, reasoning_content
+                display_kind, _compressed_summary, finish_reason, reasoning_content,
+                COALESCE(codex_reasoning_items, reasoning_details)
          FROM messages
          WHERE session_id = ?1 AND active = 1
            AND role IN ('user', 'assistant', 'tool', 'system', 'developer')
@@ -499,6 +501,10 @@ fn read_history(connection: &Connection, id: &str) -> Result<RepairedHistory, St
                         if !thoughts.is_empty() {
                             message[REASONING] = thoughts.into();
                         }
+                    }
+                    let blocks: Option<String> = row.get(10)?;
+                    if let Some(blocks) = blocks.as_deref().and_then(reasoning_blocks::saved) {
+                        message[BLOCKS] = blocks;
                     }
                 }
             }
