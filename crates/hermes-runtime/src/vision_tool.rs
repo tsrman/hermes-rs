@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 
 use crate::config::truthy;
 use crate::file_tools::detect_image_mime;
+use crate::image_fit;
 use crate::providers::oauth::{base64_decode_flexible, base64_encode};
 use crate::turn::ModelRoute;
 use crate::url_safety;
@@ -33,6 +34,14 @@ pub struct VisionSettings {
     /// Optional website blocklist (`security.website_blocklist`).
     #[serde(default)]
     pub website_policy: WebsitePolicy,
+    /// `vision.max_side`: larger pictures are made smaller before they go to the model; 0 sends
+    /// them in full size.
+    #[serde(default = "default_max_side")]
+    pub max_side: u32,
+}
+
+fn default_max_side() -> u32 {
+    crate::image_fit::MAX_SIDE
 }
 
 impl Default for VisionSettings {
@@ -41,6 +50,7 @@ impl Default for VisionSettings {
             native: true,
             allow_private_urls: false,
             website_policy: WebsitePolicy::default(),
+            max_side: default_max_side(),
         }
     }
 }
@@ -55,10 +65,18 @@ impl VisionSettings {
             .get("vision")
             .and_then(|v| v.get("native"))
             .is_none_or(|v| truthy(v, true));
+        let max_side = config
+            .get("vision")
+            .and_then(|v| v.get("max_side"))
+            .and_then(serde_yaml::Value::as_u64)
+            .map_or_else(default_max_side, |side| {
+                u32::try_from(side).unwrap_or(u32::MAX)
+            });
         Self {
             native,
             allow_private_urls,
             website_policy,
+            max_side: if max_side == 0 { u32::MAX } else { max_side },
         }
     }
 }
@@ -84,7 +102,17 @@ fn mime_from_data_url_header(meta: &str) -> Option<&'static str> {
         "image/jpeg" | "image/jpg" => Some("image/jpeg"),
         "image/gif" => Some("image/gif"),
         "image/webp" => Some("image/webp"),
+        "image/bmp" | "image/x-ms-bmp" => Some("image/bmp"),
         _ => None,
+    }
+}
+
+/// A BMP file as PNG, since no provider takes BMP; other files as they are.
+fn without_bmp(bytes: Vec<u8>) -> Vec<u8> {
+    if bytes.starts_with(b"BM") {
+        crate::mcp_media::bmp_to_png(&bytes).unwrap_or(bytes)
+    } else {
+        bytes
     }
 }
 
@@ -147,6 +175,7 @@ fn load_local_image(
             "PDF files cannot be passed directly to vision_analyze ({trimmed}). Use execute_code with `from hermes_tools import pdf_extract_images, vision_analyze` to extract page images first."
         ));
     }
+    let bytes = without_bmp(bytes);
     let mime_type = detect_image_mime(&bytes)
         .ok_or_else(|| format!("Unsupported or unrecognized image format in {trimmed}"))?;
     let b64 = base64_encode(&bytes);
@@ -225,10 +254,10 @@ async fn load_remote_image(url: &str, settings: &VisionSettings) -> Result<Loade
             "Remote image exceeds maximum supported size ({MAX_IMAGE_BYTES} bytes)"
         ));
     }
+    let bytes = without_bmp(bytes.to_vec());
     let mime_type = detect_image_mime(&bytes).ok_or_else(|| {
-        "Remote response is not a supported image (PNG, JPEG, GIF, or WebP)".to_owned()
+        "Remote response is not a supported image (PNG, JPEG, GIF, WebP, or BMP)".to_owned()
     })?;
-    let bytes = bytes.to_vec();
     let b64 = base64_encode(&bytes);
     let size_bytes = bytes.len();
     Ok(LoadedImage {
@@ -252,7 +281,11 @@ fn load_data_url(url: &str) -> Result<LoadedImage, String> {
             "Image exceeds maximum supported size ({MAX_IMAGE_BYTES} bytes)"
         ));
     }
+    let bytes = without_bmp(bytes);
     let mime_type = detect_image_mime(&bytes).unwrap_or(declared);
+    if mime_type == "image/bmp" {
+        return Err("The BMP picture in the data URL cannot be read".to_owned());
+    }
     let size_bytes = bytes.len();
     Ok(LoadedImage {
         data_url: format!("data:{mime_type};base64,{}", base64_encode(&bytes)),
@@ -287,6 +320,7 @@ pub(crate) fn decode_image_to_rgb(
 ) -> Result<(u32, u32, Vec<u8>), String> {
     match mime_type {
         "image/jpeg" => crate::pdf_extract::decode_jpeg_to_rgb_pixels(bytes)
+            .map(|image| crate::image_fit::upright(bytes, image))
             .ok_or_else(|| "Failed to decode JPEG for region crop".to_owned()),
         "image/png" => {
             let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -469,7 +503,7 @@ fn edit_image(root: &Path, profile: Option<&Path>, args: &Value) -> Result<Value
 }
 
 /// Make the longer side at most `side` pixels; each new pixel is the mean of those it covers.
-fn shrink(rgb: &[u8], width: u32, height: u32, side: f64) -> (u32, u32, Vec<u8>) {
+pub(crate) fn shrink(rgb: &[u8], width: u32, height: u32, side: f64) -> (u32, u32, Vec<u8>) {
     let factor = side / f64::from(width.max(height));
     if factor >= 1.0 {
         return (width, height, rgb.to_vec());
@@ -557,10 +591,12 @@ pub(crate) async fn execute(
         Err(err) => return json!({"success": false, "error": err, "analysis": err}),
     };
 
+    let mut corner = None;
     let region_note = if let Some(region) = region_box {
         match crop_loaded_image(&loaded, region) {
             Ok((cropped, applied)) => {
                 loaded = cropped;
+                corner = Some((applied[0], applied[1]));
                 Some(format!(
                     "Cropped to pixel region [{}, {}, {}, {}] ({}x{} px).",
                     applied[0],
@@ -580,10 +616,25 @@ pub(crate) async fn execute(
         None
     };
 
-    let prompt = match &region_note {
+    let mut prompt = match &region_note {
         Some(note) => format!("{question}\n\n{note}"),
         None => question.to_owned(),
     };
+    if let Some(fitted) = image_fit::fit(&loaded.raw_bytes, loaded.mime_type, settings.max_side) {
+        if let Some(note) = fitted.note(corner) {
+            prompt = format!("{prompt}\n\n{note}");
+        }
+        loaded = LoadedImage {
+            data_url: format!(
+                "data:{};base64,{}",
+                fitted.mime_type,
+                base64_encode(&fitted.bytes)
+            ),
+            mime_type: fitted.mime_type,
+            size_bytes: fitted.bytes.len(),
+            raw_bytes: fitted.bytes,
+        };
+    }
 
     // Route through `auxiliary.vision` when configured; otherwise attach natively to the active
     // conversation turn so the main model sees the pixels directly.
@@ -640,6 +691,12 @@ pub(crate) async fn execute(
     }
 
     let preview_url: String = image_url.chars().take(200).collect();
+    // Several pictures may come with one request: each is named.
+    let label = if image_url.starts_with("data:") {
+        prompt.clone()
+    } else {
+        format!("{preview_url}: {prompt}")
+    };
     json!({
         "success": true,
         "native_vision": true,
@@ -651,7 +708,7 @@ pub(crate) async fn execute(
             "data_url": loaded.data_url,
             "media_type": loaded.mime_type,
             "detail": "high",
-            "label": prompt
+            "label": label
         }]
     })
 }

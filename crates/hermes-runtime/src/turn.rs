@@ -639,6 +639,18 @@ impl ModelRoute {
         crate::compaction::remember_message_limit(endpoint, &self.model, limit);
     }
 
+    fn remember_image_limit(&self, limit: usize) {
+        lock_unpoisoned(&IMAGE_LIMITS).insert(self.key(), limit);
+    }
+
+    /// Leave out the oldest pictures if the provider has already refused as many.
+    fn fit_images(&self, messages: &mut [Value]) {
+        let limit = lock_unpoisoned(&IMAGE_LIMITS).get(&self.key()).copied();
+        if let Some(limit) = limit {
+            drop_old_images(messages, limit);
+        }
+    }
+
     fn system_prompt(&self, saved: Option<&str>) -> String {
         match saved {
             Some(saved) => {
@@ -899,7 +911,7 @@ fn is_possible_image_rejection(error: &ProviderError) -> bool {
     matches!(
         error,
         ProviderError::ImageInputUnsupported { .. }
-            | ProviderError::HttpStatus(400 | 422, _)
+            | ProviderError::HttpStatus(400 | 413 | 422, _)
             | ProviderError::Upstream { rejected: true, .. }
     )
 }
@@ -920,7 +932,11 @@ fn messages_have_image_url(messages: &[Value]) -> bool {
 /// size after unpacking (vLLM: about 700 MB).
 const MAX_TOOL_IMAGE_BYTES: usize = 400_000_000;
 const TOOL_IMAGES_CAPTION: &str = "Attached image(s) from the tool call above";
-const OLD_IMAGE_NOTE: &str = "[A picture shown here earlier was removed, because the pictures of one request may not exceed a size limit. To see it again, call vision_analyze with its path. When you look through many pictures, write down what you need from each one before opening the next.]";
+const OLD_IMAGE_NOTE: &str = "[A picture shown here earlier was removed, because the provider limits the pictures of one request. To see it again, call vision_analyze with its path. When you look through many pictures, write down what you need from each one before opening the next.]";
+const OLD_ATTACHMENT_NOTE: &str = "[A picture of this message was removed, because the provider limits the pictures of one request. If you need it, ask the user to send it again.]";
+
+/// How many images a provider takes in one request, learned from its refusal, by endpoint and model.
+static IMAGE_LIMITS: Mutex<BTreeMap<(String, String), usize>> = Mutex::new(BTreeMap::new());
 
 /// Bytes of the picture after unpacking, four for each pixel.
 fn unpacked_image_bytes(part: &Value) -> usize {
@@ -967,6 +983,80 @@ fn drop_old_tool_images(messages: &mut [Value], limit: usize) -> bool {
         }
     }
     dropped
+}
+
+/// Make the pictures as large as providers take them, with a note after each that has shrunk.
+fn fit_image_sizes(messages: &mut [Value], max_side: u32) {
+    for message in messages {
+        let Some(parts) = message.get_mut("content").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for i in (0..parts.len()).rev() {
+            let url = parts[i]["image_url"]["url"].as_str();
+            let fitted = url.and_then(|url| crate::image_fit::fit_data_url(url, max_side));
+            let Some((url, note)) = fitted else {
+                continue;
+            };
+            parts[i]["image_url"]["url"] = json!(url);
+            if let Some(note) = note {
+                parts.insert(i + 1, json!({"type": "text", "text": note}));
+            }
+        }
+    }
+}
+
+fn count_images(message: &Value) -> usize {
+    let parts = message["content"].as_array();
+    parts.map_or(0, |parts| {
+        let images = parts.iter().filter(|part| part["type"] == "image_url");
+        images.count()
+    })
+}
+
+fn is_tool_images(message: &Value) -> bool {
+    let caption = message["content"][0]["text"].as_str();
+    caption.is_some_and(|text| text.starts_with(TOOL_IMAGES_CAPTION))
+}
+
+/// Replace the oldest pictures with a note when there are more than `limit`. The newest message with
+/// pictures keeps them the longest, and then the newest one of the person.
+fn drop_old_images(messages: &mut [Value], limit: usize) -> bool {
+    let counts: Vec<usize> = messages.iter().map(count_images).collect();
+    if counts.iter().sum::<usize>() <= limit {
+        return false;
+    }
+    let newest = counts.iter().rposition(|&count| count > 0);
+    let asked = (0..counts.len())
+        .rev()
+        .find(|&i| counts[i] > 0 && !is_tool_images(&messages[i]));
+    let mut order: Vec<usize> = newest.into_iter().collect();
+    order.extend(asked.filter(|_| asked != newest));
+    let wanted: usize = order.iter().map(|&i| counts[i]).sum();
+    let older = (0..counts.len()).rev();
+    order.extend(older.filter(|&i| Some(i) != newest && Some(i) != asked));
+    // Down to a half at once: each removal makes the server read the conversation anew.
+    let mut room = wanted.max(limit / 2).min(limit);
+    for i in order {
+        let note = if is_tool_images(&messages[i]) {
+            OLD_IMAGE_NOTE
+        } else {
+            OLD_ATTACHMENT_NOTE
+        };
+        let Some(parts) = messages[i]["content"].as_array_mut() else {
+            continue;
+        };
+        for part in parts.iter_mut().rev() {
+            if part["type"] != "image_url" {
+                continue;
+            }
+            if room > 0 {
+                room -= 1;
+            } else {
+                *part = json!({"type": "text", "text": note});
+            }
+        }
+    }
+    true
 }
 
 fn tool_image_bytes(messages: &[Value]) -> usize {
@@ -1693,6 +1783,10 @@ where
         parts.extend(options.user_images.iter().cloned());
         sent[first_new_message]["content"] = Value::Array(parts);
     }
+    let max_side = options
+        .vision
+        .map_or(crate::image_fit::MAX_SIDE, |vision| vision.max_side);
+    fit_image_sizes(&mut sent, max_side);
     let mut squeezes = 0usize;
     // Compressions for a limit on messages are counted apart, and only those that freed little.
     let mut tight_squeezes = 0usize;
@@ -1854,6 +1948,7 @@ where
                     }
                 }
             }
+            route.fit_images(&mut sent);
             let model_unsupported_images = model_rejects_images(options.state_scope, route);
             let strip_for_route = stripped_images_this_step || model_unsupported_images;
             let stripped_copy = if strip_for_route && messages_have_image_url(&sent) {
@@ -2014,7 +2109,15 @@ where
                     } else {
                         squeezes < max_squeezes
                     };
-                    if matches!(error, ProviderError::ContextOverflow { .. })
+                    // "Payload Too Large": the pictures weigh the most, and then the conversation.
+                    let too_heavy = matches!(error, ProviderError::HttpStatus(413, _));
+                    if too_heavy && !emitted_text {
+                        let half = tool_image_bytes(&sent) / 2;
+                        if drop_old_tool_images(&mut sent, half) {
+                            continue;
+                        }
+                    }
+                    if (too_heavy || matches!(error, ProviderError::ContextOverflow { .. }))
                         && !emitted_text
                         && attempts_left
                         && lock_unpoisoned(guard).check_blocked(true).is_none()
@@ -2052,6 +2155,18 @@ where
                                 on_event(TurnEvent::ContextSqueezed);
                                 continue;
                             }
+                        }
+                    }
+                    if let Some(most) = error.too_many_images().filter(|_| !emitted_text) {
+                        let images: usize = sent.iter().map(count_images).sum();
+                        if images > 1 && !stripped_images_this_step {
+                            // The provider may count otherwise, but this many were too many.
+                            let limit = most.unwrap_or(images / 2).min(images - 1);
+                            if most.is_some() {
+                                route.remember_image_limit(limit);
+                            }
+                            drop_old_images(&mut sent, limit);
+                            continue;
                         }
                     }
                     if !emitted_text
@@ -2651,6 +2766,8 @@ where
             }
             if parts.len() > 1 {
                 sent.push(json!({"role": "user", "content": parts}));
+                let shown = sent.len() - 1;
+                fit_image_sizes(&mut sent[shown..], max_side);
                 // Down to a half at once: each removal makes the server read the conversation anew.
                 if tool_image_bytes(&sent) > MAX_TOOL_IMAGE_BYTES {
                     drop_old_tool_images(&mut sent, MAX_TOOL_IMAGE_BYTES / 2);
@@ -2666,6 +2783,7 @@ where
     // turn in `messages` / `state.db`.
     keep(&messages);
     sent.push(json!({"role": "user", "content": ITERATION_SUMMARY_REQUEST}));
+    route.fit_images(&mut sent);
     let summary_stripped =
         if model_rejects_images(options.state_scope, route) && messages_have_image_url(&sent) {
             let mut copy = sent.clone();
@@ -3152,6 +3270,43 @@ mod tests {
         assert!(drop_old_tool_images(&mut messages, 0));
         assert!(!drop_old_tool_images(&mut messages, 0));
         assert_eq!(tool_image_bytes(&messages), 14_000);
+    }
+
+    #[test]
+    fn the_oldest_images_go_first_when_there_are_too_many() {
+        use crate::turn::*;
+        let message = |text: &str, images: usize| {
+            let mut parts = vec![json!({"type": "text", "text": text})];
+            parts.resize(
+                images + 1,
+                json!({"type": "image_url", "image_url": {"url": "x"}}),
+            );
+            json!({"role": "user", "content": parts})
+        };
+        let left = |images: &[(&str, usize)], limit: usize| {
+            let mut messages = vec![json!({"role": "system", "content": "S"})];
+            messages.extend(images.iter().map(|&(text, count)| message(text, count)));
+            let dropped = drop_old_images(&mut messages, limit);
+            let counts: Vec<usize> = messages[1..].iter().map(count_images).collect();
+            (dropped, counts)
+        };
+        let shown = TOOL_IMAGES_CAPTION;
+        assert_eq!(left(&[("old", 2), (shown, 2)], 4), (false, vec![2, 2]));
+        // Down to a half of the limit, and the question keeps its picture.
+        let many = [
+            ("old", 3),
+            ("question", 1),
+            (shown, 1),
+            (shown, 1),
+            (shown, 1),
+        ];
+        assert_eq!(left(&many, 6), (true, vec![0, 1, 0, 1, 1]));
+        // Everything the person has just sent, as far as it fits.
+        assert_eq!(left(&[("old", 3), ("question", 5)], 6), (true, vec![0, 5]));
+        assert_eq!(left(&[("question", 9)], 6), (true, vec![6]));
+        // What the model has just opened comes before that.
+        assert_eq!(left(&[("question", 6), (shown, 2)], 6), (true, vec![4, 2]));
+        assert_eq!(left(&[("question", 1), (shown, 1)], 1), (true, vec![0, 1]));
     }
 
     #[test]
