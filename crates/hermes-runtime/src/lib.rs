@@ -30,6 +30,7 @@ pub mod execute_code;
 mod file_tools;
 mod fuzzy;
 pub mod harden;
+mod image_fit;
 pub mod image_gen;
 pub mod journal;
 mod knowledge;

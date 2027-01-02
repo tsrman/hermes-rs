@@ -74,6 +74,24 @@ pub(super) fn extract_error_message(body: &[u8]) -> String {
     redacted.chars().take(MAX_UPSTREAM_MESSAGE).collect()
 }
 
+/// The number in a refusal such as "Too many images: at most 120 per request", "At most 1 image(s)
+/// may be provided" or "too many images and documents: 106 + 0 > 100".
+fn max_images(message: &str) -> Option<usize> {
+    static LIMITS: std::sync::OnceLock<Vec<regex::Regex>> = std::sync::OnceLock::new();
+    let limits = LIMITS.get_or_init(|| {
+        [
+            r"(?:at most|maximum(?: of)?|max|up to|more than|limit of) (\d+) images?\b",
+            r"too many images.{0,80}?(?:at most|maximum(?: of| is)?|max(?: is)?|up to|limit(?: of| is)?|>)\W{0,3}(\d+)\b",
+        ]
+        .iter()
+        .map(|pattern| regex::Regex::new(pattern).expect("a valid pattern"))
+        .collect()
+    });
+    let message = message.to_ascii_lowercase();
+    let found = limits.iter().find_map(|limit| limit.captures(&message))?;
+    found[1].parse().ok().filter(|&limit| limit > 0)
+}
+
 /// True when an HTTP 400/422 error body indicates that the *model itself* does not support image
 /// inputs (as opposed to per-image payload, MIME-type, or delivery-format errors such as size
 /// limits, unsupported image subtypes like `image/tiff`, invalid base64, or "send base64 instead").
@@ -191,6 +209,23 @@ pub(super) fn image_input_unsupported_body(body: &[u8]) -> bool {
 }
 
 impl ProviderError {
+    /// `Some` when the request was refused because it has too many images, with the number that the
+    /// provider takes if it names one.
+    pub(crate) fn too_many_images(&self) -> Option<Option<usize>> {
+        let (Self::HttpStatus(400 | 413 | 422, message)
+        | Self::Upstream {
+            rejected: true,
+            message,
+            ..
+        }) = self
+        else {
+            return None;
+        };
+        let limit = max_images(message);
+        let named = message.to_ascii_lowercase().contains("too many images");
+        (named || limit.is_some()).then_some(limit)
+    }
+
     /// The error an event or a response body carries in `error`, if it carries one.
     pub(super) fn from_payload(payload: &serde_json::Value) -> Option<Self> {
         use serde_json::Value;
@@ -524,6 +559,38 @@ impl From<BedrockProvider> for Provider {
 mod upstream_tests {
     use super::ProviderError;
     use serde_json::json;
+
+    #[test]
+    fn recognises_refusals_of_too_many_images() {
+        let limit = |message: &str| {
+            let body = serde_json::json!({"message": message}).to_string();
+            super::status_error(400, body.as_bytes()).too_many_images()
+        };
+        for (message, most) in [
+            (
+                "Provider returned error: Too many images: at most 120 per request.",
+                120,
+            ),
+            ("At most 1 image(s) may be provided in one prompt.", 1),
+            (
+                "messages: too many images and documents: 106 + 0 > 100",
+                100,
+            ),
+            ("Too many images in request. Max is 50.", 50),
+            ("This model takes up to 10 images", 10),
+        ] {
+            assert_eq!(limit(message), Some(Some(most)), "{message}");
+        }
+        assert_eq!(limit("Too many images"), Some(None));
+        for message in [
+            "image exceeds 5 MB maximum",
+            "image dimensions exceed 2000 pixels for many-image requests",
+            "257 messages > 256 maximum",
+            "",
+        ] {
+            assert_eq!(limit(message), None, "{message}");
+        }
+    }
 
     #[test]
     fn error_objects_are_sorted_by_who_is_at_fault() {
