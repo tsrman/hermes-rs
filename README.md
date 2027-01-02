@@ -164,6 +164,17 @@ sessions:
 
 To go back to a copy, close every `hsr`, rename `state.db`, `state.db-wal` and `state.db-shm`, and put the copy in place of `state.db`.
 
+### Picture Size
+
+Large PNG and JPEG pictures, from tools and from your messages, are made smaller before they go to the model: at most 2000 pixels on the longer side and 4.5 MB. The model is told the factor for coordinates, and `vision_analyze` with a `region` still cuts from the original file. If drawings or scans need more detail, raise the limit:
+
+```yaml
+vision:
+  max_side: 4000  # 2000 by default; 0 does not limit the sides, only the 4.5 MB
+```
+
+or run `hsr config set vision.max_side 4000`. Many providers shrink large pictures themselves, so a higher limit does not always help. GIF, WebP and very large PNG files (over 64 MB unpacked, about 4700x4700 pixels) are sent as they are.
+
 ### Background Work
 
 The model can leave commands (`background=true`, Linux and macOS) and subagents (`delegate_task` with `background=true`, all systems) running after its turn. When they end, the full-screen interface starts a turn with the result; the line interface and the desktop app give it to the model with your next message. The frame of the composer shows how much is running, `/background` lists it and `/background stop` stops it. Everything stops when `hsr` exits. Nobody can approve actions for a background subagent, so what the rules do not allow is refused. `-q` runs, cron jobs and the gateway have no background subagents.
