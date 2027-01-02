@@ -116,9 +116,9 @@ class ReasoningBlocksTest(unittest.TestCase):
         self.mode, self.port = mode, server.server_port
         return server
 
-    def turn(self, *more: str, model: str = "fixture") -> str:
+    def turn(self, *more: str) -> str:
         provider = "anthropic" if self.mode == "anthropic_messages" else "custom"
-        config = {"model": {"default": model, "provider": provider, "api_mode": self.mode,
+        config = {"model": {"default": "fixture", "provider": provider, "api_mode": self.mode,
                             "base_url": f"http://127.0.0.1:{self.port}/v1"}}
         (self.home / "config.yaml").write_text(json.dumps(config), encoding="utf-8")
         run = subprocess.run(
@@ -149,7 +149,8 @@ class ReasoningBlocksTest(unittest.TestCase):
         self.assertIn("SIGN-2", json.dumps(server.requests[3]))
         # Another model never sees them, and neither does a changed conversation.
         server.steps = len(server.requests)
-        self.turn("--resume", session, model="another")
+        self.turn("--resume", session, "--model", "another")
+        self.assertEqual(server.requests[server.steps]["model"], "another")
         self.assertNotIn("SIGN-", json.dumps(server.requests[server.steps]))
 
     def test_an_edited_conversation_leaves_the_later_thinking_out(self) -> None:
